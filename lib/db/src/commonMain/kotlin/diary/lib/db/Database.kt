@@ -1,0 +1,66 @@
+package diary.lib.db
+
+import diary.lib.concurrent.AtomicRef
+import diary.lib.db.catalog.Catalog
+import diary.lib.db.exec.Executor
+import diary.lib.db.sql.ParsedStatement
+import diary.lib.db.sql.Parser
+import diary.lib.db.storage.Persistence
+import diary.lib.db.storage.Store
+import diary.lib.db.storage.StoreState
+import diary.lib.db.storage.TreeSource
+
+class DatabaseOptions(
+    /** How long a writer waits for another connection's write transaction to finish. */
+    val busyTimeoutMillis: Long = 5_000,
+    /** The file DB writes a snapshot and empties the WAL when the WAL grows past this. */
+    val checkpointWalBytes: Long = 4L * 1024 * 1024,
+)
+
+/**
+ * An open database (PLAN.md 2.3, the embedded API): `Database` → [connect] → [Connection.prepare]
+ * → bind / execute / query. One process opens a DB once and shares it; each thread uses its own
+ * [Connection]. Writers are serialised; readers see a snapshot and never wait.
+ */
+class Database internal constructor(internal val store: Store, val options: DatabaseOptions) : AutoCloseable {
+    private val catalogCache = AtomicRef<Pair<Any, Catalog>?>(null)
+    private val parseCache = AtomicRef<Map<String, ParsedStatement>>(emptyMap())
+
+    internal val executor = Executor(::catalog)
+
+    /** The schema as of [src]; reparsed only when the schema tree changed. */
+    internal fun catalog(src: TreeSource): Catalog {
+        val schema = src.tree(StoreState.SCHEMA_TREE)
+        val cached = catalogCache.get()
+        if (cached != null && cached.first === schema.data) return cached.second
+        val c = Catalog.load(schema)
+        catalogCache.set(schema.data to c)
+        return c
+    }
+
+    internal fun parse(sql: String): ParsedStatement {
+        parseCache.get()[sql]?.let { return it }
+        val parsed = Parser.parse(sql)
+        val current = parseCache.get()
+        // A small cache of recent statements; cleared when full rather than tracking use.
+        parseCache.set(if (current.size >= 256) mapOf(sql to parsed) else current + (sql to parsed))
+        return parsed
+    }
+
+    fun connect(): Connection = Connection(this)
+
+    /** Runs [block] with a new connection that is closed afterwards. */
+    fun <T> withConnection(block: (Connection) -> T): T = connect().use(block)
+
+    /**
+     * Closes the DB. The file DB writes a final snapshot. Open connections become unusable;
+     * a transaction still open in one is lost.
+     */
+    override fun close() = store.close()
+
+    companion object {
+        /** A DB that lives only in memory (tests, and the JS target). */
+        fun inMemory(options: DatabaseOptions = DatabaseOptions()): Database =
+            Database(Store(StoreState.initial(), Persistence.None), options)
+    }
+}

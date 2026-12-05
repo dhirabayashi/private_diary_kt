@@ -5,6 +5,7 @@ plugins {
 dependencies {
     implementation(project(":shared"))
     implementation(project(":lib:fs"))
+    implementation(project(":lib:db"))
     implementation(project(":lib:http"))
     implementation(project(":lib:log"))
     implementation(project(":framework:config"))
@@ -15,8 +16,7 @@ dependencies {
 nativeApp {
     mainClass.set("diary.server.MainKt")
     imageName.set("diary")
-    // Run shutdown hooks on SIGTERM/SIGINT so the server stops gracefully.
-    extraArgs.add("--install-exit-handlers")
+    // Shutdown hooks run on SIGTERM/SIGINT by default (--install-exit-handlers is deprecated and implied).
 }
 
 // Embed the frontend bundle under static/ (served by framework/web StaticResources).

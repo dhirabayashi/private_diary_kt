@@ -1,0 +1,317 @@
+package diary.lib.db
+
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** Behaviour of the SQL layer on an in-memory DB (runs on the JVM and on JS). */
+class SqlTest {
+    private val db = Database.inMemory()
+    private val c = db.connect()
+
+    @AfterTest
+    fun close() = db.close()
+
+    private fun rows(sql: String, vararg params: Any?): List<List<Any?>> =
+        c.queryList(sql, *params).map { r -> r.map { v -> plain(v) } }
+
+    private fun plain(v: SqlValue): Any? = when (v) {
+        SqlValue.Null -> null
+        is SqlValue.Int -> v.value
+        is SqlValue.Text -> v.value
+        is SqlValue.Bool -> v.value
+        is SqlValue.Blob -> v.bytes().toList()
+    }
+
+    /** The schema of the original Go app (internal/infra/db/sqlite.go). */
+    private fun diarySchema() {
+        c.executeScript(
+            """
+            CREATE TABLE IF NOT EXISTS entries (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_date TEXT    NOT NULL UNIQUE,
+                body       TEXT    NOT NULL DEFAULT '',
+                version    INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT    NOT NULL,
+                updated_at TEXT    NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS images (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_id      INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                filename      TEXT    NOT NULL,
+                original_name TEXT    NOT NULL,
+                sort_order    INTEGER NOT NULL DEFAULT 0,
+                created_at    TEXT    NOT NULL
+            );
+            """,
+        )
+    }
+
+    private fun addEntry(date: String, body: String): Long =
+        c.execute("INSERT INTO entries (entry_date, body, version, created_at, updated_at) VALUES (?, ?, 1, ?, ?)", date, body, "t", "t").lastInsertRowid!!
+
+    @Test
+    fun theOriginalAppsQueriesWork() {
+        diarySchema()
+        assertEquals(1, addEntry("2026-01-01", "first day"))
+        assertEquals(2, addEntry("2026-01-03", "rainy, then Sunny"))
+        assertEquals(3, addEntry("2026-01-02", "sunny"))
+        // Search with LIKE (ASCII case-insensitive), date range, newest first, paging.
+        val where = " WHERE 1=1 AND body LIKE ? AND entry_date >= ? AND entry_date <= ?"
+        assertEquals(listOf(listOf(1L)), rows("SELECT COUNT(*) FROM entries$where", "%sunny%", "2026-01-01", "2026-01-02"))
+        assertEquals(listOf(listOf(2L)), rows("SELECT COUNT(*) FROM entries$where", "%sunny%", "2026-01-01", "2026-01-03"))
+        assertEquals(
+            listOf(listOf("2026-01-02", "sunny"), listOf("2026-01-03", "rainy, then Sunny")).reversed(),
+            rows("SELECT entry_date, body FROM entries$where ORDER BY entry_date DESC LIMIT ? OFFSET ?", "%SUNNY%", "2026-01-01", "2026-12-31", 10, 0),
+        )
+        // Optimistic locking: the update matches only the expected version.
+        val upd = "UPDATE entries SET body = ?, updated_at = ?, version = version + 1 WHERE entry_date = ? AND version = ?"
+        assertEquals(1, c.execute(upd, "edited", "t2", "2026-01-01", 1).rowsAffected)
+        assertEquals(0, c.execute(upd, "stale", "t3", "2026-01-01", 1).rowsAffected)
+        assertEquals(listOf(listOf("edited", 2L)), rows("SELECT body, version FROM entries WHERE entry_date = ?", "2026-01-01"))
+        // Images go with their entry.
+        c.execute("INSERT INTO images (entry_id, filename, original_name, sort_order, created_at) VALUES (?, ?, ?, ?, ?)", 1, "a.jpg", "A.JPG", 1, "t")
+        c.execute("INSERT INTO images (entry_id, filename, original_name, sort_order, created_at) VALUES (?, ?, ?, ?, ?)", 1, "b.jpg", "B.JPG", 0, "t")
+        assertEquals(listOf(listOf("b.jpg"), listOf("a.jpg")), rows("SELECT filename FROM images WHERE entry_id = ? ORDER BY sort_order ASC", 1))
+        assertEquals(1, c.execute("DELETE FROM entries WHERE entry_date = ?", "2026-01-01").rowsAffected)
+        assertEquals(listOf(listOf(0L)), rows("SELECT COUNT(*) FROM images"))
+        // The original's migration check, through PRAGMA table_info.
+        assertEquals(listOf(listOf("version")), rows("PRAGMA table_info(entries)").filter { it[1] == "version" }.map { listOf(it[1]) })
+        assertEquals(listOf(listOf("ok")), rows("PRAGMA integrity_check"))
+    }
+
+    @Test
+    fun autoincrementNeverReusesIds() {
+        diarySchema()
+        addEntry("2026-01-01", "a")
+        val id = addEntry("2026-01-02", "b")
+        c.execute("DELETE FROM entries WHERE id = ?", id)
+        assertEquals(id + 1, addEntry("2026-01-03", "c"))
+        c.execute("CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT)")
+        c.execute("INSERT INTO plain (v) VALUES ('a'), ('b')")
+        c.execute("DELETE FROM plain WHERE id = 2")
+        assertEquals(2, c.execute("INSERT INTO plain (v) VALUES ('c')").lastInsertRowid)
+        c.execute("INSERT INTO plain (id, v) VALUES (10, 'x')")
+        assertEquals(11, c.execute("INSERT INTO plain (v) VALUES ('y')").lastInsertRowid)
+    }
+
+    @Test
+    fun constraintsAreEnforced() {
+        diarySchema()
+        addEntry("2026-01-01", "a")
+        val dup = assertFailsWith<ConstraintException> { addEntry("2026-01-01", "b") }
+        assertEquals(ConstraintKind.UNIQUE, dup.kind)
+        assertEquals("UNIQUE constraint failed: entries.entry_date", dup.message)
+        val nn = assertFailsWith<ConstraintException> {
+            c.execute("INSERT INTO entries (entry_date, body, created_at) VALUES ('2026-02-01', 'x', 't')")
+        }
+        assertEquals("NOT NULL constraint failed: entries.updated_at", nn.message)
+        val fk = assertFailsWith<ConstraintException> {
+            c.execute("INSERT INTO images (entry_id, filename, original_name, created_at) VALUES (99, 'f', 'o', 't')")
+        }
+        assertEquals(ConstraintKind.FOREIGN_KEY, fk.kind)
+        val pk = assertFailsWith<ConstraintException> {
+            c.execute("INSERT INTO entries (id, entry_date, created_at, updated_at) VALUES (1, '2026-03-01', 't', 't')")
+        }
+        assertEquals(ConstraintKind.PRIMARY_KEY, pk.kind)
+        c.execute("CREATE TABLE t (a INTEGER CHECK (a > 0), b TEXT, CHECK (b <> 'bad'))")
+        assertFailsWith<ConstraintException> { c.execute("INSERT INTO t VALUES (0, 'x')") }
+        assertFailsWith<ConstraintException> { c.execute("INSERT INTO t VALUES (1, 'bad')") }
+        c.execute("INSERT INTO t VALUES (NULL, NULL)") // NULL passes a CHECK
+        // A failed multi-row statement has no effect at all.
+        assertFailsWith<ConstraintException> { c.execute("INSERT INTO t VALUES (5, 'ok'), (-1, 'no')") }
+        assertEquals(listOf(listOf(1L)), rows("SELECT COUNT(*) FROM t"))
+    }
+
+    @Test
+    fun foreignKeysRestrictWithoutCascade() {
+        c.executeScript(
+            """
+            CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+            CREATE TABLE ch (id INTEGER PRIMARY KEY, pcode TEXT REFERENCES p (code));
+            INSERT INTO p (id, code) VALUES (1, 'a'), (2, 'b');
+            INSERT INTO ch (pcode) VALUES ('a'), (NULL);
+            """,
+        )
+        assertFailsWith<ConstraintException> { c.execute("DELETE FROM p WHERE id = 1") }
+        assertFailsWith<ConstraintException> { c.execute("UPDATE p SET code = 'z' WHERE id = 1") }
+        c.execute("UPDATE p SET code = 'y' WHERE id = 2")
+        assertFailsWith<SqlSemanticException> { c.execute("DROP TABLE p") }
+        c.execute("DELETE FROM ch")
+        c.execute("DELETE FROM p WHERE id = 1")
+        c.execute("DROP TABLE ch")
+        c.execute("DROP TABLE p")
+    }
+
+    @Test
+    fun staticTypesAreChecked() {
+        c.execute("CREATE TABLE t (n INTEGER, s TEXT, b BOOLEAN, x BLOB)")
+        assertFailsWith<SqlSemanticException> { c.execute("INSERT INTO t (n) VALUES ('1')") }
+        assertFailsWith<SqlSemanticException> { c.query("SELECT * FROM t WHERE n = 'a'") }
+        assertFailsWith<SqlSemanticException> { c.query("SELECT * FROM t WHERE n") }
+        assertFailsWith<SqlSemanticException> { c.query("SELECT s || n FROM t") }
+        assertFailsWith<SqlSemanticException> { c.prepare("SELECT * FROM t WHERE ? = ?").query() }
+        assertFailsWith<SqlExecutionException> { c.execute("INSERT INTO t (n) VALUES (?)", "text") }
+        c.execute("INSERT INTO t VALUES (?, ?, ?, ?)", 1, "s", true, byteArrayOf(1, 2))
+        assertEquals(listOf(listOf(1L, "s", true, listOf<Byte>(1, 2))), rows("SELECT * FROM t WHERE b AND x = X'0102'"))
+        assertFailsWith<SqlSemanticException> { c.query("SELECT nope FROM t") }
+        assertFailsWith<SqlSemanticException> { c.query("SELECT * FROM nope") }
+        assertFailsWith<SqlSyntaxException> { c.query("SELECT 1.5") }
+        assertFailsWith<SqlSyntaxException> { c.query("SELEC 1") }
+    }
+
+    @Test
+    fun threeValuedLogicAndNullOrdering() {
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)")
+        c.execute("INSERT INTO t (a) VALUES (1), (NULL), (3)")
+        assertEquals(listOf(listOf(3L)), rows("SELECT id FROM t WHERE NOT (a = 1) AND a IS NOT NULL"))
+        assertEquals(listOf(listOf(1L), listOf(3L)), rows("SELECT id FROM t WHERE a = 1 OR a > 2"))
+        assertEquals(listOf(listOf(null, null, false, null, true)), rows("SELECT NULL = 1, NULL AND TRUE, NULL AND FALSE, NULL OR FALSE, NULL OR TRUE"))
+        assertEquals(listOf(listOf(null), listOf(1L), listOf(3L)), rows("SELECT a FROM t ORDER BY a"))
+        assertEquals(listOf(listOf(3L), listOf(1L), listOf(null)), rows("SELECT a FROM t ORDER BY a DESC"))
+        assertEquals(listOf(listOf(true, false)), rows("SELECT NULL IS NULL, 1 IS NULL"))
+    }
+
+    @Test
+    fun expressionsAndFunctions() {
+        assertEquals(
+            listOf(listOf(7L, -1L, 2L, 1L, null, null, "ab", 3L, "abc", "ABC")),
+            rows("SELECT 1 + 2 * 3, -1, 7 / 3, 7 % 3, 1 / 0, 1 % 0, 'a' || 'b', LENGTH('日本語'), LOWER('AbC'), UPPER('abc')"),
+        )
+        assertEquals(listOf(listOf("ÄB")), rows("SELECT UPPER('Äb')")) // ASCII only, like SQLite
+        assertEquals(listOf(listOf("bc", "c", "ab", "")), rows("SELECT SUBSTR('abc', 2), SUBSTR('abc', -1), SUBSTR('abc', 0, 3), SUBSTR('abc', 5)"))
+        assertEquals(listOf(listOf("x", 2L)), rows("SELECT COALESCE(NULL, 'x'), COALESCE(NULL, NULL, 2)"))
+        assertEquals(listOf(listOf(true, false, true)), rows("SELECT 5 BETWEEN 1 AND 5, 0 BETWEEN 1 AND 5, 0 NOT BETWEEN 1 AND 5"))
+        assertFailsWith<SqlExecutionException> { rows("SELECT 9223372036854775807 + 1") }
+        assertEquals(listOf(listOf(Long.MIN_VALUE)), rows("SELECT -9223372036854775808"))
+    }
+
+    @Test
+    fun likeMatchesSqlite() {
+        assertEquals(
+            listOf(listOf(true, true, false, true, true, false, true, true)),
+            rows(
+                "SELECT 'ABC' LIKE 'a%', 'abc' LIKE '_b_', 'abc' LIKE 'b%', 'Ünï' LIKE 'Ün_', '' LIKE '%', " +
+                    "'é' LIKE 'É', '10%' LIKE '10!%' ESCAPE '!', 'a\\b' LIKE 'a\\b'",
+            ),
+        )
+        assertEquals(listOf(listOf(false)), rows("SELECT '10x' LIKE '10!%' ESCAPE '!'"))
+        assertFailsWith<SqlExecutionException> { rows("SELECT 'a' LIKE 'a' ESCAPE 'ab'") }
+        assertEquals(listOf(listOf(true)), rows("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab' LIKE '%a%a%a%a%a%a%a%b'"))
+    }
+
+    @Test
+    fun indexesAreUsedAndMaintained() {
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")
+        c.execute("CREATE INDEX t_a ON t (a)")
+        for (i in 1..50) c.execute("INSERT INTO t (a, b) VALUES (?, ?)", i % 10, "v$i")
+        fun plan(sql: String) = c.queryList("EXPLAIN $sql").map { (it[0] as SqlValue.Text).value.trim() }
+        assertTrue(plan("SELECT * FROM t WHERE a = 3").last().startsWith("SEARCH t USING INDEX t_a (a = 3)"))
+        assertTrue(plan("SELECT * FROM t WHERE id = 3").last().startsWith("SEARCH t USING ROWID (id = 3)"))
+        assertTrue(plan("SELECT * FROM t WHERE id > 3 AND id <= 10").last().startsWith("SEARCH t USING ROWID (id > 3 AND id <= 10)"))
+        assertTrue(plan("SELECT * FROM t WHERE b = 'x'").last().startsWith("SCAN t"))
+        val ordered = plan("SELECT * FROM t ORDER BY id DESC LIMIT 3")
+        assertTrue(ordered.none { it.startsWith("SORT") } && ordered.last().endsWith("REVERSE"), ordered.toString())
+        assertEquals(listOf(listOf(50L), listOf(49L), listOf(48L)), rows("SELECT id FROM t ORDER BY id DESC LIMIT 3"))
+        assertEquals(5, rows("SELECT id FROM t WHERE a = 3").size)
+        c.execute("UPDATE t SET a = 100 WHERE a = 3")
+        assertEquals(0, rows("SELECT id FROM t WHERE a = 3").size)
+        assertEquals(5, rows("SELECT id FROM t WHERE a = 100").size)
+        c.execute("DELETE FROM t WHERE a = 100")
+        assertEquals(45, rows("SELECT id FROM t WHERE a >= 0").size)
+        assertEquals(listOf(listOf("ok")), rows("PRAGMA integrity_check"))
+        c.execute("CREATE UNIQUE INDEX t_b ON t (b)")
+        assertFailsWith<ConstraintException> { c.execute("INSERT INTO t (a, b) VALUES (1, 'v1')") }
+        c.execute("INSERT INTO t (a, b) VALUES (1, 'w')")
+        assertFailsWith<ConstraintException> { c.execute("CREATE UNIQUE INDEX t_a2 ON t (a)") }
+        c.execute("DROP INDEX t_a")
+        assertEquals(46, rows("SELECT id FROM t WHERE a >= 0").size)
+    }
+
+    @Test
+    fun alterTableAddColumn() {
+        c.execute("CREATE TABLE e (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        c.execute("INSERT INTO e (body) VALUES ('old')")
+        c.execute("ALTER TABLE e ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        assertEquals(listOf(listOf(1L, "old", 1L)), rows("SELECT * FROM e"))
+        c.execute("UPDATE e SET version = version + 1")
+        assertEquals(listOf(listOf(2L)), rows("SELECT version FROM e"))
+        assertFailsWith<SqlSemanticException> { c.execute("ALTER TABLE e ADD COLUMN x INTEGER NOT NULL") }
+        assertFailsWith<SqlSemanticException> { c.execute("ALTER TABLE e ADD COLUMN version TEXT") }
+        assertEquals(
+            listOf(listOf("CREATE TABLE e (id INTEGER PRIMARY KEY, body TEXT NOT NULL, version INTEGER NOT NULL DEFAULT (1))")),
+            rows("SELECT sql FROM db_schema WHERE name = 'e'"),
+        )
+    }
+
+    @Test
+    fun returningAndNamedParameters() {
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        val rs = c.prepare("INSERT INTO t (v) VALUES (:v), (:v || '2') RETURNING id, v").bind("v", "x").query()
+        assertEquals(listOf("id", "v"), rs.columns)
+        assertEquals(listOf(listOf(SqlValue.Int(1), SqlValue.Text("x")), listOf(SqlValue.Int(2), SqlValue.Text("x2"))), rs.toList())
+        assertEquals(listOf(listOf(1L)), rows("DELETE FROM t WHERE v = 'x' RETURNING id"))
+    }
+
+    @Test
+    fun transactions() {
+        c.execute("CREATE TABLE t (v INTEGER)")
+        c.execute("BEGIN")
+        c.execute("INSERT INTO t VALUES (1)")
+        val other = db.connect()
+        assertEquals(listOf(listOf(SqlValue.Int(0))), other.queryList("SELECT COUNT(*) FROM t")) // not visible yet
+        assertEquals(listOf(listOf(1L)), rows("SELECT COUNT(*) FROM t"))
+        // A failing statement inside the transaction is undone alone.
+        assertFailsWith<SqlSemanticException> { c.execute("INSERT INTO t VALUES ('x')") }
+        c.execute("COMMIT")
+        assertEquals(listOf(listOf(SqlValue.Int(1))), other.queryList("SELECT COUNT(*) FROM t"))
+
+        c.execute("BEGIN")
+        c.execute("DELETE FROM t")
+        c.execute("ROLLBACK")
+        assertEquals(listOf(listOf(1L)), rows("SELECT COUNT(*) FROM t"))
+
+        assertFailsWith<TransactionStateException> { c.execute("COMMIT") }
+        c.transaction { c.execute("INSERT INTO t VALUES (2)") }
+        assertFailsWith<IllegalStateException> { c.transaction { c.execute("INSERT INTO t VALUES (3)"); error("boom") } }
+        assertEquals(listOf(listOf(2L)), rows("SELECT COUNT(*) FROM t"))
+        assertFalse(c.inTransaction)
+    }
+
+    @Test
+    fun deferredTransactionCannotWriteOnAStaleSnapshot() {
+        c.execute("CREATE TABLE t (v INTEGER)")
+        val other = Database.inMemory().let { db }.connect()
+        c.execute("BEGIN")
+        assertEquals(listOf(listOf(0L)), rows("SELECT COUNT(*) FROM t"))
+        other.execute("INSERT INTO t VALUES (1)")
+        assertFailsWith<DbBusyException> { c.execute("INSERT INTO t VALUES (2)") }
+        c.execute("ROLLBACK")
+        c.execute("INSERT INTO t VALUES (2)")
+        assertEquals(listOf(listOf(2L)), rows("SELECT COUNT(*) FROM t"))
+    }
+
+    @Test
+    fun ddlIsTransactional() {
+        c.execute("BEGIN")
+        c.execute("CREATE TABLE t (v INTEGER)")
+        c.execute("INSERT INTO t VALUES (1)")
+        c.execute("ROLLBACK")
+        assertFailsWith<SqlSemanticException> { c.query("SELECT * FROM t") }
+        assertFailsWith<SqlSemanticException> { c.execute("CREATE TABLE db_x (v INTEGER)") }
+        assertFailsWith<SqlSemanticException> { c.execute("INSERT INTO db_schema VALUES ('table', 'x', 'x', 9, NULL)") }
+    }
+
+    @Test
+    fun orderByAliasesAndPositions() {
+        c.execute("CREATE TABLE t (a INTEGER, b TEXT)")
+        c.execute("INSERT INTO t VALUES (2, 'x'), (1, 'y'), (3, 'z')")
+        assertEquals(listOf(listOf(-3L), listOf(-2L), listOf(-1L)), rows("SELECT -a AS n FROM t ORDER BY n"))
+        assertEquals(listOf(listOf("z"), listOf("y"), listOf("x")), rows("SELECT b FROM t ORDER BY 1 DESC"))
+        assertEquals(listOf(listOf(1L)), rows("SELECT a FROM t ORDER BY a LIMIT 1"))
+        assertEquals(listOf(listOf(2L), listOf(3L)), rows("SELECT a FROM t ORDER BY a LIMIT -1 OFFSET 1"))
+    }
+}

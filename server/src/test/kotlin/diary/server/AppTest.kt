@@ -6,6 +6,9 @@ import diary.framework.config.ConfigSource
 import diary.framework.web.TestClient
 import diary.lib.log.Logger
 import diary.lib.log.MemoryLogSink
+import diary.lib.db.Database
+import diary.lib.db.open
+import kotlin.io.path.deleteRecursively
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -47,8 +50,23 @@ class AppTest {
     }
 
     @Test
-    fun containerStarts() {
-        val r = ConfigReader(ConfigSource(emptyMap(), emptyList()))
-        appContainer(AppConfig(r), Logger("t", MemoryLogSink())).close()
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    fun containerStartsAndOpensTheDatabase() {
+        val dir = kotlin.io.path.createTempDirectory("apptest")
+        try {
+            val db = dir.resolve("diary.db").toString()
+            val r = ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to db), emptyList()))
+            val container = appContainer(AppConfig(r), Logger("t", MemoryLogSink()))
+            // The DB is locked while the server runs: the SQL shell refuses to open it.
+            assertFailsWith<diary.lib.db.DbLockedException> { Database.open(db) }
+            container.close()
+            Database.open(db).close()
+            // An SQLite file at the path stops startup.
+            java.nio.file.Files.write(dir.resolve("old.db"), "SQLite format 3\u0000".encodeToByteArray() + ByteArray(84))
+            val r2 = ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to dir.resolve("old.db").toString()), emptyList()))
+            assertFailsWith<diary.lib.db.SqliteFileException> { appContainer(AppConfig(r2), Logger("t", MemoryLogSink())) }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

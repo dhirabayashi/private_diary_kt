@@ -24,12 +24,16 @@
             <option value="$PROJECT_DIR$/framework/di" />
             <option value="$PROJECT_DIR$/framework/web" />
             <option value="$PROJECT_DIR$/lib" />
+            <option value="$PROJECT_DIR$/lib/collections" />
+            <option value="$PROJECT_DIR$/lib/concurrent" />
+            <option value="$PROJECT_DIR$/lib/db" />
             <option value="$PROJECT_DIR$/lib/fs" />
             <option value="$PROJECT_DIR$/lib/http" />
             <option value="$PROJECT_DIR$/lib/json" />
             <option value="$PROJECT_DIR$/lib/log" />
             <option value="$PROJECT_DIR$/lib/text" />
             <option value="$PROJECT_DIR$/lib/time" />
+            <option value="$PROJECT_DIR$/lib/zip" />
             <option value="$PROJECT_DIR$/server" />
             <option value="$PROJECT_DIR$/shared" />
             <option value="$PROJECT_DIR$/tools" />

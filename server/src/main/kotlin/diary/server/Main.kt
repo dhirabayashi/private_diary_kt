@@ -5,6 +5,7 @@ import diary.framework.config.ConfigReader
 import diary.framework.config.ConfigSource
 import diary.framework.web.WebApp
 import diary.framework.web.WebServer
+import diary.lib.db.DbException
 import diary.lib.http.HttpServerConfig
 import diary.lib.log.LogSink
 import diary.lib.log.Logger
@@ -17,6 +18,10 @@ private object StdoutSink : LogSink {
 }
 
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "sql") {
+        val code = SqlShell(System.`in`, System.out, System.err, interactive = System.console() != null).run(args.drop(1), System.getenv())
+        exitProcess(code)
+    }
     val log = Logger(AppInfo.NAME, StdoutSink)
     val reader = ConfigReader(ConfigSource(System.getenv(), args.toList()))
     val config = AppConfig(reader)
@@ -28,7 +33,12 @@ fun main(args: Array<String>) {
     }
     log.info("starting", *reader.describe().toTypedArray())
 
-    val container = appContainer(config, log)
+    val container = try {
+        appContainer(config, log)
+    } catch (e: DbException) {
+        log.error("cannot open the database", "path" to config.dbPath, "error" to e.message)
+        exitProcess(1)
+    }
     val server = WebServer(
         app = container.get<WebApp>(),
         config = HttpServerConfig(InetSocketAddress(config.bindAddress, config.port)),
