@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # PLAN.md 1.3: macOS arm64 only (macos-latest is Apple Silicon).
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm-community'
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # build: compile + tests + dependency rules (JVM/JS) + JDK boundary checks (PLAN.md 0.1, 0.2).
+      # nativeCompile: binary + used-package check of the binary (PLAN.md 0.1).
+      # Auto-download is off so the build uses the GraalVM installed above.
+      - name: Build, test and check
+        run: ./gradlew build :server:nativeCompile -Porg.gradle.java.installations.auto-download=false
+
+      - name: Smoke test the binary
+        run: ./server/build/native/diary
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: diary-macos-arm64
+          path: server/build/native/diary

@@ -1,0 +1,36 @@
+# PLAN.md 0.2: JDK features the app must implement itself instead of using.
+# Checked against compiled bytecode of main source sets (including inlined stdlib code).
+
+@defaultMessage PLAN.md 0.2: implement ZIP/CRC32/Deflate in lib/zip
+java.util.zip.**
+
+@defaultMessage PLAN.md 0.2: implement URL/URI/cookie handling in lib/text or lib/http
+java.net.URI
+java.net.URL
+java.net.URLEncoder
+java.net.URLDecoder
+java.net.IDN
+java.net.HttpCookie
+java.net.http.**
+com.sun.net.httpserver.**
+
+@defaultMessage PLAN.md 0.2: implement date/time in lib/time (kotlin.time is allowed)
+java.time.**
+java.text.**
+
+@defaultMessage PLAN.md 0.2: not allowed in the app
+javax.imageio.**
+java.util.logging.**
+java.sql.**
+javax.sql.**
+java.util.regex.**
+java.nio.charset.**
+java.io.ObjectInputStream
+java.io.ObjectOutputStream
+java.lang.reflect.**
+
+@defaultMessage PLAN.md 0.2: implement sorted maps in lib/collections
+java.util.TreeMap
+java.util.TreeSet
+java.util.concurrent.ConcurrentSkipListMap
+java.util.concurrent.ConcurrentSkipListSet
