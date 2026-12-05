@@ -24,6 +24,7 @@
             <option value="$PROJECT_DIR$/framework/config" />
             <option value="$PROJECT_DIR$/framework/data" />
             <option value="$PROJECT_DIR$/framework/di" />
+            <option value="$PROJECT_DIR$/framework/ui" />
             <option value="$PROJECT_DIR$/framework/web" />
             <option value="$PROJECT_DIR$/lib" />
             <option value="$PROJECT_DIR$/lib/collections" />

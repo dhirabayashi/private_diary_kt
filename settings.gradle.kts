@@ -29,6 +29,7 @@ include(
     ":framework:config",
     ":framework:web",
     ":framework:data",
+    ":framework:ui",
     ":shared",
     ":server",
     ":web",

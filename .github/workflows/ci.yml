@@ -41,6 +41,7 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = 200
           curl -s http://127.0.0.1:18080/ | grep -q '<div id="app">'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/web.js)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/styles.css)" = 200
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/nothing)" = 404
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 201
           curl -s http://127.0.0.1:18080/api/entries/2024-03-15 | grep -q '"body":"smoke"'

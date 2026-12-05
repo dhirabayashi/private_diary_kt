@@ -1,0 +1,334 @@
+package diary.web
+
+import diary.framework.ui.HttpRequest
+import diary.framework.ui.test.FakeHttp
+import diary.framework.ui.test.TestApp
+import diary.lib.json.JsonObject
+import diary.lib.json.JsonParser
+import diary.lib.json.JsonString
+import diary.lib.json.JsonNumber
+import diary.lib.json.JsonWriter
+import diary.lib.json.encodeToString
+import diary.shared.ApiCodecs
+import diary.shared.EntryDto
+import diary.shared.EntryPage
+import diary.shared.Preview
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** An in-memory stand-in for `/api/entries` with the server's rules (versions, 404, 409). */
+class FakeServer {
+    val entries = LinkedHashMap<String, EntryDto>()
+    private var nextId = 1L
+
+    fun add(date: String, body: String, version: Long = 1): EntryDto {
+        val e = EntryDto(nextId++, date, body, version, "", emptyList(), "2024-03-01T00:00:00+09:00", "2024-03-01T00:00:00+09:00")
+        entries[date] = e
+        return e
+    }
+
+    private fun err(status: Int, code: String, message: String, current: Long? = null): Pair<Int, String> {
+        val w = JsonWriter().beginObject().name("error").beginObject().name("code").value(code)
+        current?.let { w.name("current_version").value(it) }
+        w.name("message").value(message).endObject().endObject()
+        return status to w.toString()
+    }
+
+    private fun ok(status: Int, e: EntryDto) = status to ApiCodecs.data(ApiCodecs.ENTRY).encodeToString(e)
+
+    fun handle(r: HttpRequest): Pair<Int, String> {
+        val path = r.url.substringBefore('?')
+        val query = diary.framework.ui.Location.parse(r.url)
+        val body = r.body?.let { JsonParser.parse(it) as JsonObject }
+        fun str(k: String) = (body?.get(k) as? JsonString)?.value ?: ""
+        return when {
+            r.method == "GET" && path == "/api/entries" -> {
+                val q = query.param("q") ?: ""
+                val page = query.param("page")!!.toInt()
+                val size = query.param("page_size")!!.toInt()
+                val all = entries.values.filter { q.isEmpty() || it.body.contains(q) }.sortedByDescending { it.date }
+                val slice = all.drop((page - 1) * size).take(size).map { EntryDto(it.id, it.date, it.body, it.version, Preview.of(it.body), it.images, it.createdAt, it.updatedAt) }
+                200 to ApiCodecs.data(ApiCodecs.PAGE).encodeToString(EntryPage(slice, page.toLong(), size.toLong(), all.size.toLong()))
+            }
+            r.method == "POST" && path == "/api/entries" -> {
+                val d = str("date")
+                if (d in entries) err(409, "DUPLICATE_DATE", "その日付にはすでに日記が存在します") else ok(201, add(d, str("body")))
+            }
+            path.startsWith("/api/entries/") -> {
+                val d = path.removePrefix("/api/entries/")
+                val e = entries[d] ?: return err(404, "NOT_FOUND", "日記が見つかりません")
+                when (r.method) {
+                    "GET" -> ok(200, e)
+                    "DELETE" -> { entries.remove(d); 204 to "" }
+                    "PUT" -> {
+                        val v = (body?.get("version") as JsonNumber).toLongOrNull()!!
+                        if (v != e.version) err(409, "VERSION_CONFLICT", "他の変更と競合しました。最新の内容を確認してください", e.version)
+                        else ok(200, EntryDto(e.id, e.date, str("body"), e.version + 1, "", e.images, e.createdAt, e.updatedAt).also { entries[d] = it })
+                    }
+                    else -> 405 to ""
+                }
+            }
+            else -> 404 to "404 page not found"
+        }
+    }
+}
+
+class WebTest {
+    private val server = FakeServer()
+
+    /** The app at [start]; requests are answered by [server] unless [manual]. */
+    private fun app(start: String, manual: Boolean = false): TestApp {
+        val t = TestApp(start)
+        if (!manual) t.http.auto = { server.handle(it) }
+        t.render { diaryApp(EntriesApi(t.http)) }
+        return t
+    }
+
+    private fun FakeHttp.Pending.answer(server: FakeServer) { val (s, b) = server.handle(request); respond(s, b) }
+
+    private fun TestApp.toasts() = find(".toast").map { it.text }
+
+    // --- list and detail ---
+
+    @Test
+    fun theListShowsEntriesAndPages() {
+        for (d in 1..12) server.add("2024-03-%02d".format2(d), "本文 $d")
+        val t = app("/")
+        assertEquals(10, t.find(".card").size)
+        assertEquals("2024年03月12日", t.find(".card-date").first().text)
+        assertTrue(t.text.contains("1 / 2 ページ（全 12 件）"))
+        t.click(t.byText("次へ", "button"))
+        assertEquals("/?page=2", t.navigation.location)
+        assertEquals(listOf("本文 2", "本文 1"), t.find(".card-preview").map { it.text })
+        t.click(t.byText("前へ", "button"))
+        assertEquals("/", t.navigation.location, "page 1 has no parameter")
+    }
+
+    @Test
+    fun anEmptyListSaysSo() {
+        val t = app("/")
+        assertTrue(t.text.contains("まだ日記がありません。"))
+        assertTrue(t.find(".pagination").isEmpty())
+    }
+
+    @Test
+    fun theDetailPageShowsTheBodyWithSafeLinks() {
+        server.add("2024-03-10", "見て https://example.com/a?b=1 と javascript:alert(1) <b>太字</b>")
+        val t = app("/2024-03-10")
+        assertTrue(t.text.contains("2024年03月10日の日記"))
+        val links = t.find("a.link")
+        assertEquals(listOf("https://example.com/a?b=1"), links.map { it.attributes["href"] })
+        assertEquals("_blank", links[0].attributes["target"])
+        assertTrue(t.first(".entry-body").text.contains("<b>太字</b>"), "markup stays text")
+        assertTrue(t.find("b").isEmpty())
+    }
+
+    @Test
+    fun deletingAsksFirst() {
+        server.add("2024-03-10", "消す")
+        val t = app("/2024-03-10")
+        t.dialogs.answers += false
+        t.click(t.byText("削除", "button"))
+        assertEquals(listOf("この日記を削除しますか？"), t.dialogs.asked)
+        assertTrue("2024-03-10" in server.entries)
+        t.click(t.byText("削除", "button"))
+        assertFalse("2024-03-10" in server.entries)
+        assertEquals("/", t.navigation.location)
+        assertEquals(listOf("日記を削除しました"), t.toasts())
+        assertTrue(t.text.contains("まだ日記がありません。"), "the list was fetched again")
+        t.timers.advance(3500)
+        assertEquals(emptyList(), t.toasts())
+    }
+
+    @Test
+    fun anUnknownEntryIsNotFound() {
+        val t = app("/2024-01-01")
+        assertTrue(t.text.contains("日記が見つかりませんでした。"))
+    }
+
+    @Test
+    fun searchWritesTheUrlAndShowsTheCount() {
+        server.add("2024-03-01", "晴れの日"); server.add("2024-03-02", "雨の日"); server.add("2024-03-03", "晴れ")
+        val t = app("/")
+        t.type(t.first("input[type=search]"), "  晴れ ")
+        t.submit(t.first("form.header-search"))
+        assertEquals("/search?q=%E6%99%B4%E3%82%8C", t.navigation.location)
+        assertTrue(t.text.contains("2 件見つかりました"))
+        assertEquals("晴れ", t.first("#q").properties["value"])
+        t.type(t.first("#q"), "雨")
+        t.submit(t.first("form.search-form"))
+        assertTrue(t.text.contains("1 件見つかりました"))
+        t.type(t.first("#q"), "なし")
+        t.submit(t.first("form.search-form"))
+        assertTrue(t.text.contains("該当する日記がありません。"))
+    }
+
+    // --- new entry ---
+
+    @Test
+    fun newEntryValidatesAndPosts() {
+        val t = app("/new")
+        assertEquals("2024-03-15", t.first("#date").properties["value"], "today in JST")
+        t.submit(t.first("form.entry-form"))
+        assertTrue(t.text.contains("本文を入力してください"))
+        t.type(t.first("#date"), "2024-03-16")
+        t.type(t.first("#body"), "明日の日記")
+        t.submit(t.first("form.entry-form"))
+        assertTrue(t.text.contains("未来の日付は選択できません"))
+        t.type(t.first("#date"), "2024-03-14")
+        t.submit(t.first("form.entry-form"))
+        assertEquals("明日の日記", server.entries.getValue("2024-03-14").body)
+        assertEquals("/2024-03-14", t.navigation.location)
+        assertEquals(listOf("日記を投稿しました"), t.toasts())
+        assertTrue(t.text.contains("明日の日記"), "the detail page shows the saved entry from the cache")
+    }
+
+    @Test
+    fun anExistingEntryForTheDateOpensTheEditor() {
+        server.add("2024-03-15", "もうある")
+        val t = app("/new")
+        assertEquals("/2024-03-15/edit", t.navigation.location)
+        assertEquals("もうある", t.first("#body").properties["value"])
+    }
+
+    /** AUTOSAVE_CONFLICT_DESIGN problem A: the page's own autosaved entry must not switch the screen. */
+    @Test
+    fun theAutosavedEntryDoesNotReplaceTheEditor() {
+        val t = app("/new")
+        t.type(t.first("#body"), "今日は晴れ")
+        t.timers.advance(30_000)
+        assertEquals("今日は晴れ", server.entries.getValue("2024-03-15").body)
+        assertTrue(t.text.contains("自動保存しました"))
+        assertEquals(true, t.first("#date").properties["readOnly"], "the date is fixed once the entry exists")
+        t.type(t.first("#body"), "今日は晴れ。散歩に行った。")
+        t.timers.advance(10 * 60_000) // time passes (the original refetched on focus here)
+        assertEquals("/new", t.navigation.location, "still on the new-entry page")
+        assertEquals("今日は晴れ。散歩に行った。", t.first("#body").properties["value"])
+        assertEquals("今日は晴れ。散歩に行った。", server.entries.getValue("2024-03-15").body, "the next autosave updated it")
+        assertEquals(2L, server.entries.getValue("2024-03-15").version)
+    }
+
+    // --- autosave queue (AUTOSAVE_CONFLICT_DESIGN problem B) ---
+
+    @Test
+    fun overlappingSavesBecomeOneFollowUpWithTheLatestText() {
+        server.add("2024-03-10", "元", version = 3)
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        t.type(t.first("#body"), "一")
+        t.timers.advance(30_000) // autosave starts
+        assertEquals(1, t.http.open.size)
+        t.type(t.first("#body"), "一二")
+        t.timers.advance(30_000) // a tick while saving: joins the next round
+        t.type(t.first("#body"), "一二三")
+        t.submit(t.first("form.entry-form")) // the button too
+        assertEquals(1, t.http.open.size, "still one request in flight")
+        t.http.open.single().answer(server)
+        val follow = t.http.open.single()
+        assertTrue(follow.request.body!!.contains("一二三") && follow.request.body!!.contains("\"version\":4"), follow.request.body)
+        follow.answer(server)
+        assertEquals("一二三", server.entries.getValue("2024-03-10").body)
+        assertEquals(t.http.requests.size, 3, "get, first save, one follow-up")
+        assertEquals("/2024-03-10", t.navigation.location, "the submit resolved with its round")
+    }
+
+    @Test
+    fun aFailedRoundFailsOnlyItsOwnCallers() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        t.type(t.first("#body"), "一")
+        t.timers.advance(30_000)
+        t.type(t.first("#body"), "一二")
+        t.submit(t.first("form.entry-form"))
+        t.http.open.single().answer(server) // the autosave's round succeeds
+        t.http.open.single().failNetwork() // the submit's round fails
+        assertEquals(listOf("更新に失敗しました"), t.toasts())
+        assertEquals("/2024-03-10/edit", t.navigation.location)
+        assertTrue(t.text.contains("自動保存に失敗しました"))
+    }
+
+    @Test
+    fun aConflictStopsAutosaveUntilResolved() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit")
+        server.entries["2024-03-10"] = server.entries.getValue("2024-03-10").let { EntryDto(it.id, it.date, "別のタブ", 2, "", it.images, it.createdAt, it.updatedAt) }
+        t.type(t.first("#body"), "自分の")
+        t.timers.advance(30_000)
+        assertTrue(t.text.contains("他のタブ/端末での変更を検知しました。"))
+        assertEquals(true, t.first("button.submit").properties["disabled"])
+        val requests = t.http.requests.size
+        t.timers.advance(5 * 30_000)
+        assertEquals(requests, t.http.requests.size, "no autosave while in conflict")
+
+        // Save mine anyway: asks, then saves over version 2.
+        t.dialogs.answers += true
+        t.click(t.first("button.force"))
+        assertEquals(listOf("サーバー上の他の変更を上書きして保存します。よろしいですか？"), t.dialogs.asked)
+        assertEquals("自分の", server.entries.getValue("2024-03-10").body)
+        assertEquals(3L, server.entries.getValue("2024-03-10").version)
+        assertFalse(t.text.contains("他のタブ"))
+    }
+
+    @Test
+    fun reloadingTakesTheServersText() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit")
+        server.entries["2024-03-10"] = server.entries.getValue("2024-03-10").let { EntryDto(it.id, it.date, "別のタブ", 2, "", it.images, it.createdAt, it.updatedAt) }
+        t.type(t.first("#body"), "自分の")
+        t.timers.advance(30_000)
+        t.click(t.first("button.reload"))
+        assertEquals("別のタブ", t.first("#body").properties["value"])
+        assertFalse(t.text.contains("他のタブ/端末"))
+        assertFalse(t.navigation.wouldWarnOnClose, "the reloaded text counts as saved")
+        t.type(t.first("#body"), "別のタブ＋追記")
+        t.timers.advance(30_000)
+        assertEquals("別のタブ＋追記", server.entries.getValue("2024-03-10").body)
+    }
+
+    @Test
+    fun leavingWithUnsavedTextAsksAndCancelsTheRequestInFlight() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        assertFalse(t.navigation.wouldWarnOnClose)
+        t.type(t.first("#body"), "書きかけ")
+        assertTrue(t.navigation.wouldWarnOnClose)
+        t.dialogs.answers += false
+        t.click(t.byText("一覧", "a"))
+        assertEquals(listOf(LEAVE_WARNING), t.dialogs.asked)
+        assertEquals("/2024-03-10/edit", t.navigation.location)
+        t.timers.advance(30_000) // a save starts
+        t.dialogs.answers += true
+        t.click(t.byText("一覧", "a"))
+        assertEquals("/", t.navigation.location)
+        assertEquals(1, t.http.cancelled, "the save in flight was aborted")
+        t.timers.advance(5 * 30_000)
+        assertTrue(t.http.requests.none { it.request.method == "PUT" && !it.task.isDone }, "no autosave after leaving")
+    }
+
+    @Test
+    fun savedTextDoesNotAsk() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit")
+        t.type(t.first("#body"), "保存済み")
+        t.submit(t.first("form.entry-form"))
+        assertEquals("/2024-03-10", t.navigation.location)
+        assertEquals(emptyList(), t.dialogs.asked)
+        assertEquals(listOf("日記を更新しました"), t.toasts())
+        assertTrue(t.text.contains("保存済み"))
+    }
+
+    @Test
+    fun apiErrorsAreShownAsTheServerWordsThem() {
+        val t = app("/new")
+        server.add("2024-03-15", "別のタブで作った") // created after the page checked
+        t.type(t.first("#body"), "x")
+        t.submit(t.first("form.entry-form"))
+        assertEquals(listOf("その日付にはすでに日記が存在します"), t.toasts())
+    }
+}
+
+private fun String.format2(d: Int) = replace("%02d", d.toString().padStart(2, '0'))

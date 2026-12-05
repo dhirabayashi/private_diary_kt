@@ -1,10 +1,18 @@
 package diary.web
 
-import diary.shared.AppInfo
+import diary.framework.ui.DomHost
+import diary.framework.ui.PLATFORM
+import diary.framework.ui.browserPlatform
+import diary.framework.ui.provide
+import diary.framework.ui.render
 import kotlinx.browser.document
 
-/** M1: an empty SPA shell. The UI framework and pages arrive in M3. */
+/** The browser entry point: the only code that touches the real platform (PLAN.md 2.5). */
 fun main() {
     val root = document.getElementById("app") ?: return
-    root.textContent = AppInfo.NAME
+    val platform = browserPlatform()
+    render(DomHost, root) {
+        provide(PLATFORM, platform)
+        diaryApp(EntriesApi(platform.http))
+    }
 }
