@@ -50,6 +50,7 @@ object JdkImportAllowlist {
         "java.net.Socket",
         "java.net.InetAddress",
         "java.net.InetSocketAddress",
+        "java.net.SocketAddress",
         "java.net.UnixDomainSocketAddress",
         "java.net.StandardProtocolFamily",
         "java.net.SocketTimeoutException",

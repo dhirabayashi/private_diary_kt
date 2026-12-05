@@ -145,6 +145,10 @@ React・Router・TanStack Query・React Hook Form・Zod・Tailwind はすべて�
 | `/data/images/` | `http.FileServer` で配信する。ディレクトリの一覧も返す | 画像のパスは互換にする。**ディレクトリの一覧は返さない**（画像のファイル名が全部見えてしまうため。互換の例外というよりセキュリティの修正）。Range には対応しない |
 | ZIP インポートの対象 | パスの階層を無視して、ファイル名が `yyyyMMdd.txt` のものをすべてテキストとして読む | `images/` の下にあるものはテキストとして扱わない（2.6 節）。Go 版のエクスポートには `.txt` の画像は入らない（アップロード時の拡張子の判定で弾かれる）ので、実際の影響はない |
 | chunked のリクエスト | Go の `net/http` は `Transfer-Encoding: chunked` のリクエストボディを受け付ける | **受け付けず 411 を返す**（2.2 節。リクエストスマグリング対策で、受信側の実装も減らせる）。意図した差分。ブラウザの `fetch` / XHR は `Content-Length` を付けて送るので、通常の操作には影響しない。互換テストでは差分を許す一覧に入れる |
+| SPA の配信 | `/api` の下以外の GET は、ファイルがなければすべて `index.html` を返す（`/missing.js` にも HTML を返す）。`http.FileServer` なので、ディレクトリの一覧も返し、`…/index.html` は `./` へリダイレクトする | 最後のセグメントに拡張子のないパスにだけ `index.html` を返し、ファイル名らしいパスは 404 にする。ディレクトリの一覧は返さない。配信するのは拡張子の一覧表にある種類だけ。強い ETag を付ける。意図した差分（API ではないので互換テストの対象外） |
+| エラー JSON のキーの順序 | `map` を `encoding/json` で書くので、キーがアルファベット順になる（`code`・`current_version`・`message`） | **同じ順序で書く**（framework/web の `renderError`。比べ方は順序を無視するが、出力も揃える） |
+| 環境変数が空のとき | `getenv` が空文字列を未設定として扱い、既定値を使う | **同じにする**（framework/config で、空の環境変数は未設定として扱う） |
+| HTTP 層のエラー応答の形 | `400 Bad Request` などを `text/plain`、`Connection: close` で返す。`Content-Length` と `Date` は付けない | 本文の書式（`<コード> <理由>`）は合わせた。`Content-Length` と `Date` は付けている。M2b でゴールデンデータと比べて決める |
 | 新しく増えるエラー | 認証（401）、CSRF（403）、レート制限（429）、画像のサイズ上限（413）、画像取り込みの理由（2.6 節） | 元にはないので、元と同じ形と文体（日本語の文）で新しく決める。互換テストの対象外 |
 
 #### 互換テストの仕組み
@@ -187,7 +191,7 @@ private_diary_kt/
 └── build-logic/     （ビルドツール）Gradle の規約プラグインと、0.1 節・0.2 節の検査
 ```
 
-パッケージ名の起点は `diary`（`diary.server`、`diary.lib.fs` など）。モジュールは必要になった時点で作る。M0 で作ったのは `shared`・`lib/fs`・`server`・`web`・`tools/probe` だけ。
+パッケージ名の起点は `diary`（`diary.server`、`diary.lib.fs` など）。モジュールは必要になった時点で作る。M1 の時点であるのは `lib/text`・`lib/time`・`lib/json`・`lib/log`・`lib/http`・`lib/fs`・`framework/di`・`framework/config`・`framework/web`・`shared`・`server`・`web`・`tools/probe`。`lib/concurrent` はまだ作っていない（M1 では common のコードにロックが要らなかった。必要になる M2a で作る）。
 
 アーキテクチャ（Handler → Service → Domain / Repository → Infra）は元の IMPLEMENTATION.md を踏襲する。
 
@@ -469,6 +473,7 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 10. ~~レビューで見つかった 4 点~~ → **決定**: (a) `org.jetbrains:annotations` と `kotlin-dom-api-compat` は stdlib の一部として許可する（0.1 節）。(b) TLS を S1 に前倒しし、認証と同時に入れる。平文で LAN に公開する設定は作らない（2.4 節）。(c) 永続的なソート済みマップを common に自作し、ロックは expect/actual にする（2.3 節）。(d) M2a の SQL は単一テーブルの範囲に絞る。DB は「使われない機能は作らない」の例外とし、LIKE は SQLite と同じ意味にする（2.3 節）。
 11. ~~計画の見直しで見つかった 5 点（2026-12-05）~~ → **決定**: (a) M0 の最初に git の初期化とリモートの作成を行う（4 章）。(b) SQL シェルはサーバーの起動中は使えない。意図した制約とする（2.3 節）。(c) chunked のリクエストへの 411 を、互換の表に意図した差分として載せる（1.5 節）。(d) ZIP インポートの一時ファイルは DB ファイルと同じディレクトリの `tmp/` に置き、空き容量はスプールの前と取り込みの前の 2 か所で確かめる（2.6 節）。(e) JS 側の検査は依存チェックまでとし、禁止 API の検査は JVM だけにする（0.1 節）。
 12. ~~M0 で決めたビルドの細部（2026-12-05）~~ → **決定**: (a) Kotlin は 2.5.0（M0 の時点の最新の安定版）にする。(b) native-image は GraalVM Community 25 を使う。Gradle のツールチェーン（foojay）が `~/.gradle/jdks` に取得し、CI では `graalvm/setup-graalvm` で入れる。GraalVM の Gradle プラグインは使わず、`build-logic` の `NativeImage` タスクで `native-image` を直接呼ぶ。(c) フロントエンドの成果物は Kotlin/JS の Gradle プラグイン標準の webpack でまとめる（ビルドツールなので対象外）。`kotlin-js-store/yarn.lock` はリポジトリに含める。
+13. ~~M1 で決めた実装の細部（2026-12-05）~~ → **決定**: (a) JSON の文字列の中の不正な UTF-8 と対になっていないサロゲートは、エラーにせず U+FFFD に置き換える（Go と同じ）。入れ子の深さの上限は Go と同じ 10000。(b) HTTP の行末は CRLF だけを認める（単独の LF は 400）。(c) タイムアウトは、見張り役のスレッドが期限を過ぎた接続を閉じる方式にする（読み込みと書き込みの両方に効く）。ボディと書き込みは「進んでいる限り延長」、ヘッダーは絶対時間。(d) リクエスト ID はログにだけ出し、応答には付けない（元の chi の `RequestID` も応答には付けない）。アクセスログにはクエリ文字列を出さない（検索語に日記の文が入りうるため）。(e) ヘルスチェックは `GET /healthz`。
 
 ## 6. 進捗と再開のためのメモ
 
@@ -476,19 +481,31 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 
 ### 6.1 現在の状態（2026-12-05 時点）
 
-- **計画**: この文書で確定（2026-12-05 に 5 章の 11・12 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
+- **計画**: この文書で確定（2026-12-05 に 5 章の 11〜13 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
 - **M0**: 完了（2026-12-05）。
   - リポジトリ: https://github.com/dhirabayashi/private_diary_kt （公開。`main` ブランチ）。公開の前に、個人情報・ローカルのパス・秘密情報が含まれていないことを確かめた。Gradle ラッパーの jar は IDE が同梱した 7.5 のものだったので、9.8.0 のものに作り直し、公式のチェックサムと一致することを確かめた。
-  - Gradle のマルチモジュール（`build-logic` の規約プラグイン: `diary.kmp-library`・`diary.jvm-library`・`diary.js-app`・`diary.native-app`）。
-  - native-image で "hello" を出すバイナリ（`./gradlew :server:nativeCompile` → `server/build/native/diary`。約 4.7MB、ビルドに約 30 秒）。
-  - 0.1 節と 0.2 節の検査。どれも違反を入れると失敗することを手で確かめた: 依存（JVM・JS）、禁止 API（バイトコード・import）、バイナリのパッケージ。`./gradlew build` が `check` の一部として実行する（バイナリの検査は `nativeCompile` の後に実行する）。
+  - Gradle のマルチモジュール（`build-logic` の規約プラグイン: `diary.kmp-library`・`diary.jvm-library`・`diary.js-app`・`diary.native-app`）、native-image のバイナリ、0.1 節と 0.2 節の検査、macOS arm64 の CI。
   - 「M0 で確認する」と書いた 4 項目はすべて確認済み（0.1 節、1.2 節、1.3 節に結果を書いた）。
-  - CI（`.github/workflows/ci.yml`。macOS arm64、`build` → `nativeCompile` → バイナリの実行 → 成果物のアップロード）。初回の実行は成功した（約 5 分）。CI の GraalVM は `graalvm/setup-graalvm` で入れるので、手元と版が少し違う（バイナリに入るパッケージの数が手元は 158、CI は 177）。
-- **次の作業**: M1（4 章）。
+- **M1**: 完了（2026-12-05。まだコミットしていない）。
+  - `lib/text`（UTF-8 の検証、パーセントエンコード、ASCII の補助）、`lib/time`（暦日、RFC 3339 を Go と同じ書式で、HTTP の日付）、`lib/json`（反復型のパーサ、Go と同じエスケープの書き出し、型付きコーデック）、`lib/log`（JSON Lines）。
+  - `lib/http`: 厳格なリクエスト解析、keep-alive、`Expect: 100-continue`、未読のボディの読み捨て、タイムアウト（ヘッダー・ボディ・書き込み・無操作）、同時接続数の上限、正常終了。
+  - `framework/di`（起動時に依存の欠けと循環を検出）、`framework/config`（全エラーをまとめて報告、秘密値は伏せる）、`framework/web`（ルーター、割り込み、例外とエラー応答の対応、セキュリティヘッダー、アクセスログ、静的リソースと SPA のフォールバック、テスト用クライアント、起動と正常終了）。
+  - `server`: 設定（元と同じ環境変数と既定値＋`DIARY_BIND`）、DI での組み立て、フロントエンドのバンドルをバイナリに埋め込み。
+  - ネイティブバイナリ（約 14MB）を起動して確かめた: `/` で SPA の空ページを返す、ETag で 304、`/api/` の下は 404、chunked には 411、`127.0.0.1` だけで待ち受ける、SIGTERM で正常終了する。
+  - テスト: JSONTestSuite（受け付けるべき 95 件・拒否すべき 188 件。どちらでもよい 35 件の扱いはテストで固定）、HTTP のリクエストスマグリング対策と上限、実ソケットでのタイムアウトと正常終了など。common のテストは JVM と JS の両方で実行する。
+- **次の作業**: M2a（4 章。DB の中核）。
+- **M2a で忘れずに扱うこと**:
+  - `DIARY_DB_PATH` の既定値は元と同じ `./diary.db`。元の SQLite のファイルが同じ場所にあると、自作 DB がそれを開いてしまう。**ファイルの先頭が SQLite のヘッダー（`SQLite format 3\0`）なら、開かずにエラーで止める**（移行は ZIP で行う。1.4 節）。
+- **M2b で忘れずに扱うこと**:
+  - 元のルーターは chi の `r.Route("/entries", …)` に `r.Get("/", …)` を登録しているので、`/api/entries` と `/api/entries/` の両方が一覧になる。framework/web のルーターは末尾のスラッシュを区別するので、両方のパスを登録する（ゴールデンデータで確かめる）。
+  - 1.5 節の「HTTP 層のエラー応答の形」をゴールデンデータで決める。
 - **M0 で分かった注意点**:
   - Gradle のツールチェーン機能で取得した GraalVM では、`bin/native-image` などのシンボリックリンクが空のファイルになる。そのため `lib/svm/bin/native-image` を直接呼んでいる（`diary.native-app.gradle.kts`）。
   - この Mac では `/usr/libexec/java_home` が JDK を見つけられない。そのため Gradle はコンパイル用の JDK 25（Temurin）も `~/.gradle/jdks` に取得している。最初に vendor を指定しないで試したときの Mandrel の tar.gz（約 190MB）も、そこに残っている（消してよい）。
   - 違反を入れて検査が失敗することを確かめる自動テストはまだない。検査のロジックを変えるときは、手で確かめ直す。
+- **M1 で分かった注意点**:
+  - JS では Long の計算が遅い。全数を回すテスト（暦日の 1〜9999 年など）は、JS で数秒かかる。mocha の時間制限を 30 秒にしてある（`diary.kmp-library`）。
+  - 0.2 節の文字コードの禁止は、パッケージ全体ではなくクラス単位（`Charset`・`CharsetDecoder`・`CharsetEncoder`・`StandardCharsets`）にした。JVM では stdlib の `CharacterCodingException` が `java.nio.charset` の例外クラスの別名なので、`decodeToString(throwOnInvalidSequence = true)` の例外を捕まえるだけで引っかかってしまうため。
 
 ### 6.2 元プロジェクト
 

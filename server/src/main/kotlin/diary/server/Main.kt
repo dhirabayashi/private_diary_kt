@@ -1,7 +1,39 @@
 package diary.server
 
+import diary.framework.config.ConfigException
+import diary.framework.config.ConfigReader
+import diary.framework.config.ConfigSource
+import diary.framework.web.WebApp
+import diary.framework.web.WebServer
+import diary.lib.http.HttpServerConfig
+import diary.lib.log.LogSink
+import diary.lib.log.Logger
 import diary.shared.AppInfo
+import java.net.InetSocketAddress
+import kotlin.system.exitProcess
 
-fun main() {
-    println(AppInfo.greeting("server"))
+private object StdoutSink : LogSink {
+    override fun write(line: String) = println(line)
+}
+
+fun main(args: Array<String>) {
+    val log = Logger(AppInfo.NAME, StdoutSink)
+    val reader = ConfigReader(ConfigSource(System.getenv(), args.toList()))
+    val config = AppConfig(reader)
+    try {
+        reader.finish()
+    } catch (e: ConfigException) {
+        System.err.println(e.message)
+        exitProcess(2)
+    }
+    log.info("starting", *reader.describe().toTypedArray())
+
+    val container = appContainer(config, log)
+    val server = WebServer(
+        app = container.get<WebApp>(),
+        config = HttpServerConfig(InetSocketAddress(config.bindAddress, config.port)),
+        log = log.child("http"),
+        onStopped = { container.close() },
+    )
+    server.runUntilShutdown()
 }

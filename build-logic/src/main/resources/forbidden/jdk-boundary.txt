@@ -24,7 +24,6 @@ java.util.logging.**
 java.sql.**
 javax.sql.**
 java.util.regex.**
-java.nio.charset.**
 java.io.ObjectInputStream
 java.io.ObjectOutputStream
 java.lang.reflect.**
@@ -34,3 +33,10 @@ java.util.TreeMap
 java.util.TreeSet
 java.util.concurrent.ConcurrentSkipListMap
 java.util.concurrent.ConcurrentSkipListSet
+
+@defaultMessage PLAN.md 0.2: use encodeToByteArray / decodeToString (the stdlib) or lib/text, not java.nio.charset
+java.nio.charset.Charset
+java.nio.charset.CharsetDecoder
+java.nio.charset.CharsetEncoder
+java.nio.charset.StandardCharsets
+java.nio.charset.spi.**

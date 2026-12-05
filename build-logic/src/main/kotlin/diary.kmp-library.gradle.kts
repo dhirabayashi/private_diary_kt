@@ -10,7 +10,12 @@ kotlin {
     jvmToolchain(25)
     jvm()
     js {
-        nodejs()
+        nodejs {
+            testTask {
+                // Long arithmetic is slow on JS; exhaustive tests (e.g. every date in 1..9999) need more than mocha's 2 s.
+                useMocha { timeout = "30s" }
+            }
+        }
     }
     sourceSets {
         commonTest.dependencies {

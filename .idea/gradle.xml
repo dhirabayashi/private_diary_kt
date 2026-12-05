@@ -3,10 +3,38 @@
   <component name="GradleSettings">
     <option name="linkedExternalProjectsSettings">
       <GradleProjectSettings>
+        <compositeConfiguration>
+          <compositeBuild compositeDefinitionSource="SCRIPT">
+            <builds>
+              <build path="$PROJECT_DIR$/build-logic" name="build-logic">
+                <projects>
+                  <project path="$PROJECT_DIR$/build-logic" />
+                </projects>
+              </build>
+            </builds>
+          </compositeBuild>
+        </compositeConfiguration>
         <option name="externalProjectPath" value="$PROJECT_DIR$" />
         <option name="modules">
           <set>
             <option value="$PROJECT_DIR$" />
+            <option value="$PROJECT_DIR$/build-logic" />
+            <option value="$PROJECT_DIR$/framework" />
+            <option value="$PROJECT_DIR$/framework/config" />
+            <option value="$PROJECT_DIR$/framework/di" />
+            <option value="$PROJECT_DIR$/framework/web" />
+            <option value="$PROJECT_DIR$/lib" />
+            <option value="$PROJECT_DIR$/lib/fs" />
+            <option value="$PROJECT_DIR$/lib/http" />
+            <option value="$PROJECT_DIR$/lib/json" />
+            <option value="$PROJECT_DIR$/lib/log" />
+            <option value="$PROJECT_DIR$/lib/text" />
+            <option value="$PROJECT_DIR$/lib/time" />
+            <option value="$PROJECT_DIR$/server" />
+            <option value="$PROJECT_DIR$/shared" />
+            <option value="$PROJECT_DIR$/tools" />
+            <option value="$PROJECT_DIR$/tools/probe" />
+            <option value="$PROJECT_DIR$/web" />
           </set>
         </option>
         <option name="myGradleHome" value="" />

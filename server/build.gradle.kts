@@ -5,9 +5,36 @@ plugins {
 dependencies {
     implementation(project(":shared"))
     implementation(project(":lib:fs"))
+    implementation(project(":lib:http"))
+    implementation(project(":lib:log"))
+    implementation(project(":framework:config"))
+    implementation(project(":framework:di"))
+    implementation(project(":framework:web"))
 }
 
 nativeApp {
     mainClass.set("diary.server.MainKt")
     imageName.set("diary")
+    // Run shutdown hooks on SIGTERM/SIGINT so the server stops gracefully.
+    extraArgs.add("--install-exit-handlers")
+}
+
+// Embed the frontend bundle under static/ (served by framework/web StaticResources).
+val webDist = configurations.create("webDist") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    attributes { attribute(Usage.USAGE_ATTRIBUTE, objects.named("diary-web-dist")) }
+}
+dependencies {
+    add(webDist.name, project(":web"))
+}
+tasks.processResources {
+    from(webDist) { into("static") }
+}
+
+tasks.register<JavaExec>("run") {
+    group = "application"
+    description = "Runs the server on the JVM."
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("diary.server.MainKt")
 }

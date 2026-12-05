@@ -15,7 +15,15 @@ dependencyResolutionManagement {
 rootProject.name = "private_diary_kt"
 
 include(
+    ":lib:text",
+    ":lib:time",
+    ":lib:json",
+    ":lib:log",
+    ":lib:http",
     ":lib:fs",
+    ":framework:di",
+    ":framework:config",
+    ":framework:web",
     ":shared",
     ":server",
     ":web",
