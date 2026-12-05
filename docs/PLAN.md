@@ -477,14 +477,13 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 ### 6.1 現在の状態（2026-12-05 時点）
 
 - **計画**: この文書で確定（2026-12-05 に 5 章の 11・12 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
-- **M0**: リモートと CI の初回実行を除いて完了。
-  - git リポジトリ（`main` ブランチ）を作った。まだコミットはしていない。
+- **M0**: 完了（2026-12-05）。
+  - リポジトリ: https://github.com/dhirabayashi/private_diary_kt （公開。`main` ブランチ）。公開の前に、個人情報・ローカルのパス・秘密情報が含まれていないことを確かめた。Gradle ラッパーの jar は IDE が同梱した 7.5 のものだったので、9.8.0 のものに作り直し、公式のチェックサムと一致することを確かめた。
   - Gradle のマルチモジュール（`build-logic` の規約プラグイン: `diary.kmp-library`・`diary.jvm-library`・`diary.js-app`・`diary.native-app`）。
   - native-image で "hello" を出すバイナリ（`./gradlew :server:nativeCompile` → `server/build/native/diary`。約 4.7MB、ビルドに約 30 秒）。
   - 0.1 節と 0.2 節の検査。どれも違反を入れると失敗することを手で確かめた: 依存（JVM・JS）、禁止 API（バイトコード・import）、バイナリのパッケージ。`./gradlew build` が `check` の一部として実行する（バイナリの検査は `nativeCompile` の後に実行する）。
   - 「M0 で確認する」と書いた 4 項目はすべて確認済み（0.1 節、1.2 節、1.3 節に結果を書いた）。
-  - CI の定義（`.github/workflows/ci.yml`。macOS arm64、`build` → `nativeCompile` → バイナリの実行 → 成果物のアップロード）。**まだ GitHub で動かしていない。**
-- **残り（M0）**: GitHub のリモートを作り（公開か非公開かは利用者が決める）、最初のコミットを push して、CI が通ることを確かめる。
+  - CI（`.github/workflows/ci.yml`。macOS arm64、`build` → `nativeCompile` → バイナリの実行 → 成果物のアップロード）。初回の実行は成功した（約 5 分）。CI の GraalVM は `graalvm/setup-graalvm` で入れるので、手元と版が少し違う（バイナリに入るパッケージの数が手元は 158、CI は 177）。
 - **次の作業**: M1（4 章）。
 - **M0 で分かった注意点**:
   - Gradle のツールチェーン機能で取得した GraalVM では、`bin/native-image` などのシンボリックリンクが空のファイルになる。そのため `lib/svm/bin/native-image` を直接呼んでいる（`diary.native-app.gradle.kts`）。
