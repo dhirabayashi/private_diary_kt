@@ -156,12 +156,116 @@ class FileDatabaseTest {
         }
     }
 
+    /** True if another process can take the lock on [walFile] (it runs a one-file Java program). */
+    private fun lockableFromAnotherProcess(walFile: Path): Boolean {
+        val probe = dir.resolve("LockProbe.java")
+        probe.writeBytes(
+            """
+            import java.nio.channels.FileChannel;
+            import java.nio.file.*;
+            public class LockProbe {
+                public static void main(String[] a) throws Exception {
+                    try (FileChannel c = FileChannel.open(Path.of(a[0]), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                        System.exit(c.tryLock() != null ? 0 : 3);
+                    }
+                }
+            }
+            """.trimIndent().encodeToByteArray(),
+        )
+        val java = ProcessHandle.current().info().command().orElse("java")
+        val p = ProcessBuilder(java, probe.toString(), walFile.toString()).inheritIO().start()
+        return when (val code = p.waitFor()) {
+            0 -> true
+            3 -> false
+            else -> error("lock probe failed with exit code $code")
+        }
+    }
+
     @Test
     fun theDatabaseIsLockedWhileOpen() {
         Database.open(path).use {
             assertFailsWith<DbLockedException> { Database.open(path) }
+            // The same file through another path (a symbolic link to the directory) is the same DB.
+            val link = Files.createSymbolicLink(dir.resolve("link"), dir)
+            assertFailsWith<DbLockedException> { Database.open(link.resolve("diary.db")) }
+            assertFailsWith<DbLockedException> { Database.open(dir.resolve("./diary.db")) }
+            // The failed attempts must not have released the lock (POSIX locks are dropped when the
+            // process closes any descriptor of the file).
+            assertFalse(lockableFromAnotherProcess(wal), "another process could take the lock")
         }
+        assertTrue(lockableFromAnotherProcess(wal), "closing releases the lock")
         Database.open(path).close()
+    }
+
+    @Test
+    fun closeWaitsForATransactionThatIsWriting() {
+        val db = Database.open(path)
+        db.withConnection { it.execute("CREATE TABLE t (v INTEGER)") }
+        val inside = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val writer = Thread {
+            db.withConnection { c ->
+                c.transaction {
+                    c.execute("INSERT INTO t VALUES (1)")
+                    inside.countDown()
+                    release.await()
+                }
+            }
+        }.apply { start() }
+        inside.await()
+        val closer = Thread { db.close() }.apply { start() }
+        closer.join(300)
+        assertTrue(closer.isAlive, "close waits for the writer")
+        release.countDown()
+        writer.join()
+        closer.join()
+        Database.open(path).use { assertEquals(1, count(it)); ok(it) }
+    }
+
+    @Test
+    fun closeGivesUpOnAWriterThatDoesNotFinish() {
+        val db = Database.open(path, DatabaseOptions(busyTimeoutMillis = 200))
+        db.withConnection { it.execute("CREATE TABLE t (v INTEGER)"); it.execute("INSERT INTO t VALUES (1)") }
+        val inside = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        var failure: Throwable? = null
+        val writer = Thread {
+            db.withConnection { c ->
+                try {
+                    c.transaction {
+                        c.execute("INSERT INTO t VALUES (2)")
+                        inside.countDown()
+                        release.await()
+                    }
+                } catch (e: Throwable) {
+                    failure = e
+                }
+            }
+        }.apply { start() }
+        inside.await()
+        db.close() // returns after the timeout, without a final snapshot
+        release.countDown()
+        writer.join()
+        assertTrue(failure is DbClosedException, "the late commit fails: $failure")
+        Database.open(path).use { assertEquals(1, count(it)); ok(it) }
+    }
+
+    @Test
+    fun aFailedWalResetDoesNotBreakTheNextOpen() {
+        Database.open(path, DatabaseOptions(checkpointWalBytes = 300)).use { db ->
+            db.withConnection { c ->
+                c.execute("CREATE TABLE t (v TEXT)")
+                FilePersistence.failWalHeaderWriteForTest = true
+                try {
+                    // Each checkpoint writes the snapshot, empties the WAL and then fails.
+                    repeat(30) { c.execute("INSERT INTO t VALUES (?)", "x".repeat(40)) }
+                } finally {
+                    FilePersistence.failWalHeaderWriteForTest = false
+                }
+                c.execute("INSERT INTO t VALUES ('last')")
+            }
+            Database.open(crashCopy("reset")).use { assertEquals(31, count(it)); ok(it) }
+        }
     }
 
     @Test

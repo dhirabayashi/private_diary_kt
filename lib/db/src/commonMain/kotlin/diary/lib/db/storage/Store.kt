@@ -124,12 +124,16 @@ interface Persistence {
     /** Makes the commit durable. Throws [diary.lib.db.DbIoException] if it could not; then nothing was committed. */
     fun commit(seq: Long, ops: List<Op>, newState: StoreState)
 
-    /** Called once when the DB closes, with the final state. */
-    fun close(finalState: StoreState)
+    /**
+     * Called once when the DB closes. [finalState] is the last committed state, to be written as the
+     * snapshot; null when a writer could not be waited for, so its state is unknown: then the files
+     * are only released, and the next open replays the WAL.
+     */
+    fun close(finalState: StoreState?)
 
     object None : Persistence {
         override fun commit(seq: Long, ops: List<Op>, newState: StoreState) = Unit
-        override fun close(finalState: StoreState) = Unit
+        override fun close(finalState: StoreState?) = Unit
     }
 }
 
@@ -180,13 +184,15 @@ class StoreWriter(val base: StoreState) : TreeSource {
 /** The shared storage engine of one open DB: the current state, the writer lock and persistence. */
 class Store(initial: StoreState, private val persistence: Persistence) {
     private val current = AtomicRef(initial)
-    private var closed = false
+
+    /** Set under [writeLock] (or when waiting for it timed out); read by other threads, hence atomic. */
+    private val closed = AtomicRef(false)
 
     /** Held by the one transaction that may write. */
     val writeLock = Lock()
 
     fun snapshot(): StoreState {
-        if (closed) throw DbClosedException("the database is closed")
+        if (closed.get()) throw DbClosedException("the database is closed")
         return current.get()
     }
 
@@ -195,7 +201,7 @@ class Store(initial: StoreState, private val persistence: Persistence) {
      * (the caller checks this when the lock is taken). On failure nothing changes.
      */
     fun commit(writer: StoreWriter) {
-        if (closed) throw DbClosedException("the database is closed")
+        if (closed.get()) throw DbClosedException("the database is closed")
         check(writer.base === current.get()) { "writer is not based on the current state" }
         if (writer.operations.isEmpty()) return
         val seq = writer.base.seq + 1
@@ -204,9 +210,26 @@ class Store(initial: StoreState, private val persistence: Persistence) {
         current.set(newState)
     }
 
-    fun close() {
-        if (closed) return
-        closed = true
-        persistence.close(current.get())
+    /**
+     * Closes the store. Waits up to [timeoutMillis] for a transaction that is writing, so that closing
+     * never races a commit (which could fold an old state into the snapshot and empty the WAL under
+     * a commit that is about to be reported as done). If the writer does not finish in time, the
+     * files are released without a final snapshot; its commit then fails, or, if it already reached
+     * the WAL, is replayed on the next open.
+     */
+    fun close(timeoutMillis: Long) {
+        if (writeLock.tryLock(timeoutMillis)) {
+            try {
+                if (closed.get()) return
+                closed.set(true)
+                persistence.close(current.get())
+            } finally {
+                writeLock.unlock()
+            }
+        } else {
+            if (closed.get()) return
+            closed.set(true)
+            persistence.close(null)
+        }
     }
 }

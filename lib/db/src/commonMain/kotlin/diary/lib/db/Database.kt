@@ -53,10 +53,11 @@ class Database internal constructor(internal val store: Store, val options: Data
     fun <T> withConnection(block: (Connection) -> T): T = connect().use(block)
 
     /**
-     * Closes the DB. The file DB writes a final snapshot. Open connections become unusable;
-     * a transaction still open in one is lost.
+     * Closes the DB. Waits (up to the busy timeout) for a transaction that is writing to finish; then
+     * the file DB writes a final snapshot. Open connections become unusable; a transaction still open
+     * in one after the wait is lost.
      */
-    override fun close() = store.close()
+    override fun close() = store.close(options.busyTimeoutMillis)
 
     companion object {
         /** A DB that lives only in memory (tests, and the JS target). */

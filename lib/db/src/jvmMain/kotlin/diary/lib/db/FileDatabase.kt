@@ -29,7 +29,9 @@ import java.nio.file.StandardOpenOption
  *
  * The WAL file is also the lock: it is locked with `FileChannel.tryLock` for as long as the DB is
  * open, so a second open (another process, or the SQL shell while the server runs) fails at once
- * with [DbLockedException].
+ * with [DbLockedException]. A second open in the same process is refused before the WAL file is even
+ * opened: these are POSIX record locks, which the OS drops as soon as the process closes *any*
+ * descriptor of the file, so a failed second attempt would otherwise silently unlock the first.
  */
 fun Database.Companion.open(path: Path, options: DatabaseOptions = DatabaseOptions()): Database {
     val persistence = FilePersistence.open(path.toAbsolutePath(), options.checkpointWalBytes)
@@ -48,6 +50,8 @@ internal class FilePersistence private constructor(
     private val wal: FileChannel,
     private val lock: FileLock,
     private val checkpointBytes: Long,
+    /** This DB's entry in the set of DBs open in the process. */
+    private val id: Path,
 ) : Persistence {
     lateinit var loadedState: StoreState
         private set
@@ -62,6 +66,19 @@ internal class FilePersistence private constructor(
     companion object {
         private val HEADER_SIZE = Codec.WAL_MAGIC.size.toLong()
 
+        /** The DBs open in this process, by the real path of their directory plus file name. */
+        private val openInProcess = HashSet<Path>()
+
+        /** Test hook: makes [resetWal] fail after truncating, as an I/O error there would. */
+        @Volatile
+        internal var failWalHeaderWriteForTest = false
+
+        private fun identity(path: Path): Path = try {
+            path.parent.toRealPath().resolve(path.fileName)
+        } catch (e: IOException) {
+            throw DbIoException("cannot resolve ${path.parent}: ${e.message}", e)
+        }
+
         fun walPathOf(path: Path): Path = path.resolveSibling(path.fileName.toString() + "-wal")
         fun tmpPathOf(path: Path): Path = path.resolveSibling(path.fileName.toString() + "-tmp")
 
@@ -73,6 +90,19 @@ internal class FilePersistence private constructor(
             val existing = Files.exists(path)
             if (existing) checkNotSqlite(path)
 
+            val id = identity(path)
+            synchronized(openInProcess) {
+                if (!openInProcess.add(id)) throw DbLockedException("the database is already open in this process: $path")
+            }
+            try {
+                return openLocked(path, existing, id, checkpointBytes)
+            } catch (e: Throwable) {
+                synchronized(openInProcess) { openInProcess.remove(id) }
+                throw e
+            }
+        }
+
+        private fun openLocked(path: Path, existing: Boolean, id: Path, checkpointBytes: Long): FilePersistence {
             val walPath = walPathOf(path)
             val walExisted = Files.exists(walPath)
             val wal = try {
@@ -92,11 +122,11 @@ internal class FilePersistence private constructor(
                 wal.close()
                 throw DbLockedException("the database is in use by another process (or already open in this one): $path")
             }
-            val p = FilePersistence(path, wal, lock, checkpointBytes)
+            val p = FilePersistence(path, wal, lock, checkpointBytes, id)
             try {
                 p.load(existing, walExisted)
             } catch (e: Throwable) {
-                p.release()
+                p.closeFiles()
                 throw e
             }
             return p
@@ -202,6 +232,7 @@ internal class FilePersistence private constructor(
     /** Empties the WAL down to its header. The directory is fsynced too, for a newly created WAL. */
     private fun resetWal() {
         wal.truncate(0)
+        if (failWalHeaderWriteForTest) throw IOException("injected failure")
         writeFully(wal, Codec.WAL_MAGIC, 0)
         Durability.syncFile(wal)
         Durability.syncDirectory(dir)
@@ -210,9 +241,15 @@ internal class FilePersistence private constructor(
     override fun commit(seq: Long, ops: List<Op>, newState: StoreState) {
         broken?.let { throw DbClosedException("an earlier write failed; reopen the database (${it.message})") }
         val record = Codec.encodeWalRecord(seq, ops)
-        val end: Long
+        var end: Long
         try {
             end = wal.size()
+            if (end < HEADER_SIZE) {
+                // An earlier checkpoint emptied the WAL but failed before writing its header.
+                wal.truncate(0)
+                writeFully(wal, Codec.WAL_MAGIC, 0)
+                end = HEADER_SIZE
+            }
             writeFully(wal, record, end)
             Durability.syncFile(wal)
         } catch (e: IOException) {
@@ -251,15 +288,24 @@ internal class FilePersistence private constructor(
         }
     }
 
-    override fun close(finalState: StoreState) {
+    override fun close(finalState: StoreState?) {
         try {
-            if (broken == null && wal.size() > HEADER_SIZE) checkpoint(finalState)
+            if (finalState != null && broken == null && wal.size() > HEADER_SIZE) checkpoint(finalState)
         } finally {
             release()
         }
     }
 
+    /** Releases the lock and the files without writing anything (also when opening fails). */
     fun release() {
+        try {
+            closeFiles()
+        } finally {
+            synchronized(openInProcess) { openInProcess.remove(id) }
+        }
+    }
+
+    private fun closeFiles() {
         try {
             if (lock.isValid) lock.release()
         } finally {
