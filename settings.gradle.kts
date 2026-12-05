@@ -28,8 +28,10 @@ include(
     ":framework:di",
     ":framework:config",
     ":framework:web",
+    ":framework:data",
     ":shared",
     ":server",
     ":web",
     ":tools:probe",
+    ":compat-tests",
 )

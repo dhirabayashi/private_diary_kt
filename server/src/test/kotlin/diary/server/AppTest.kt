@@ -8,6 +8,7 @@ import diary.lib.log.Logger
 import diary.lib.log.MemoryLogSink
 import diary.lib.db.Database
 import diary.lib.db.open
+import diary.server.entries.EntryService
 import kotlin.io.path.deleteRecursively
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -15,7 +16,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class AppTest {
-    private val client = TestClient(buildWebApp(Logger("t", MemoryLogSink())))
+    private val client = TestClient(
+        buildWebApp(Logger("t", MemoryLogSink()), EntryService(openDataStore(Database.inMemory(), kotlin.time.Clock.System))),
+    )
 
     @Test
     fun servesEmbeddedSpa() {
@@ -31,7 +34,7 @@ class AppTest {
 
     @Test
     fun apiAndDataPathsAreNotSpa() {
-        assertEquals(404, client.get("/api/entries").status)
+        assertEquals(404, client.get("/api/nope").status)
         assertEquals(404, client.get("/data/images/x.png").status)
         assertEquals("ok\n", client.get("/healthz").text)
     }

@@ -35,7 +35,11 @@ data class HttpLimits(
 )
 
 /** A request the server must answer with [status] and then close the connection. */
-class HttpProtocolError(val status: Int, val detail: String) : Exception("$status: $detail")
+/**
+ * A request the server cannot accept. [detail] is for logs; [public] is appended to the response body
+ * after the status (`400 Bad Request: <public>`), as Go's net/http does for the same cases (PLAN.md 1.5).
+ */
+class HttpProtocolError(val status: Int, val detail: String, val public: String? = null) : Exception("$status: $detail")
 
 /**
  * Strict parser for the request head (RFC 9112), PLAN.md 2.2:
@@ -82,8 +86,12 @@ object RequestHeadParser {
             fields += parseField(bytes)
         }
         val headers = Headers(fields)
-        if (version == HttpVersion.HTTP_1_1 && headers.getAll("Host").size != 1) {
-            throw HttpProtocolError(400, "missing or repeated Host")
+        if (version == HttpVersion.HTTP_1_1) {
+            when (headers.getAll("Host").size) {
+                0 -> throw HttpProtocolError(400, "missing Host", "missing required Host header")
+                1 -> Unit
+                else -> throw HttpProtocolError(400, "repeated Host", "too many Host headers")
+            }
         }
         return RequestHead(method, target, version, headers)
     }
@@ -101,7 +109,7 @@ object RequestHeadParser {
         val version = HttpVersion.entries.firstOrNull { it.text == versionText }
             ?: if (versionText.length == 8 && versionText.startsWith("HTTP/") && Ascii.isDigit(versionText[5]) &&
                 versionText[6] == '.' && Ascii.isDigit(versionText[7])
-            ) throw HttpProtocolError(HttpStatus.HTTP_VERSION_NOT_SUPPORTED, "unsupported version")
+            ) throw HttpProtocolError(HttpStatus.HTTP_VERSION_NOT_SUPPORTED, "unsupported version", "unsupported protocol version")
             else throw HttpProtocolError(400, "malformed version")
         // Origin-form only: "/" followed by visible ASCII, no fragment.
         if (target.isEmpty() || target[0] != '/' || target.any { it < '!' || it > '~' || it == '#' }) {

@@ -42,6 +42,9 @@ jobs:
           curl -s http://127.0.0.1:18080/ | grep -q '<div id="app">'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/web.js)" = 200
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/nothing)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 201
+          curl -s http://127.0.0.1:18080/api/entries/2024-03-15 | grep -q '"body":"smoke"'
+          curl -s 'http://127.0.0.1:18080/api/entries?q=smo' | grep -q '"total":1'
           if echo 'SELECT 1;' | "$bin" sql; then echo "the shell opened a DB held by the server"; exit 1; fi
           kill -TERM "$pid"
           wait "$pid" || true
@@ -51,6 +54,7 @@ jobs:
           echo 'SELECT COUNT(*) FROM t; PRAGMA integrity_check;' | "$bin" sql | tee out.txt
           grep -q '^2' out.txt
           grep -q '^ok' out.txt
+          echo 'SELECT body FROM entries;' | "$bin" sql | grep -q '^smoke'
 
       - uses: actions/upload-artifact@v7
         with:

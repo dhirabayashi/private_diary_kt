@@ -187,6 +187,16 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
         return PreparedStatement(this, db.parse(sql), sql)
     }
 
+    /**
+     * Prepares a statement built as a syntax tree (framework/data's DSL, PLAN.md 2.5): no SQL text is
+     * involved, so values can only arrive through placeholders. [statement]'s `Param` nodes must be
+     * numbered 1..[ParsedStatement.parameterCount].
+     */
+    fun prepare(statement: ParsedStatement): PreparedStatement {
+        checkOpen()
+        return PreparedStatement(this, statement, "<statement built by code>")
+    }
+
     fun execute(sql: String, vararg params: Any?): ExecResult = prepare(sql).bindAll(*params).execute()
 
     fun query(sql: String, vararg params: Any?): ResultSet = prepare(sql).bindAll(*params).query()

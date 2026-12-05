@@ -5,6 +5,8 @@ import diary.framework.config.ConfigReader
 import diary.framework.config.ConfigSource
 import diary.framework.web.WebApp
 import diary.framework.web.WebServer
+import diary.framework.data.MigrationException
+import diary.framework.data.SchemaMismatchException
 import diary.lib.db.DbException
 import diary.lib.http.HttpServerConfig
 import diary.lib.log.LogSink
@@ -37,6 +39,12 @@ fun main(args: Array<String>) {
         appContainer(config, log)
     } catch (e: DbException) {
         log.error("cannot open the database", "path" to config.dbPath, "error" to e.message)
+        exitProcess(1)
+    } catch (e: MigrationException) {
+        log.error("cannot migrate the database", "path" to config.dbPath, "error" to e.message)
+        exitProcess(1)
+    } catch (e: SchemaMismatchException) {
+        log.error("the database schema does not match this program", "path" to config.dbPath, "problems" to e.problems)
         exitProcess(1)
     }
     val server = WebServer(

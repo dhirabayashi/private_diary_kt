@@ -44,6 +44,11 @@ class WebAppBuilder internal constructor(val log: Logger) {
     internal val root = RouteNode()
     var errors: WebErrors = WebErrors()
     var defaultRouteOptions: RouteOptions = RouteOptions()
+    /**
+     * Whether GET routes also answer HEAD. On by default (RFC 9110); an app that must match a
+     * server answering 405 to HEAD (the original's router, PLAN.md 1.5) turns it off.
+     */
+    var autoHead: Boolean = true
 
     fun install(plugin: Plugin) = plugin.install(this)
     fun intercept(i: Interceptor) { interceptors += i }
@@ -68,7 +73,7 @@ fun webApp(log: Logger, block: WebAppBuilder.() -> Unit): WebApp = WebAppBuilder
 
 class WebApp internal constructor(b: WebAppBuilder) : HttpHandler {
     private val log = b.log
-    private val router = Router(b.root)
+    private val router = Router(b.root, b.autoHead)
     private val interceptors = b.interceptors.toList()
     private val transformers = b.transformers.toList()
     private val observers = b.observers.toList()

@@ -19,8 +19,10 @@
           <set>
             <option value="$PROJECT_DIR$" />
             <option value="$PROJECT_DIR$/build-logic" />
+            <option value="$PROJECT_DIR$/compat-tests" />
             <option value="$PROJECT_DIR$/framework" />
             <option value="$PROJECT_DIR$/framework/config" />
+            <option value="$PROJECT_DIR$/framework/data" />
             <option value="$PROJECT_DIR$/framework/di" />
             <option value="$PROJECT_DIR$/framework/web" />
             <option value="$PROJECT_DIR$/lib" />

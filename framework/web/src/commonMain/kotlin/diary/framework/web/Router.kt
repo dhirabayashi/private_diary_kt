@@ -74,17 +74,18 @@ sealed interface RouteMatch {
     data object NotFound : RouteMatch
 }
 
-class Router internal constructor(private val root: RouteNode) {
+/** [autoHead]: a GET route also answers HEAD (the HTTP server sends no body for HEAD). */
+class Router internal constructor(private val root: RouteNode, private val autoHead: Boolean = true) {
     /** Matches a raw path. Each segment is percent-decoded on its own, so `%2F` never splits a segment. */
     fun match(method: String, rawPath: String): RouteMatch {
         val raw = rawPath.split('/').drop(1)
         val segments = raw.map { PercentEncoding.decode(it) ?: return RouteMatch.NotFound }
         val params = HashMap<String, String>()
         val node = root.match(segments, 0, params) ?: return RouteMatch.NotFound
-        val ep = node.endpoints[method] ?: if (method == "HEAD") node.endpoints["GET"] else null
+        val ep = node.endpoints[method] ?: if (method == "HEAD" && autoHead) node.endpoints["GET"] else null
         if (ep != null) return RouteMatch.Found(ep, params)
         val allowed = node.endpoints.keys.toMutableList()
-        if ("GET" in allowed && "HEAD" !in allowed) allowed += "HEAD"
+        if (autoHead && "GET" in allowed && "HEAD" !in allowed) allowed += "HEAD"
         return RouteMatch.MethodNotAllowed(allowed)
     }
 }

@@ -1,0 +1,210 @@
+package diary.compat
+
+/**
+ * One request of the compatibility scenario. `${today}` and `${tomorrow}` (JST) in the target and body
+ * are filled in when the step runs, so the golden data stays valid on later days.
+ */
+class Step(
+    val name: String,
+    val method: String,
+    val target: String,
+    val body: ByteArray? = null,
+    val headers: List<Pair<String, String>> = emptyList(),
+    /** Sent instead of a request built from the fields above (malformed requests). */
+    val raw: String? = null,
+) {
+    fun bytes(dates: Dates): ByteArray {
+        raw?.let { return dates.fill(it).encodeToByteArray() }
+        val b = body?.let { dates.fill(it) }
+        val head = StringBuilder()
+        head.append(method).append(' ').append(dates.fill(target)).append(" HTTP/1.1\r\n")
+        head.append("Host: 127.0.0.1\r\n")
+        for ((k, v) in headers) head.append(k).append(": ").append(v).append("\r\n")
+        if (b != null && headers.none { it.first.equals("Transfer-Encoding", true) }) head.append("Content-Length: ").append(b.size).append("\r\n")
+        head.append("Connection: close\r\n\r\n")
+        return head.toString().encodeToByteArray() + (b ?: ByteArray(0))
+    }
+}
+
+/** Today and tomorrow in JST, as `yyyy-MM-dd`. */
+class Dates(val today: String, val tomorrow: String) {
+    fun fill(s: String) = s.replace("\${today}", today).replace("\${tomorrow}", tomorrow)
+
+    /** Replaces the placeholders in UTF-8 bytes (the bodies may hold invalid UTF-8 on purpose). */
+    fun fill(b: ByteArray): ByteArray {
+        val marker = "\${".encodeToByteArray()
+        if (!contains(b, marker)) return b
+        return fill(b.decodeToString()).encodeToByteArray()
+    }
+
+    private fun contains(b: ByteArray, p: ByteArray): Boolean =
+        (0..b.size - p.size).any { i -> p.indices.all { b[i + it] == p[it] } }
+
+    companion object {
+        fun now(): Dates {
+            val jst = java.time.OffsetDateTime.now(java.time.ZoneOffset.ofHours(9)).toLocalDate()
+            return Dates(jst.toString(), jst.plusDays(1).toString())
+        }
+    }
+}
+
+private fun json(s: String) = s.encodeToByteArray()
+
+private fun post(name: String, body: String) = Step(name, "POST", "/api/entries", json(body))
+private fun postBytes(name: String, body: ByteArray) = Step(name, "POST", "/api/entries", body)
+private fun put(name: String, date: String, body: String) = Step(name, "PUT", "/api/entries/$date", json(body))
+private fun get(name: String, target: String) = Step(name, "GET", target)
+
+/**
+ * The scenario (PLAN.md 1.5). It runs top to bottom against an empty database, so ids and results
+ * depend on the order. Steps that the Kotlin version answers differently on purpose are listed in
+ * [CompatTest.allowedDifferences]; they come last when they would change the data.
+ */
+val SCENARIO: List<Step> = buildList {
+    // --- empty list, both spellings of the collection path ---
+    add(get("list-empty", "/api/entries"))
+    add(get("list-empty-slash", "/api/entries/"))
+
+    // --- create ---
+    add(post("create-ok", """{"date":"2024-03-15","body":"最初の日記"}"""))
+    add(post("create-ok-trim", "{\"date\":\"2024-03-16\",\"body\":\"  前後に空白  \\n\\t\"}"))
+    add(post("create-long", """{"date":"2024-03-17","body":"${"あ".repeat(150)}"}"""))
+    add(post("create-emoji-at-boundary", """{"date":"2024-03-18","body":"${"あ".repeat(99)}😀${"い".repeat(5)}"}"""))
+    add(post("create-unicode-spaces", "{\"date\":\"2024-03-19\",\"body\":\"\\u3000\\u00a0\\u0085全角空白\\u2003\\u3000\"}"))
+    add(post("create-zero-width-space", "{\"date\":\"2024-03-20\",\"body\":\"\\u200bゼロ幅\\u200b\"}"))
+    add(post("create-html-escapes", "{\"date\":\"2024-03-21\",\"body\":\"<b>&amp;</b> \\u2028\\u2029 \\\"q\\\" \\\\ \\u0001\"}"))
+    add(post("create-search-target", """{"date":"2024-03-22","body":"ABC abc 100% a_b x%y"}"""))
+    add(post("create-path-like", """{"date":"2024-03-23","body":"検索用 aXb"}"""))
+    add(post("create-today", """{"date":"${'$'}{today}","body":"今日"}"""))
+    add(post("create-duplicate", """{"date":"2024-03-15","body":"重複"}"""))
+    add(post("create-future", """{"date":"${'$'}{tomorrow}","body":"明日"}"""))
+    add(post("create-far-future", """{"date":"2099-12-31","body":"未来"}"""))
+    add(post("create-year-zero", """{"date":"0000-01-01","body":"西暦0年"}"""))
+    add(post("create-leap-day", """{"date":"2024-02-29","body":"閏日"}"""))
+    for ((i, d) in listOf(
+        "2024/03/15", "20240315", "", "2024-02-30", "2023-02-29", "2024-13-01", "2024-00-10", "2024-01-00",
+        "2024-1-01", " 2024-01-01", "2024-01-01 ", "2024-01-01T00:00:00", "１２３４-01-01", "-024-01-01", "+024-01-01", "2024-01-32",
+    ).withIndex()) {
+        add(post("create-invalid-date-$i", """{"date":"$d","body":"x"}"""))
+    }
+    add(post("create-missing-date", """{"body":"日付なし"}"""))
+    add(post("create-null", "null"))
+
+    // --- JSON quirks of Go's decoder ---
+    add(post("json-case-insensitive-keys", """{"DATE":"2024-04-01","Body":"大文字のキー"}"""))
+    add(post("json-trailing-data", """{"date":"2024-04-02","body":"後ろにゴミ"} trailing {"""))
+    add(post("json-unknown-keys", """{"date":"2024-04-03","body":"不明なキー","extra":[1,{"a":null}]}"""))
+    add(post("json-null-body", """{"date":"2024-04-04","body":null}"""))
+    add(post("json-duplicate-keys", """{"date":"2099-01-01","body":"a","date":"2024-04-05","body":"後勝ち"}"""))
+    add(post("json-kelvin-and-long-s", "{\"date\":\"2024-04-06\",\"boDy\":\"x\",\"body\":\"先\",\"BODY\":\"後\"}"))
+    add(postBytes("json-invalid-utf8-in-string", byteArrayOf(*json("""{"date":"2024-04-07","body":"a"""), 0xff.toByte(), 0xe3.toByte(), 0x81.toByte(), *json("""b"}"""))))
+    add(post("json-escaped-surrogates", "{\"date\":\"2024-04-08\",\"body\":\"\\ud83d\\ude00 \\ud800 \\udc00x\"}"))
+
+    // --- JSON errors ---
+    for ((i, b) in listOf(
+        "", "   \n", "{", "x", "{\"date\"", "{\"date\":", "{\"date\":\"2024", "[", "[1,", "tru", "nul",
+        "{\"date\":1}", "{\"date\":\"2024-01-01\",\"body\":2}", "{\"date\":true}", "{\"date\":{\"a\":1}}", "{\"date\":[1]}",
+        "[]", "\"s\"", "123", "true", "{\"date\":-1.5e3}",
+        "{\"date\":\"2024-03-23\",\"body\":\"a\",}", "{'date':1}", "{\"date\" 1}", "{\"date\":1 \"x\"}", "[1 2]",
+        "{\"date\":tru}", "{\"date\":nulx}", "{\"date\":fals}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":1.x}", "{\"a\":1e}", "{\"a\":1e+}",
+        "{\"a\":-}", "{\"a\":-x}", "{\"a\":\"\\x\"}", "{\"a\":\"\\u12g4\"}", "{\"a\":\"\t\"}", "{\"a\":\"\n\"}",
+        "{\"date\":1,\"body\":true}", "{\"body\":true,\"date\":1}", "{\"date\":\"x\",\"date\":1}",
+        "{\"a\":\"\u007f\"}", "\u00e9", "{\"a\":1}\u0000", "{\"a\" : [1, {\"b\": ]}",
+    ).withIndex()) {
+        add(post("json-error-$i", b))
+    }
+    add(postBytes("json-error-invalid-utf8-start", byteArrayOf(0xe3.toByte(), 0x81.toByte(), 0x82.toByte())))
+    add(postBytes("json-error-control-byte", byteArrayOf(0x01)))
+    add(postBytes("json-error-latin1-byte", byteArrayOf(0xa0.toByte())))
+    add(postBytes("json-error-soft-hyphen-byte", byteArrayOf('{'.code.toByte(), 0xad.toByte())))
+    add(postBytes("json-error-c1-byte", byteArrayOf('['.code.toByte(), 0x85.toByte())))
+    add(post("json-error-deep", "[".repeat(10_001) + "]".repeat(10_001)))
+    add(post("json-ok-depth-limit", "{\"date\":\"2024-04-09\",\"body\":\"深い\",\"x\":" + "[".repeat(9_999) + "]".repeat(9_999) + "}"))
+
+    // --- read ---
+    add(get("get-ok", "/api/entries/2024-03-15"))
+    add(get("get-today", "/api/entries/\${today}"))
+    add(get("get-escapes", "/api/entries/2024-03-21"))
+    add(get("get-invalid-utf8", "/api/entries/2024-04-07"))
+    add(get("get-not-found", "/api/entries/2024-01-01"))
+    add(get("get-invalid-format", "/api/entries/abc"))
+    add(get("get-encoded-japanese", "/api/entries/%E6%97%A5%E6%9C%AC"))
+    add(get("get-year-zero", "/api/entries/0000-01-01"))
+
+    // --- update and optimistic locking ---
+    add(put("update-ok", "2024-03-15", """{"body":"更新した","version":1}"""))
+    add(put("update-stale-version", "2024-03-15", """{"body":"古い版から","version":1}"""))
+    add(put("update-missing-version", "2024-03-15", """{"body":"版なし"}"""))
+    add(put("update-ok-2", "2024-03-15", """{"body":"もう一度","version":2}"""))
+    add(get("get-after-update", "/api/entries/2024-03-15"))
+    add(put("update-not-found", "2024-01-01", """{"body":"x","version":1}"""))
+    add(put("update-invalid-date", "abc", """{"body":"x","version":1}"""))
+    add(put("update-long-s-key", "2024-03-16", "{\"body\":\"ſ のキー\",\"verſion\":1}"))
+    add(put("update-duplicate-version-keys", "2024-03-17", """{"body":"x","version":5,"VERSION":1}"""))
+    add(put("update-negative-version", "2024-03-18", """{"body":"x","version":-1}"""))
+    add(put("update-empty-body", "2024-03-18", """{"body":"","version":1}"""))
+    add(put("update-null", "2024-03-19", "null"))
+    for ((i, b) in listOf(
+        "{\"version\":\"1\"}", "{\"version\":1.5}", "{\"version\":1e2}", "{\"version\":1.0}", "{\"version\":99999999999999999999}",
+        "{\"version\":-9223372036854775809}", "{\"version\":true}", "{\"version\":[1]}", "{\"version\":{}}", "{\"body\":1,\"version\":\"x\"}",
+        "{\"version\":-0}", "", "{",
+    ).withIndex()) {
+        add(put("update-json-$i", "2024-03-20", b))
+    }
+    add(put("update-max-version", "2024-03-21", """{"body":"x","version":9223372036854775807}"""))
+
+    // --- list, paging and search ---
+    add(get("list-all", "/api/entries?page_size=100"))
+    add(get("list-default-page", "/api/entries"))
+    add(get("list-page-2", "/api/entries?page=2&page_size=3"))
+    add(get("list-page-beyond", "/api/entries?page=50&page_size=3"))
+    for ((i, q) in listOf(
+        "page=abc", "page=-1", "page=0", "page=+2&page_size=+2", "page=%202", "page=2.0", "page=99999999999999999999",
+        "page=-99999999999999999999", "page_size=0", "page_size=-5", "page_size=99999999999999999999&page=2", "page_size=1&page=9223372036854775807",
+        "page=2&page=3&page_size=2", "page_size=1;page=2", "page=0x10", "page=1_0",
+    ).withIndex()) {
+        add(get("list-paging-$i", "/api/entries?$q"))
+    }
+    for ((i, q) in listOf(
+        "q=%E6%97%A5%E8%A8%98", "q=abc", "q=ABC", "q=%25", "q=%5F", "q=a_b", "q=a%25y", "q=100%25", "q=", "q=%E3%81%82%E3%81%82%E3%81%82",
+        "q=+", "q=%20", "q=a+b", "q=%ZZ", "q=%E6%97%A5%E8%A8%98&page_size=1", "q=aXb", "q=%C3%A9",
+        "from=2024-03-17", "to=2024-03-16", "from=2024-03-16&to=2024-03-18", "from=2024-03-18&to=2024-03-16",
+        "from=abc", "to=0", "from=2024-03&to=2024-03-2", "q=a&from=2024-03-22&to=2024-03-22",
+    ).withIndex()) {
+        add(get("list-search-$i", "/api/entries?$q"))
+    }
+
+    // --- delete ---
+    add(Step("delete-ok", "DELETE", "/api/entries/2024-03-23"))
+    add(Step("delete-again", "DELETE", "/api/entries/2024-03-23"))
+    add(get("get-deleted", "/api/entries/2024-03-23"))
+    add(Step("delete-not-found", "DELETE", "/api/entries/1999-01-01"))
+    add(Step("delete-invalid-date", "DELETE", "/api/entries/abc"))
+    add(get("list-after-delete", "/api/entries?page_size=100"))
+
+    // --- routing and the HTTP layer ---
+    add(get("route-unknown-api", "/api/nope"))
+    add(get("route-trailing-slash", "/api/entries/2024-03-15/"))
+    add(get("route-too-deep", "/api/entries/2024-03-15/x"))
+    add(Step("route-method-collection", "DELETE", "/api/entries"))
+    add(Step("route-method-item", "PATCH", "/api/entries/2024-03-15"))
+    add(Step("route-method-put-collection", "PUT", "/api/entries/", json("{}")))
+    add(Step("route-head-item", "HEAD", "/api/entries/2024-03-15"))
+    add(Step("route-options", "OPTIONS", "/api/entries"))
+    add(post("route-post-slash-ok", """{"date":"2024-05-01","body":"末尾のスラッシュ"}""").let { Step(it.name, it.method, "/api/entries/", it.body) })
+    add(Step("http-bad-request-line", "", "", raw = "GARBAGE\r\n\r\n"))
+    add(Step("http-missing-host", "", "", raw = "GET /api/entries HTTP/1.1\r\nConnection: close\r\n\r\n"))
+    add(Step("http-bad-version", "", "", raw = "GET /api/entries HTTP/9.9\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+    add(Step("http-bad-header", "", "", raw = "GET /api/entries HTTP/1.1\r\nHost: 127.0.0.1\r\nNo colon here\r\nConnection: close\r\n\r\n"))
+    add(Step("http-two-content-lengths", "", "", raw = "POST /api/entries HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{}"))
+    add(get("http-raw-utf8-in-target", "/api/entries?q=日記"))
+    add(Step("http-bad-content-length", "", "", raw = "POST /api/entries HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: x\r\nConnection: close\r\n\r\n{}"))
+
+    // --- intended differences that change data: last ---
+    val chunked = "{\"date\":\"2024-06-01\",\"body\":\"chunked\"}"
+    add(Step(
+        "http-chunked-body", "POST", "/api/entries",
+        json(chunked.length.toString(16) + "\r\n" + chunked + "\r\n0\r\n\r\n"),
+        headers = listOf("Transfer-Encoding" to "chunked"),
+    ))
+}

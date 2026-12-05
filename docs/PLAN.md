@@ -130,7 +130,7 @@ React・Router・TanStack Query・React Hook Form・Zod・Tailwind はすべて�
 |---|---|---|
 | `INVALID_REQUEST` の JSON 解析エラー | Go の `encoding/json` のエラー文字列をそのまま返す（`EOF`、`unexpected EOF`、`invalid character 'x' looking for beginning of value`、`json: cannot unmarshal number into Go struct field .body of type string` など） | **Go と同じ文言を再現する。** JSON パーサ（lib/json）は汎用のエラー情報（位置、種類、期待した型）を返す。それを Go の文言に変換する層を `server` に置く。対象とする文言は、Go 版から採取したゴールデンデータで決める |
 | Go の JSON の解釈の癖 | 先頭の値だけを読み、後ろに続くデータは無視する。キー名は大文字と小文字を区別せずに照合する。不明なキーは無視する。キーが欠けていれば型のゼロ値（`version` がなければ `0`）になる | **再現する**（同じ変換層で）。これをやらないと、同じリクエストで結果が変わる |
-| `INTERNAL_ERROR` の message | SQLite やファイル I/O の内部エラーの文字列をそのまま返す | **例外として合わせない。** 実装が違うので同じ文字列にならないうえ、S0 の「エラー応答に内部の詳細を含めない」に反する。固定の文言（例: 内部エラーが発生しました）を返し、詳細はログにだけ出す。互換テストでは `code` とステータスだけを比べる |
+| `INTERNAL_ERROR` の message | SQLite やファイル I/O の内部エラーの文字列をそのまま返す | **例外として合わせない。** 実装が違うので同じ文字列にならないうえ、S0 の「エラー応答に内部の詳細を含めない」に反する。固定の文言（`内部エラーが発生しました`）を返し、詳細はログにだけ出す。互換テストでは `code` とステータスだけを比べる |
 | `/api/import/zip` の `FILE_TOO_LARGE` | 上限 32MB | 上限を変えたので（2.6 節）、数値だけ変えて同じ書式にする（`ファイルサイズが大きすぎます（上限2GB）`）。上限を設定で変えた場合は、その値を表示する |
 | ルーティングと HTTP 層のエラー | chi と Go の `net/http` が返す応答（存在しないパスの 404 のテキスト、405、壊れたリクエストへの 400、ヘッダーが大きすぎる場合の 431 など） | **ゴールデンデータで採取して合わせる**。ただし S0 のサイズ上限やタイムアウトが Go 版より厳しい所は、ステータスと本文だけを揃える |
 | 日時の書式 | Go の `time.Time` を JSON にしたもの（RFC3339。作成直後の応答ではナノ秒が付き、DB から読んだ値では付かない）。`time.Now()` は**サーバーのローカルタイムゾーン**で出力される | Kotlin 版は常に `+09:00` で出力する（タイムゾーンデータベースを持たないため）。ゴールデンデータは `TZ=Asia/Tokyo` に固定して記録し、ナノ秒の有無の規則も合わせる |
@@ -148,8 +148,13 @@ React・Router・TanStack Query・React Hook Form・Zod・Tailwind はすべて�
 | SPA の配信 | `/api` の下以外の GET は、ファイルがなければすべて `index.html` を返す（`/missing.js` にも HTML を返す）。`http.FileServer` なので、ディレクトリの一覧も返し、`…/index.html` は `./` へリダイレクトする | 最後のセグメントに拡張子のないパスにだけ `index.html` を返し、ファイル名らしいパスは 404 にする。ディレクトリの一覧は返さない。配信するのは拡張子の一覧表にある種類だけ。強い ETag を付ける。意図した差分（API ではないので互換テストの対象外） |
 | エラー JSON のキーの順序 | `map` を `encoding/json` で書くので、キーがアルファベット順になる（`code`・`current_version`・`message`） | **同じ順序で書く**（framework/web の `renderError`。比べ方は順序を無視するが、出力も揃える） |
 | 環境変数が空のとき | `getenv` が空文字列を未設定として扱い、既定値を使う | **同じにする**（framework/config で、空の環境変数は未設定として扱う） |
-| HTTP 層のエラー応答の形 | `400 Bad Request` などを `text/plain`、`Connection: close` で返す。`Content-Length` と `Date` は付けない | 本文の書式（`<コード> <理由>`）は合わせた。`Content-Length` と `Date` は付けている。M2b でゴールデンデータと比べて決める |
-| 新しく増えるエラー | 認証（401）、CSRF（403）、レート制限（429）、画像のサイズ上限（413）、画像取り込みの理由（2.6 節） | 元にはないので、元と同じ形と文体（日本語の文）で新しく決める。互換テストの対象外 |
+| HTTP 層のエラー応答の形 | `400 Bad Request` などを `text/plain`、`Connection: close` で返す。`Content-Length` と `Date` は付けない。一部は理由を後ろに付ける（`400 Bad Request: missing required Host header`、`too many Host headers`、`505 HTTP Version Not Supported: unsupported protocol version`） | **本文は理由まで合わせた**（M2b でゴールデンデータと比べて決定）。`Content-Length` と `Date` は付けたままにする（応答の長さが明確になり、害はない。互換テストはヘッダーのうち `Content-Type`・`Content-Disposition`・`Allow` だけを比べる） |
+| 405 と HEAD | chi は登録のないメソッドに 405 と `Allow` を返す。GET のルートへの HEAD も 405。`Allow` は複数の行で、順序は実行のたびに変わる（map から作るため） | **HEAD も 405 にする**（framework/web の `autoHead` を切る）。`Allow` は 1 行にまとめる。互換テストは `Allow` を集合として比べる |
+| リクエスト行の非 ASCII | `GET /api/entries?q=日記` のように生の UTF-8 を送っても受け付ける | **400 を返す**（RFC 9112 どおり ASCII だけ。M1 の厳格な解析を保つ）。意図した差分。ブラウザはパーセントエンコードして送るので、通常の操作には影響しない |
+| JSON のリクエストボディの大きさ | 上限なし | 1 MiB を上限にする（S0）。超えたら 413 `PAYLOAD_TOO_LARGE`（`リクエストが大きすぎます（上限1MB）`）。意図した差分 |
+| Go 1.27 の JSON のエラー文言 | 旧来の `encoding/json` と一部が違う（`invalid escape sequence `\x` in string`、`invalid character '\t' in string`、小数点や指数の後の誤りもすべて `in numeric literal`、エラー位置の文字は UTF-8 として読めればその文字、読めなければ `'\xNN'`） | **記録したゴールデンデータの文言に合わせた**。旧来の文言ではない |
+| 日付の検査 | `time.Parse("2006-01-02")` なので、西暦 0000 年も受け付ける | **同じにする**（`shared` の `EntryDate`。0 年は閏年として扱う） |
+| 新しく増えるエラー | 認証（401）、CSRF（403）、レート制限（429）、画像のサイズ上限（413）、リクエストボディの上限（413）、画像取り込みの理由（2.6 節） | 元にはないので、元と同じ形と文体（日本語の文）で新しく決める。互換テストの対象外 |
 
 #### 互換テストの仕組み
 
@@ -157,6 +162,11 @@ React・Router・TanStack Query・React Hook Form・Zod・Tailwind はすべて�
 - 記録の条件を固定し、ゴールデンデータと一緒に保存する: Go のバージョン（`go.mod` の `toolchain go1.27.3`）、`GOEXPERIMENT` を設定しないこと（`encoding/json` のエラー文言は Go のバージョンや実験的機能で変わりうる）、`TZ=Asia/Tokyo`、元リポジトリのコミット。
 - Kotlin 版のテストでは、記録した応答と比べる。差分を許す箇所は、上の表に対応する一覧としてテストのコードに明記する。
 - Go 版の更新に追従するときは、記録し直して差分を見直す。
+- **実装（M2b）**: `compat-tests` モジュール（テストのコードだけで、本体には入らない）。
+  - シナリオ（`Scenario.kt`）は、空の DB から順に流す 199 の手順。日付は実行した日の JST の「今日」「明日」を埋め込む。
+  - `compat-tests/record-go.sh` が、上の条件で Go 版をビルドして起動し、`compat-tests/golden/entries.json` に記録する（Go と git が必要。CI では記録しない）。
+  - `CompatTest` は、このサーバーを実際のソケットで起動して同じ手順を流し、ステータス・3 つのヘッダー・本文（JSON は意味で比べる）を比べる。比べる前に、時刻は形（小数部の有無とオフセット）に、その日の日付は記号に置き換える。
+  - 生のソケットで送るので、壊れたリクエストや HTTP 層のエラーも比べられる。
 
 ## 2. 作るもの
 
@@ -191,7 +201,7 @@ private_diary_kt/
 └── build-logic/     （ビルドツール）Gradle の規約プラグインと、0.1 節・0.2 節の検査
 ```
 
-パッケージ名の起点は `diary`（`diary.server`、`diary.lib.fs` など）。モジュールは必要になった時点で作る。M2a の時点であるのは `lib/text`・`lib/time`・`lib/json`・`lib/log`・`lib/http`・`lib/fs`・`lib/collections`・`lib/concurrent`・`lib/zip`・`lib/db`・`framework/di`・`framework/config`・`framework/web`・`shared`・`server`・`web`・`tools/probe`。`lib/zip` にはまだ CRC32 しかない（DB の WAL とスナップショットの検査に使うため、M5 より先に作った）。
+パッケージ名の起点は `diary`（`diary.server`、`diary.lib.fs` など）。モジュールは必要になった時点で作る。M2b の時点であるのは `lib/text`・`lib/time`・`lib/json`・`lib/log`・`lib/http`・`lib/fs`・`lib/collections`・`lib/concurrent`・`lib/zip`・`lib/db`・`framework/di`・`framework/config`・`framework/web`・`framework/data`・`shared`・`server`・`web`・`compat-tests`・`tools/probe`。`lib/zip` にはまだ CRC32 しかない（DB の WAL とスナップショットの検査に使うため、M5 より先に作った）。
 
 アーキテクチャ（Handler → Service → Domain / Repository → Infra）は元の IMPLEMENTATION.md を踏襲する。
 
@@ -392,6 +402,13 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 - トランザクション（`db.transaction { … }`）、楽観ロックの支援（影響行数 0 を競合として扱う）
 - マイグレーションの実行（2.3 節の版番号付き DDL）
 - 作らないもの: 遅延ロードや変更追跡を持つ本格的な ORM（Active Record 型 / Unit of Work 型）
+- **M2b で決めた細部（実装済み）**:
+  - テーブル定義は `object Entries : Table("entries") { val id = long("id").primaryKey(autoIncrement = true) … }`。列は既定で NOT NULL（`nullable()` で外す。安全側の既定値）。
+  - DSL の値はすべてプレースホルダになる。lib/db に、AST から直接ステートメントを準備する `Connection.prepare(ParsedStatement)` を足した（SQL の文字列を経由しない）。
+  - `DataStore.read { }` は 1 つのスナップショットで読む（件数とページが食い違わない）。`DataStore.transaction { }` は最初から書き込みロックを取る。どちらもブロックごとに接続を作るので、スレッドをまたいで使える。
+  - 楽観ロックは `updateVersioned(table, version, expected, where) { … }`。版が一致した行だけを更新して版を 1 増やし、一致しなければ false を返す。
+  - マイグレーションは `schema_migrations`（版・説明・SQL の CRC32・適用時刻）に記録する。1 つずつ、記録と同じトランザクションで適用する。適用済みの SQL が変わっていたら、また DB の版がプログラムより新しければ、起動を止める。
+  - 起動時のスキーマ検査（`SchemaCheck`）は、`db_schema` の CREATE 文を構文解析して DSL と比べる。列（型・NOT NULL・主キー・AUTOINCREMENT・UNIQUE・DEFAULT・REFERENCES）と二次索引を比べる。列の順序と CHECK は比べない。1 列の表制約は列の制約と同じものとして扱う。
 
 #### framework/ui — UI フレームワーク（Kotlin/JS）
 
@@ -491,6 +508,7 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 12. ~~M0 で決めたビルドの細部（2026-12-05）~~ → **決定**: (a) Kotlin は 2.5.0（M0 の時点の最新の安定版）にする。(b) native-image は GraalVM Community 25 を使う。Gradle のツールチェーン（foojay）が `~/.gradle/jdks` に取得し、CI では `graalvm/setup-graalvm` で入れる。GraalVM の Gradle プラグインは使わず、`build-logic` の `NativeImage` タスクで `native-image` を直接呼ぶ。(c) フロントエンドの成果物は Kotlin/JS の Gradle プラグイン標準の webpack でまとめる（ビルドツールなので対象外）。`kotlin-js-store/yarn.lock` はリポジトリに含める。
 13. ~~M1 で決めた実装の細部（2026-12-05）~~ → **決定**: (a) JSON の文字列の中の不正な UTF-8 と対になっていないサロゲートは、エラーにせず U+FFFD に置き換える（Go と同じ）。入れ子の深さの上限は Go と同じ 10000。(b) HTTP の行末は CRLF だけを認める（単独の LF は 400）。(c) タイムアウトは、見張り役のスレッドが期限を過ぎた接続を閉じる方式にする（読み込みと書き込みの両方に効く）。ボディと書き込みは「進んでいる限り延長」、ヘッダーは絶対時間。(d) リクエスト ID はログにだけ出し、応答には付けない（元の chi の `RequestID` も応答には付けない）。アクセスログにはクエリ文字列を出さない（検索語に日記の文が入りうるため）。(e) ヘルスチェックは `GET /healthz`。
 14. ~~M2a で決めた実装の細部（2026-12-05）~~ → **決定**: (a) DB のファイルはスナップショット・WAL・一時ファイルの 3 つにし、ロックは WAL のファイルで取る（2.3 節）。(b) WAL の最初の不完全なレコードから後ろは捨てる（2.3 節）。(c) SQLite との意図した差分は 2.3 節の一覧のとおりとし、差分テストで固定する。(d) 差分テストの SQLite には `org.xerial:sqlite-jdbc` を使う（テストだけの依存。0.1 節の「対象外」）。(e) SQL シェルは `diary sql [--db パス]`。サーバーの起動中は「使用中」のエラーで終わる。
+15. ~~M2b で決めた実装の細部（2026-12-05）~~ → **決定**: (a) Go 版のゴールデンデータは `compat-tests/record-go.sh` で記録し、リポジトリに含める（1.5 節）。(b) HTTP 層のエラー応答は、本文を Go の理由の文まで合わせ、`Content-Length` と `Date` は付けたままにする（1.5 節）。(c) API のルートでは HEAD に 405 を返す（chi と同じ）。(d) リクエスト行の生の非 ASCII は 400 のまま（意図した差分）。(e) JSON のリクエストボディは 1 MiB まで（意図した差分）。(f) マイグレーションは SQL のチェックサムで改変を検出し、起動時にスキーマを DSL と照合する（2.5 節）。
 
 ## 6. 進捗と再開のためのメモ
 
@@ -498,7 +516,7 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 
 ### 6.1 現在の状態（2026-12-05 時点）
 
-- **計画**: この文書で確定（2026-12-05 に 5 章の 11〜14 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
+- **計画**: この文書で確定（2026-12-05 に 5 章の 11〜15 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
 - **M0**: 完了（2026-12-05）。
   - リポジトリ: https://github.com/dhirabayashi/private_diary_kt （公開。`main` ブランチ）。公開の前に、個人情報・ローカルのパス・秘密情報が含まれていないことを確かめた。Gradle ラッパーの jar は IDE が同梱した 7.5 のものだったので、9.8.0 のものに作り直し、公式のチェックサムと一致することを確かめた。
   - Gradle のマルチモジュール（`build-logic` の規約プラグイン: `diary.kmp-library`・`diary.jvm-library`・`diary.js-app`・`diary.native-app`）、native-image のバイナリ、0.1 節と 0.2 節の検査、macOS arm64 の CI。
@@ -517,11 +535,16 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
   - ネイティブバイナリで確かめた: サーバーの起動中はシェルが「使用中」で終わる。止めた後はシェルで作成・挿入・`EXPLAIN`・整合性の検査ができる。SQLite のファイルを指定するとサーバーは起動しない。CI の動作確認にもこの確認を足した。
   - native-image の `--install-exit-handlers` は非推奨になり、既定で有効なので外した（SIGTERM での正常終了は変わらないことを確かめた）。
   - コミット後の見直しで 3 件を直した（2026-12-05）。(1) 同じプロセスで二重に開こうとすると、失敗した後始末で WAL のロックが外れていた（別プロセスからロックが取れることを再現して確認）。(2) DB を閉じる処理が書き込みと排他されておらず、成功と返したコミットが消えうる。(3) WAL を空にする途中の I/O エラーの後、目印のない WAL に追記して次に開けなくなる。どれも、修正を外すと失敗する再現テストを足した。
-- **次の作業**: M2b（4 章。framework/data と記事 API）。
-- **M2b で忘れずに扱うこと**:
-  - 元の検索は `body LIKE '%' + q + '%'` で、`q` の `%` と `_` をエスケープしていない（`internal/infra/sqlite/entry.go` の `buildWhere`）。互換のために同じにするか、エスケープするかを決め、1.5 節に書く。
-  - 元のルーターは chi の `r.Route("/entries", …)` に `r.Get("/", …)` を登録しているので、`/api/entries` と `/api/entries/` の両方が一覧になる。framework/web のルーターは末尾のスラッシュを区別するので、両方のパスを登録する（ゴールデンデータで確かめる）。
-  - 1.5 節の「HTTP 層のエラー応答の形」をゴールデンデータで決める。
+- **M2b**: 完了（2026-12-05）。
+  - `framework/data`: テーブル定義、型付きのクエリ DSL（AST を直接組み立てる）、生の SQL（プレースホルダだけ）、`read` / `transaction`、楽観ロック、マイグレーション、起動時のスキーマ検査。決めた細部は 2.5 節に書いた。
+  - `shared`: 日付の検査（Go の `time.Parse` と同じ）、プレビュー（Go の空白の定義とコードポイント単位）、API の DTO と JSON コーデック。
+  - `server`: `/api/entries` の一覧・検索・作成・取得・更新（楽観ロック）・削除。リクエストの JSON は Go の `json.Decoder` と同じ規則で読み、エラーは Go 1.27 の文言で返す。一覧の `page` と `page_size` は Go の `strconv.Atoi` と同じ読み方（あふれた値の扱いまで）。
+  - `compat-tests`: Go 版のゴールデンデータ（199 の応答）と比べて、意図した差分 2 件（chunked、リクエスト行の非 ASCII）を除いてすべて一致。差分は 1.5 節の表に書いた。
+  - ネイティブバイナリで、作成・取得・検索・エラー応答・再起動後のデータを確かめた。CI の動作確認にも記事 API を足した。
+- **次の作業**: M3（4 章。framework/ui とフロントエンド v1）。最初に描画方式を 2 つ試作して決める（5 章の 8）。
+- **M4 で忘れずに扱うこと**:
+  - 記事を削除するとき、元は画像のファイルを先に消してから行を消す。M2b では行だけを消している（画像はまだ作れないので、ファイルは存在しない）。画像の保存を作るときに、削除の順序も元に合わせる。
+  - 画像の API（`POST /api/entries/{date}/images`、`DELETE /api/images/{id}`）と `/data/images/` の配信、記事 1 件のエクスポート（`GET /api/entries/{date}/export`、M5）は、まだ 404 を返す。互換テストのシナリオに足す。
 - **M0 で分かった注意点**:
   - Gradle のツールチェーン機能で取得した GraalVM では、`bin/native-image` などのシンボリックリンクが空のファイルになる。そのため `lib/svm/bin/native-image` を直接呼んでいる（`diary.native-app.gradle.kts`）。
   - この Mac では `/usr/libexec/java_home` が JDK を見つけられない。そのため Gradle はコンパイル用の JDK 25（Temurin）も `~/.gradle/jdks` に取得している。最初に vendor を指定しないで試したときの Mandrel の tar.gz（約 190MB）も、そこに残っている（消してよい）。

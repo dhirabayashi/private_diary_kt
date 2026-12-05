@@ -53,13 +53,13 @@ class HttpConnection(
             val head = try {
                 RequestHeadParser.parse(source, config.limits) ?: return
             } catch (e: HttpProtocolError) {
-                writeProtocolError(e.status)
+                writeProtocolError(e.status, e.public)
                 return
             }
             val length = try {
                 BodyFraming.contentLength(head)
             } catch (e: HttpProtocolError) {
-                writeProtocolError(e.status)
+                writeProtocolError(e.status, e.public)
                 return
             }
             var continuePending = false
@@ -90,9 +90,9 @@ class HttpConnection(
         }
     }
 
-    private fun writeProtocolError(status: Int) {
-        // Same shape as Go's net/http: "<code> <reason>" as text/plain, then close.
-        val text = "$status ${HttpStatus.reason(status)}"
+    private fun writeProtocolError(status: Int, public: String? = null) {
+        // Same shape as Go's net/http: "<code> <reason>[: <explanation>]" as text/plain, then close.
+        val text = "$status ${HttpStatus.reason(status)}" + (public?.let { ": $it" } ?: "")
         val response = HttpResponse(
             status,
             Headers.of("Content-Type" to "text/plain; charset=utf-8"),

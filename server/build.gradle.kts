@@ -11,6 +11,10 @@ dependencies {
     implementation(project(":framework:config"))
     implementation(project(":framework:di"))
     implementation(project(":framework:web"))
+    implementation(project(":framework:data"))
+    implementation(project(":lib:json"))
+    implementation(project(":lib:text"))
+    implementation(project(":lib:time"))
 }
 
 nativeApp {

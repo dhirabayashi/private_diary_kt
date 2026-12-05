@@ -56,6 +56,16 @@ class HttpConnectionTest {
     }
 
     @Test
+    fun protocolErrorsExplainLikeGo() {
+        // The body text of Go's net/http for the same requests (PLAN.md 1.5, compared by compat-tests).
+        fun body(raw: String) = run(raw).substringAfter("\r\n\r\n")
+        assertEquals("400 Bad Request: missing required Host header", body("GET / HTTP/1.1\r\n\r\n"))
+        assertEquals("400 Bad Request: too many Host headers", body("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"))
+        assertEquals("505 HTTP Version Not Supported: unsupported protocol version", body("GET / HTTP/2.0\r\nHost: a\r\n\r\n"))
+        assertEquals("400 Bad Request", body("GARBAGE\r\n\r\n"))
+    }
+
+    @Test
     fun keepAliveAndPipelining() {
         val out = run(
             "POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc" +
@@ -115,7 +125,7 @@ class HttpConnectionTest {
         assertEquals(431, status("GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\n\r\n", small))
         assertEquals(400, status("GET / HTTP/1.1\r\nHost: x\r\n"))                               // truncated head
         val out = run("GET / HTTP/1.1\r\n\r\n")
-        assertTrue(out.endsWith("Connection: close\r\n\r\n400 Bad Request"))
+        assertTrue(out.endsWith("Connection: close\r\n\r\n400 Bad Request: missing required Host header"))
     }
 
     @Test
