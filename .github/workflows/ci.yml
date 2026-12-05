@@ -29,8 +29,20 @@ jobs:
       - name: Build, test and check
         run: ./gradlew build :server:nativeCompile -Porg.gradle.java.installations.auto-download=false
 
+      # Start the server, check a few responses, then stop it with SIGTERM (graceful shutdown).
       - name: Smoke test the binary
-        run: ./server/build/native/diary
+        run: |
+          DIARY_PORT=18080 ./server/build/native/diary > server.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:18080/healthz > /dev/null && break; sleep 0.2; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = 200
+          curl -s http://127.0.0.1:18080/ | grep -q '<div id="app">'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/web.js)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/nothing)" = 404
+          kill -TERM "$pid"
+          wait "$pid" || true
+          cat server.log
+          grep -q '"msg":"stopped"' server.log
 
       - uses: actions/upload-artifact@v7
         with:
