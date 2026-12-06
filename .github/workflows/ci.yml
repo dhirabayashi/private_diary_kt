@@ -46,6 +46,9 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 201
           curl -s http://127.0.0.1:18080/api/entries/2024-03-15 | grep -q '"body":"smoke"'
           curl -s 'http://127.0.0.1:18080/api/entries?q=smo' | grep -q '"total":1'
+          echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png
+          f=$(curl -s -F "image=@dot.png" http://127.0.0.1:18080/api/entries/2024-03-15/images | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["filename"])')
+          test "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' http://127.0.0.1:18080/data/images/$f)" = "200 image/png"
           if echo 'SELECT 1;' | "$bin" sql; then echo "the shell opened a DB held by the server"; exit 1; fi
           kill -TERM "$pid"
           wait "$pid" || true

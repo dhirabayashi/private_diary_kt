@@ -154,6 +154,9 @@ React・Router・TanStack Query・React Hook Form・Zod・Tailwind はすべて�
 | JSON のリクエストボディの大きさ | 上限なし | 1 MiB を上限にする（S0）。超えたら 413 `PAYLOAD_TOO_LARGE`（`リクエストが大きすぎます（上限1MB）`）。意図した差分 |
 | Go 1.27 の JSON のエラー文言 | 旧来の `encoding/json` と一部が違う（`invalid escape sequence `\x` in string`、`invalid character '\t' in string`、小数点や指数の後の誤りもすべて `in numeric literal`、エラー位置の文字は UTF-8 として読めればその文字、読めなければ `'\xNN'`） | **記録したゴールデンデータの文言に合わせた**。旧来の文言ではない |
 | 日付の検査 | `time.Parse("2006-01-02")` なので、西暦 0000 年も受け付ける | **同じにする**（`shared` の `EntryDate`。0 年は閏年として扱う） |
+| 記事の削除と画像のファイル | 画像のファイルを先に消してから、記事の行を消す | **行を先に消し（画像の行も連動して消える）、その後でファイルを消す**。途中で失敗しても、参照されないファイルが残るだけで、画像の欠けた記事は残らない。API の応答は同じ |
+| 画像の削除の画面 | 確認なしで消す | 確認してから消す（画面だけの変更。API は同じ） |
+| `/data/images/` の応答 | `http.FileServer` の応答（`Last-Modified`、`Accept-Ranges` など） | `Content-Type` は同じ（形式判定済みの拡張子から）。`Cache-Control: private, max-age=31536000, immutable` を付ける（名前は UUID で中身は変わらないため）。`HEAD` にも答える。保存した名前（UUID と既知の拡張子）以外のパスは開かずに 404 |
 | 新しく増えるエラー | 認証（401）、CSRF（403）、レート制限（429）、画像のサイズ上限（413）、リクエストボディの上限（413）、画像取り込みの理由（2.6 節） | 元にはないので、元と同じ形と文体（日本語の文）で新しく決める。互換テストの対象外 |
 
 #### 互換テストの仕組み
@@ -185,6 +188,7 @@ private_diary_kt/
 │   ├── concurrent/  [common] ロックなどの expect 宣言  [jvm] `java.util.concurrent` による actual
 │   ├── db/          [common] SQL の処理系とストレージエンジン（2.3 節）  [jvm] FileChannel による実装
 │   ├── log/         [common] 構造化ログ（JSON Lines）
+│   ├── image/       [common] 画像の形式判定（マジックバイト）とメタデータの除去（M4 で追加）
 │   ├── fs/          [jvm]    耐久性の基本部品（ファイルとディレクトリの fsync）。DB と画像の保存の両方で使う（M0 で追加）
 │   └── security/    [jvm]    パスワードハッシュ、セッション、CSRF、レート制限（JDK 暗号の薄いラッパー）
 ├── framework/       （2.5 節）アプリに依存しない汎用フレームワーク
@@ -201,7 +205,7 @@ private_diary_kt/
 └── build-logic/     （ビルドツール）Gradle の規約プラグインと、0.1 節・0.2 節の検査
 ```
 
-パッケージ名の起点は `diary`（`diary.server`、`diary.lib.fs` など）。モジュールは必要になった時点で作る。M2b の時点であるのは `lib/text`・`lib/time`・`lib/json`・`lib/log`・`lib/http`・`lib/fs`・`lib/collections`・`lib/concurrent`・`lib/zip`・`lib/db`・`framework/di`・`framework/config`・`framework/web`・`framework/data`・`shared`・`server`・`web`・`compat-tests`・`tools/probe`。`lib/zip` にはまだ CRC32 しかない（DB の WAL とスナップショットの検査に使うため、M5 より先に作った）。
+パッケージ名の起点は `diary`（`diary.server`、`diary.lib.fs` など）。モジュールは必要になった時点で作る。M4 の時点であるのは `lib/text`・`lib/time`・`lib/json`・`lib/log`・`lib/http`・`lib/fs`・`lib/collections`・`lib/concurrent`・`lib/zip`・`lib/db`・`lib/image`・`framework/di`・`framework/config`・`framework/web`・`framework/data`・`framework/ui`・`shared`・`server`・`web`・`compat-tests`・`tools/probe`。`lib/zip` にはまだ CRC32 しかない（DB の WAL とスナップショットの検査に使うため、M5 より先に作った）。
 
 アーキテクチャ（Handler → Service → Domain / Repository → Infra）は元の IMPLEMENTATION.md を踏襲する。
 
@@ -216,7 +220,7 @@ private_diary_kt/
 | **multipart/form-data** | 境界の解析、パートごとのヘッダー、サイズ・パート数の上限、**大きなパートの一時ファイルへのスプール**（画像入り ZIP のインポート用。2.6 節） | | ファジング |
 | **静的ファイル配信** | 埋め込みリソースの配信、SPA のフォールバック、ETag、MIME の対応表 | | |
 | **ZIP** | CRC32、Inflate（インポート用、必須）、ZIP ライター（まず無圧縮の STORED、後で Deflate を足す）、セントラルディレクトリの解析、**ZIP64 の読み書き**（画像込みのエクスポートは 4GB を超えうるため） | 暗号化 ZIP、マルチボリューム | `unzip` で生成物を検証、zlib のテストベクター、ZIP 爆弾のケース |
-| **画像** | 拡張子とマジックバイトでの形式判定（JPEG/PNG/GIF/WebP）、**メタデータ（位置情報など）の除去**、UUID によるファイル名の付与。除去の対象: JPEG の APP1（EXIF・XMP）・APP13（IPTC）・COM、PNG の eXIf・tEXt・iTXt・zTXt・tIME、WebP の EXIF・XMP チャンク（VP8X のフラグと RIFF のサイズも直す）、GIF のコメント拡張。**残すもの**: 色の情報（JPEG の APP2 の ICC、PNG の iCCP、WebP の ICCP）と **Orientation**（ブラウザは Orientation を見て画像を回転させるので、消すと iPhone の写真が横向きになる。Orientation だけを残した最小の EXIF に置き換える） | デコード、リサイズ、サムネイル生成（表示は CSS でトリミングする）、回転の焼き込み | 実ファイルのテスト（各機種の写真、Orientation の 1〜8） |
+| **画像**（M4 で実装。`lib/image`） | 拡張子とマジックバイトでの形式判定（JPEG/PNG/GIF/WebP）、**メタデータ（位置情報など）の除去**、UUID によるファイル名の付与。除去の対象: JPEG の APP1（EXIF・XMP）・APP13（IPTC）・COM、PNG の eXIf・tEXt・iTXt・zTXt・tIME、WebP の EXIF・XMP チャンク（VP8X のフラグと RIFF のサイズも直す）、GIF のコメント拡張。**残すもの**: 色の情報（JPEG の APP2 の ICC、PNG の iCCP、WebP の ICCP）と **Orientation**（ブラウザは Orientation を見て画像を回転させるので、消すと iPhone の写真が横向きになる。Orientation だけを残した最小の EXIF に置き換える） | デコード、リサイズ、サムネイル生成（表示は CSS でトリミングする）、回転の焼き込み | 実ファイルのテスト（各機種の写真、Orientation の 1〜8） |
 | **DB** | 2.3 節 | 2.3 節 | 2.3 節 |
 | **ログ** | JSON Lines、レベル、リクエスト ID | **日記本文はログに出さない** | |
 | **設定** | framework/config（2.5 節） | | |
@@ -530,6 +534,7 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 13. ~~M1 で決めた実装の細部（2026-12-05）~~ → **決定**: (a) JSON の文字列の中の不正な UTF-8 と対になっていないサロゲートは、エラーにせず U+FFFD に置き換える（Go と同じ）。入れ子の深さの上限は Go と同じ 10000。(b) HTTP の行末は CRLF だけを認める（単独の LF は 400）。(c) タイムアウトは、見張り役のスレッドが期限を過ぎた接続を閉じる方式にする（読み込みと書き込みの両方に効く）。ボディと書き込みは「進んでいる限り延長」、ヘッダーは絶対時間。(d) リクエスト ID はログにだけ出し、応答には付けない（元の chi の `RequestID` も応答には付けない）。アクセスログにはクエリ文字列を出さない（検索語に日記の文が入りうるため）。(e) ヘルスチェックは `GET /healthz`。
 14. ~~M2a で決めた実装の細部（2026-12-05）~~ → **決定**: (a) DB のファイルはスナップショット・WAL・一時ファイルの 3 つにし、ロックは WAL のファイルで取る（2.3 節）。(b) WAL の最初の不完全なレコードから後ろは捨てる（2.3 節）。(c) SQLite との意図した差分は 2.3 節の一覧のとおりとし、差分テストで固定する。(d) 差分テストの SQLite には `org.xerial:sqlite-jdbc` を使う（テストだけの依存。0.1 節の「対象外」）。(e) SQL シェルは `diary sql [--db パス]`。サーバーの起動中は「使用中」のエラーで終わる。
 15. ~~M2b で決めた実装の細部（2026-12-05）~~ → **決定**: (a) Go 版のゴールデンデータは `compat-tests/record-go.sh` で記録し、リポジトリに含める（1.5 節）。(b) HTTP 層のエラー応答は、本文を Go の理由の文まで合わせ、`Content-Length` と `Date` は付けたままにする（1.5 節）。(c) API のルートでは HEAD に 405 を返す（chi と同じ）。(d) リクエスト行の生の非 ASCII は 400 のまま（意図した差分）。(e) JSON のリクエストボディは 1 MiB まで（意図した差分）。(f) マイグレーションは SQL のチェックサムで改変を検出し、起動時にスキーマを DSL と照合する（2.5 節）。
+16. ~~M4 で決めた実装の細部（2026-12-07）~~ → **決定**: (a) 画像の処理は新しいモジュール `lib/image`（common）に置く。(b) JPEG は最初の EOI より後ろを捨てる（後ろに付いた画像のメタデータも消すため。HDR のゲインマップは失われる）。(c) 記事の削除は、行を消してからファイルを消す（1.5 節）。(d) 配信する画像には長いキャッシュを付ける（1.5 節）。(e) 画面での画像の削除は確認してから行う。
 
 ## 6. 進捗と再開のためのメモ
 
@@ -537,7 +542,7 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
 
 ### 6.1 現在の状態（2026-12-05 時点）
 
-- **計画**: この文書で確定（2026-12-05 に 5 章の 11〜15 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
+- **計画**: この文書で確定（2026-12-05 に 5 章の 11〜16 を反映）。未決事項は 9（コルーチン実行基盤）だけで、後で決めればよい。
 - **M0**: 完了（2026-12-05）。
   - リポジトリ: https://github.com/dhirabayashi/private_diary_kt （公開。`main` ブランチ）。公開の前に、個人情報・ローカルのパス・秘密情報が含まれていないことを確かめた。Gradle ラッパーの jar は IDE が同梱した 7.5 のものだったので、9.8.0 のものに作り直し、公式のチェックサムと一致することを確かめた。
   - Gradle のマルチモジュール（`build-logic` の規約プラグイン: `diary.kmp-library`・`diary.jvm-library`・`diary.js-app`・`diary.native-app`）、native-image のバイナリ、0.1 節と 0.2 節の検査、macOS arm64 の CI。
@@ -569,14 +574,21 @@ DB は、2.5 節の「アプリの要求から機能を足し、使われない�
   - 画面のテストは Node で、framework/ui の偽物の上で走る（元のテスト計画の自動保存の項目を含む 16 件）。
   - ネイティブバイナリを起動し、ヘッドレスの Chrome で一覧・詳細・編集・検索・存在しない日付の各画面が描かれ、API を呼ぶことを確かめた。**実際のブラウザでの入力・自動保存・クリックの操作は、まだ手で確かめていない**（Node のテストで論理は確かめた）。
   - 元にあって M3 では出していないもの: インポート・エクスポートのナビゲーション、詳細画面の「ダウンロード」（M5）、画像のアップロードと削除（M4）。画像の表示はある。
-- **次の作業**: M4（4 章。画像）。
+- **M4**: 完了（2026-12-07）。
+  - `lib/image`: マジックバイトでの形式判定と、構造をたどってのメタデータの除去（2.2 節の表のとおり）。決めた細部: JPEG は最初の EOI までで切る（後ろに付いた画像、たとえば iPhone の HDR のゲインマップは、それ自身のメタデータを持ちうるため捨てる。それを指す APP2 の MPF も捨てる）。GIF は XMP のアプリケーション拡張も捨てる。WebP の EXIF は Orientation も含めて捨てる（2.2 節のとおり）。構造が壊れたファイルは受け付けない。
+  - `lib/http`: multipart/form-data の厳格な解析と、Go の `mime.ParseMediaType` と同じ media type の解析（RFC 2231 のファイル名を含む）。
+  - `framework/web`: ファイルから 64 KiB ずつ送るレスポンス（`FileResponses`）。
+  - `server`: 画像のアップロード・削除・配信。確認の順序とエラー文言は元と同じ（記事の有無 → multipart の解析 → `image` の欄 → 形式）。ファイルは一時ファイルに書いて fsync し、rename してディレクトリも fsync する。名前は `SecureRandom` の UUID。
+  - `web`: 詳細画面の画像の削除（確認あり）と、ドラッグ&ドロップ／クリックでのアップロード（1 枚ずつ順に送る）。
+  - 互換テスト: 画像の 32 手順を足した（合計 232）。意図した差分は 6 件（chunked、リクエスト行の非 ASCII、ディレクトリの一覧、拡張子と中身の不一致、20MB 超、メタデータの除去）。それ以外はすべて一致。
+  - ネイティブバイナリで、GPS を埋め込んだ JPEG をアップロードし、保存されたファイルから位置情報が消え、Orientation が残り、画像として読めることを確かめた。ヘッドレスの Chrome で詳細画面に画像が出ることも確かめた。CI の動作確認にもアップロードと配信を足した。
+- **次の作業**: M5（4 章。インポート／エクスポート）。
 - **M3 で分かった注意点**:
   - zsh では `path` という変数が `PATH` とつながっている。シェルのループ変数に使うとコマンドが見つからなくなる。
   - テスト用の `MemoryHost` のセレクタは、子孫の結合子（`.a b`）に対応していない（`tag`・`.class`・`#id`・`[attr=value]` だけ）。
-- **M4 で忘れずに扱うこと**:
-  - 詳細画面の画像に削除ボタン、画像のアップロード（ドラッグ&ドロップ）を足す。元の `ImageUploader` と `useImageUpload` を見る。
-  - 記事を削除するとき、元は画像のファイルを先に消してから行を消す。M2b では行だけを消している（画像はまだ作れないので、ファイルは存在しない）。画像の保存を作るときに、削除の順序も元に合わせる。
-  - 画像の API（`POST /api/entries/{date}/images`、`DELETE /api/images/{id}`）と `/data/images/` の配信、記事 1 件のエクスポート（`GET /api/entries/{date}/export`、M5）は、まだ 404 を返す。互換テストのシナリオに足す。
+- **M5 で忘れずに扱うこと**:
+  - 記事 1 件のエクスポート（`GET /api/entries/{date}/export`）はまだ 404 を返す。詳細画面の「ダウンロード」と、ヘッダーのインポート・エクスポートのリンクも M5 で足す。互換テストのシナリオにも足す。
+  - multipart は今はメモリ上で読む（画像 1 枚 20MB まで）。ZIP インポートでは、2.6 節のとおり一時ファイルへのスプールを足す。
 - **M0 で分かった注意点**:
   - Gradle のツールチェーン機能で取得した GraalVM では、`bin/native-image` などのシンボリックリンクが空のファイルになる。そのため `lib/svm/bin/native-image` を直接呼んでいる（`diary.native-app.gradle.kts`）。
   - この Mac では `/usr/libexec/java_home` が JDK を見つけられない。そのため Gradle はコンパイル用の JDK 25（Temurin）も `~/.gradle/jdks` に取得している。最初に vendor を指定しないで試したときの Mandrel の tar.gz（約 190MB）も、そこに残っている（消してよい）。

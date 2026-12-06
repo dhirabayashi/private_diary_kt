@@ -12,6 +12,8 @@ class Step(
     val headers: List<Pair<String, String>> = emptyList(),
     /** Sent instead of a request built from the fields above (malformed requests). */
     val raw: String? = null,
+    /** Remembers the response's `data.filename` under this name, for `${name}` in later steps. */
+    val capture: String? = null,
 ) {
     fun bytes(dates: Dates): ByteArray {
         raw?.let { return dates.fill(it).encodeToByteArray() }
@@ -26,9 +28,21 @@ class Step(
     }
 }
 
-/** Today and tomorrow in JST, as `yyyy-MM-dd`. */
+/** Today and tomorrow in JST, as `yyyy-MM-dd`, and values captured from earlier responses. */
 class Dates(val today: String, val tomorrow: String) {
-    fun fill(s: String) = s.replace("\${today}", today).replace("\${tomorrow}", tomorrow)
+    val vars = HashMap<String, String>()
+
+    fun fill(s: String): String {
+        var r = s.replace("\${today}", today).replace("\${tomorrow}", tomorrow)
+        for ((k, v) in vars) r = r.replace("\${$k}", v)
+        return r
+    }
+
+    /** Captures `data.filename` of a JSON response for [step]. */
+    fun capture(step: Step, body: ByteArray) {
+        val name = step.capture ?: return
+        Regex("\"filename\":\"([^\"]+)\"").find(body.decodeToString())?.let { vars[name] = it.groupValues[1] }
+    }
 
     /** Replaces the placeholders in UTF-8 bytes (the bodies may hold invalid UTF-8 on purpose). */
     fun fill(b: ByteArray): ByteArray {
@@ -174,12 +188,45 @@ val SCENARIO: List<Step> = buildList {
         add(get("list-search-$i", "/api/entries?$q"))
     }
 
+    // --- images ---
+    val png = image("png")
+    val jpg = image("jpg")
+    add(upload("img-upload-missing-entry", "1999-01-01", multipart("image", "a.png", png)))
+    add(Step("img-not-multipart", "POST", "/api/entries/2024-03-15/images", json("{}"), listOf("Content-Type" to "application/json")))
+    add(Step("img-no-content-type", "POST", "/api/entries/2024-03-15/images", json("garbage")))
+    add(upload("img-bad-boundary", "2024-03-15", "--other\r\n\r\nx\r\n--other--\r\n".encodeToByteArray()))
+    add(upload("img-wrong-field", "2024-03-15", multipart("file", "a.png", png)))
+    add(upload("img-no-filename", "2024-03-15", multipart("image", null, png)))
+    add(upload("img-empty-filename", "2024-03-15", multipart("image", "", png)))
+    add(upload("img-bad-ext", "2024-03-15", multipart("image", "a.txt", png)))
+    add(upload("img-no-ext", "2024-03-15", multipart("image", "photo", png)))
+    add(upload("img-svg", "2024-03-15", multipart("image", "a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>".encodeToByteArray())))
+    add(upload("img-upload-png", "2024-03-15", multipart("image", "a.png", png), capture = "img1"))
+    add(upload("img-upload-jpg-upper", "2024-03-15", multipart("image", "B.JPG", jpg), capture = "img2"))
+    add(upload("img-upload-path", "2024-03-15", multipart("image", "dir/sub/c.png", png)))
+    add(upload("img-upload-rfc2231", "2024-03-15", multipart("image", null, png, "form-data; name=\"image\"; filename*=UTF-8''%E5%86%99%E7%9C%9F.png")))
+    add(upload("img-upload-other-entry", "2024-03-16", multipart("image", "d.jpeg", jpg)))
+    add(get("img-get-entry", "/api/entries/2024-03-15"))
+    add(get("img-list", "/api/entries?page_size=3"))
+    add(get("img-serve-png", "/data/images/\${img1}"))
+    add(get("img-serve-jpg", "/data/images/\${img2}"))
+    add(get("img-serve-missing", "/data/images/00000000-0000-4000-8000-000000000000.png"))
+    add(Step("img-delete-bad-id", "DELETE", "/api/images/abc"))
+    add(Step("img-delete-overflow", "DELETE", "/api/images/99999999999999999999"))
+    add(Step("img-delete-missing", "DELETE", "/api/images/999"))
+    add(Step("img-delete-ok", "DELETE", "/api/images/1"))
+    add(Step("img-delete-again", "DELETE", "/api/images/1"))
+    add(get("img-serve-deleted", "/data/images/\${img1}"))
+    add(get("img-get-after-delete", "/api/entries/2024-03-15"))
+    add(get("img-dir-listing", "/data/images/"))
+
     // --- delete ---
     add(Step("delete-ok", "DELETE", "/api/entries/2024-03-23"))
     add(Step("delete-again", "DELETE", "/api/entries/2024-03-23"))
     add(get("get-deleted", "/api/entries/2024-03-23"))
     add(Step("delete-not-found", "DELETE", "/api/entries/1999-01-01"))
     add(Step("delete-invalid-date", "DELETE", "/api/entries/abc"))
+    add(Step("delete-entry-with-image", "DELETE", "/api/entries/2024-03-16"))
     add(get("list-after-delete", "/api/entries?page_size=100"))
 
     // --- routing and the HTTP layer ---
@@ -201,10 +248,40 @@ val SCENARIO: List<Step> = buildList {
     add(Step("http-bad-content-length", "", "", raw = "POST /api/entries HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: x\r\nConnection: close\r\n\r\n{}"))
 
     // --- intended differences that change data: last ---
+    // Accepted by both (only the stored bytes differ), so it comes before the uploads only Go accepts.
+    add(upload("img-with-location", "2024-03-15", multipart("image", "gps.jpg", withLocation(jpg)), capture = "gps"))
+    add(get("img-serve-with-location", "/data/images/\${gps}"))
+    add(upload("img-content-mismatch", "2024-03-15", multipart("image", "x.jpg", png)))
+    add(upload("img-too-large", "2024-03-15", multipart("image", "big.png", png + ByteArray(21 * 1024 * 1024))))
     val chunked = "{\"date\":\"2024-06-01\",\"body\":\"chunked\"}"
     add(Step(
         "http-chunked-body", "POST", "/api/entries",
         json(chunked.length.toString(16) + "\r\n" + chunked + "\r\n0\r\n\r\n"),
         headers = listOf("Transfer-Encoding" to "chunked"),
     ))
+}
+
+private fun upload(name: String, date: String, body: ByteArray, capture: String? = null) =
+    Step(name, "POST", "/api/entries/$date/images", body, listOf("Content-Type" to "multipart/form-data; boundary=$BOUNDARY"), capture = capture)
+
+private const val BOUNDARY = "----compatBoundary1234"
+
+private fun multipart(field: String, filename: String?, data: ByteArray, disposition: String? = null): ByteArray {
+    val d = disposition ?: ("form-data; name=\"$field\"" + (filename?.let { "; filename=\"$it\"" } ?: ""))
+    return "--$BOUNDARY\r\nContent-Disposition: $d\r\nContent-Type: application/octet-stream\r\n\r\n".encodeToByteArray() +
+        data + "\r\n--$BOUNDARY--\r\n".encodeToByteArray()
+}
+
+/** A small image made with ImageIO (deterministic for the same JDK, so the Go recording and this run send the same bytes). */
+private fun image(format: String): ByteArray {
+    val img = java.awt.image.BufferedImage(8, 6, java.awt.image.BufferedImage.TYPE_INT_RGB)
+    for (x in 0 until 8) for (y in 0 until 6) img.setRGB(x, y, (x * 30 shl 16) or (y * 40 shl 8))
+    return java.io.ByteArrayOutputStream().also { javax.imageio.ImageIO.write(img, format, it) }.toByteArray()
+}
+
+/** The JPEG with an EXIF block naming a place, as a phone would write it. */
+private fun withLocation(jpeg: ByteArray): ByteArray {
+    val body = "Exif\u0000\u0000MM\u0000*\u0000\u0000\u0000\u0008\u0000\u0000\u0000\u0000\u0000\u0000GPS 35.6895N 139.6917E".encodeToByteArray()
+    val len = body.size + 2
+    return jpeg.copyOfRange(0, 2) + byteArrayOf(0xFF.toByte(), 0xE1.toByte(), (len shr 8).toByte(), len.toByte()) + body + jpeg.copyOfRange(2, jpeg.size)
 }

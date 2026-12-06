@@ -39,4 +39,10 @@ interface Event {
     /** Mouse events: whether a modifier key or a non-primary button was involved (let the browser open a new tab). */
     val modified: Boolean
         get() = false
+    /** Files chosen in a file input (`change`) or dropped (`drop`). */
+    val files: List<FileRef>
+        get() = emptyList()
 }
+
+/** A file the user chose; [native] is the browser's `File` (opaque to common code). */
+class FileRef(val name: String, val size: Long, val type: String, val native: Any?)

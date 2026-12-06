@@ -12,6 +12,9 @@ import diary.lib.json.encodeToString
 import diary.shared.ApiCodecs
 import diary.shared.EntryDto
 import diary.shared.EntryPage
+import diary.shared.ImageDto
+import diary.framework.ui.FileRef
+import diary.framework.ui.TestEvent
 import diary.shared.Preview
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -22,6 +25,7 @@ import kotlin.test.assertTrue
 class FakeServer {
     val entries = LinkedHashMap<String, EntryDto>()
     private var nextId = 1L
+    private var nextImage = 1L
 
     fun add(date: String, body: String, version: Long = 1): EntryDto {
         val e = EntryDto(nextId++, date, body, version, "", emptyList(), "2024-03-01T00:00:00+09:00", "2024-03-01T00:00:00+09:00")
@@ -55,6 +59,21 @@ class FakeServer {
             r.method == "POST" && path == "/api/entries" -> {
                 val d = str("date")
                 if (d in entries) err(409, "DUPLICATE_DATE", "その日付にはすでに日記が存在します") else ok(201, add(d, str("body")))
+            }
+            r.method == "POST" && path.startsWith("/api/entries/") && path.endsWith("/images") -> {
+                val d = path.removePrefix("/api/entries/").removeSuffix("/images")
+                val e = entries[d] ?: return err(404, "NOT_FOUND", "日記が見つかりません")
+                val file = (r.form?.single() as diary.framework.ui.FormField.File).file
+                if (!file.name.endsWith(".png")) return err(400, "INVALID_IMAGE", "対応していない画像形式です")
+                val img = ImageDto(nextImage++, e.id, "00000000-0000-4000-8000-00000000000${nextImage - 1}.png", file.name, 0, "2024-03-01T00:00:00+09:00")
+                entries[d] = EntryDto(e.id, e.date, e.body, e.version, "", e.images + img, e.createdAt, e.updatedAt)
+                201 to ApiCodecs.data(ApiCodecs.IMAGE).encodeToString(img)
+            }
+            r.method == "DELETE" && path.startsWith("/api/images/") -> {
+                val id = path.removePrefix("/api/images/").toLong()
+                val owner = entries.values.firstOrNull { e -> e.images.any { it.id == id } } ?: return err(404, "NOT_FOUND", "日記が見つかりません")
+                entries[owner.date] = EntryDto(owner.id, owner.date, owner.body, owner.version, "", owner.images.filter { it.id != id }, owner.createdAt, owner.updatedAt)
+                204 to ""
             }
             path.startsWith("/api/entries/") -> {
                 val d = path.removePrefix("/api/entries/")
@@ -319,6 +338,59 @@ class WebTest {
         assertEquals(emptyList(), t.dialogs.asked)
         assertEquals(listOf("日記を更新しました"), t.toasts())
         assertTrue(t.text.contains("保存済み"))
+    }
+
+    // --- images ---
+
+    private fun file(name: String, type: String = "image/png", size: Long = 1000) = FileRef(name, size, type, null)
+
+    @Test
+    fun droppedImagesAreCheckedThenUploadedOneByOne() {
+        server.add("2024-03-10", "写真の日")
+        val t = app("/2024-03-10", manual = true)
+        t.http.last().answer(server)
+        val zone = t.first("label.dropzone")
+        zone.dispatch(TestEvent("drop", files = listOf(file("memo.txt", "text/plain"))))
+        assertTrue(t.text.contains("memo.txt: 画像ファイルのみ対応しています"))
+        zone.dispatch(TestEvent("drop", files = listOf(file("huge.png", size = MAX_IMAGE_BYTES + 1))))
+        assertTrue(t.text.contains("huge.png: ファイルサイズが大きすぎます（最大20MB）"))
+        assertTrue(t.http.open.isEmpty(), "nothing was sent")
+
+        zone.dispatch(TestEvent("drop", files = listOf(file("a.png"), file("b.png"))))
+        assertTrue(t.text.contains("アップロード中..."))
+        assertEquals(1, t.http.open.size, "one at a time")
+        val first = t.http.open.single()
+        assertEquals("/api/entries/2024-03-10/images", first.request.url)
+        assertEquals("image", first.request.form!!.single().name)
+        first.answer(server)
+        t.http.open.single().answer(server)
+        t.http.open.single().answer(server) // the entry is fetched again
+        assertFalse(t.text.contains("アップロード中..."))
+        assertEquals(listOf("a.png", "b.png"), t.find("img.image").map { it.attributes["alt"] })
+        assertEquals("/data/images/00000000-0000-4000-8000-000000000001.png", t.find("img.image").first().attributes["src"])
+    }
+
+    @Test
+    fun aRejectedUploadIsReported() {
+        server.add("2024-03-10", "x")
+        val t = app("/2024-03-10")
+        t.first("input[type=file]").dispatch(TestEvent("change", files = listOf(file("photo.jpg", "image/jpeg"))))
+        assertEquals(listOf("対応していない画像形式です"), t.toasts())
+    }
+
+    @Test
+    fun imagesAreRemovedAfterAsking() {
+        server.add("2024-03-10", "x")
+        val t = app("/2024-03-10")
+        t.first("label.dropzone").dispatch(TestEvent("drop", files = listOf(file("a.png"))))
+        assertEquals(1, t.find("img.image").size)
+        t.dialogs.answers += false
+        t.click(t.first("button.image-remove"))
+        assertEquals(1, t.find("img.image").size)
+        t.click(t.first("button.image-remove"))
+        assertEquals(listOf("この画像を削除しますか？", "この画像を削除しますか？"), t.dialogs.asked)
+        assertTrue(t.find("img.image").isEmpty())
+        assertTrue(server.entries.getValue("2024-03-10").images.isEmpty())
     }
 
     @Test

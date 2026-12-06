@@ -15,6 +15,7 @@ fun main(args: Array<String>) {
     val dates = Dates.now()
     val responses = SCENARIO.map { step ->
         val r = RawHttp.send(uri.host, uri.port, step.bytes(dates))
+        dates.capture(step, r.body)
         if (r.status == 0) System.err.println("${step.name}: no response (${r.headerValues("X-Connection-Error")})")
         Recorded.of(step.name, r)
     }

@@ -32,6 +32,7 @@
             <option value="$PROJECT_DIR$/lib/db" />
             <option value="$PROJECT_DIR$/lib/fs" />
             <option value="$PROJECT_DIR$/lib/http" />
+            <option value="$PROJECT_DIR$/lib/image" />
             <option value="$PROJECT_DIR$/lib/json" />
             <option value="$PROJECT_DIR$/lib/log" />
             <option value="$PROJECT_DIR$/lib/text" />

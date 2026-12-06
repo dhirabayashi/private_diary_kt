@@ -37,7 +37,9 @@ class EntryApiTest {
     // 2024-03-14T15:30:00.123456789Z = 2024-03-15 00:30 in JST: the day has just changed in Japan, not in UTC.
     private val clock = FixedClock(Instant.parse("2024-03-14T15:30:00.123456789Z"))
     private val store: DataStore = openDataStore(Database.inMemory(), clock)
-    private val client = TestClient(buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, clock)))
+    private val imageDir = kotlin.io.path.createTempDirectory("entry-images")
+    private val files = diary.server.images.ImageStore(imageDir)
+    private val client = TestClient(buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, files, clock), diary.server.images.ImageService(store, files, clock), files))
 
     @Test
     fun todayIsTheJapaneseDate() {

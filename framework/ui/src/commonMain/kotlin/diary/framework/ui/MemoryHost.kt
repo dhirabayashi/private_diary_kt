@@ -181,7 +181,12 @@ class MemoryHost : Host {
 }
 
 /** An event for tests. */
-class TestEvent(override val type: String, override val targetValue: String? = null, override val key: String? = null) : Event {
+class TestEvent(
+    override val type: String,
+    override val targetValue: String? = null,
+    override val key: String? = null,
+    override val files: List<FileRef> = emptyList(),
+) : Event {
     var defaultPrevented = false
         private set
 

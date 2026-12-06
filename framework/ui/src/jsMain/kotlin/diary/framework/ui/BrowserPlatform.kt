@@ -28,8 +28,20 @@ private object FetchHttp : HttpClient {
         val task = Task.cancellable<HttpResult> { controller.abort() }
         val headers = js("({})")
         for ((k, v) in request.headers) headers[k] = v
-        if (request.body != null) headers["Content-Type"] = "application/json"
-        val init = RequestInit(method = request.method, headers = headers, body = request.body)
+        val body: dynamic = when {
+            request.form != null -> {
+                // FormData: the browser writes the multipart body and its Content-Type with the boundary.
+                val fd = js("new FormData()")
+                for (f in request.form) when (f) {
+                    is FormField.Text -> fd.append(f.name, f.value)
+                    is FormField.File -> fd.append(f.name, f.file.native, f.file.name)
+                }
+                fd
+            }
+            request.body != null -> { headers["Content-Type"] = "application/json"; request.body }
+            else -> null
+        }
+        val init = RequestInit(method = request.method, headers = headers, body = body)
         init.asDynamic().signal = controller.signal
         // The app's own origin only; credentials (the session cookie, from S1) go with same-origin requests.
         init.asDynamic().credentials = "same-origin"

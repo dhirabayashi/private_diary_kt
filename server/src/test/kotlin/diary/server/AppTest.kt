@@ -17,7 +17,10 @@ import kotlin.test.assertTrue
 
 class AppTest {
     private val client = TestClient(
-        buildWebApp(Logger("t", MemoryLogSink()), EntryService(openDataStore(Database.inMemory(), kotlin.time.Clock.System))),
+        openDataStore(Database.inMemory(), kotlin.time.Clock.System).let { store ->
+            val files = diary.server.images.ImageStore(kotlin.io.path.createTempDirectory("apptest-images"))
+            buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, files), diary.server.images.ImageService(store, files), files)
+        },
     )
 
     @Test

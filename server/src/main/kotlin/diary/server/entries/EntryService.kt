@@ -20,6 +20,7 @@ import diary.shared.EntryDto
 import diary.shared.EntryPage
 import diary.shared.ImageDto
 import diary.shared.Preview
+import diary.server.images.ImageStore
 import kotlin.time.Clock
 
 /**
@@ -29,7 +30,7 @@ import kotlin.time.Clock
  * Timestamps: stored as RFC 3339 without a fraction, in JST. A response shows a timestamp made
  * during the request with its fraction (Go's `time.Now()`), and stored ones as stored.
  */
-class EntryService(private val store: DataStore, private val clock: Clock = Clock.System) {
+class EntryService(private val store: DataStore, private val files: ImageStore, private val clock: Clock = Clock.System) {
     private class EntryRow(val id: Long, val date: String, val body: String, val version: Long, val createdAt: String, val updatedAt: String)
 
     private val entryColumns = Entries.select(Entries.id, Entries.date, Entries.body, Entries.version, Entries.createdAt, Entries.updatedAt)
@@ -104,14 +105,23 @@ class EntryService(private val store: DataStore, private val clock: Clock = Cloc
         e.toDto(images = images(e.id), updatedAt = now.formatRfc3339Nano(), body = body, version = expectedVersion + 1)
     }
 
+    /**
+     * Deletes the entry; its image rows go with it (ON DELETE CASCADE), then their files. The original
+     * removed the files first; removing the rows first means a failure or crash in between leaves only
+     * unreferenced files, never an entry whose images are gone.
+     */
     fun delete(date: String) {
-        store.transaction {
-            findByDate(date) ?: throw ApiErrors.notFound()
-            // Image rows go with the entry (ON DELETE CASCADE). Removing the image files comes with
-            // the image storage in M4.
+        val names = store.transaction {
+            val e = findByDate(date) ?: throw ApiErrors.notFound()
+            val names = list(Images.select(Images.filename).where(Images.entryId eq e.id)) { it[Images.filename] }
             delete(Entries, Entries.date eq date)
+            names
         }
+        for (n in names) files.delete(n)
     }
+
+    /** Whether an entry exists for [date] (the image upload checks this first, as the original did). */
+    fun exists(date: String): Boolean = store.read { findByDate(date) != null }
 
     /**
      * The list (PLAN.md 1.5). [page] and [pageSize] are the raw query values: read like Go's

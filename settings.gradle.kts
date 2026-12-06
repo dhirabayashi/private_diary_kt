@@ -25,6 +25,7 @@ include(
     ":lib:concurrent",
     ":lib:zip",
     ":lib:db",
+    ":lib:image",
     ":framework:di",
     ":framework:config",
     ":framework:web",

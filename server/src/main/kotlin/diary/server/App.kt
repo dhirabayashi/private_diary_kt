@@ -26,6 +26,9 @@ import diary.server.entries.MIGRATIONS
 import diary.server.entries.Messages
 import diary.server.entries.TABLES
 import diary.server.entries.entryRoutes
+import diary.server.images.ImageService
+import diary.server.images.ImageStore
+import diary.server.images.imageRoutes
 import kotlin.time.Clock
 
 /**
@@ -41,7 +44,7 @@ class ServerErrors : WebErrors() {
         ApiException(500, "INTERNAL_ERROR", Messages.INTERNAL_ERROR).toResponse()
 }
 
-fun buildWebApp(log: Logger, entries: EntryService): WebApp = webApp(log) {
+fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore): WebApp = webApp(log) {
     errors = ServerErrors()
     // chi answers HEAD on a GET route with 405 (PLAN.md 1.5).
     autoHead = false
@@ -51,6 +54,7 @@ fun buildWebApp(log: Logger, entries: EntryService): WebApp = webApp(log) {
     install(Health())
     routing {
         entryRoutes(entries)
+        imageRoutes(images, files) { entries.exists(it) }
     }
     install(StaticResources(root = "static", excludedPrefixes = listOf("/api/", "/data/")))
 }
@@ -70,8 +74,10 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
     // Closed (with a final checkpoint) when the container closes on shutdown.
     single<Database> { Database.open(get<AppConfig>().dbPath) }
     single<DataStore> { openDataStore(get(), clock) }
-    single { EntryService(get(), clock) }
-    single<WebApp> { buildWebApp(get(), get()) }
+    single { ImageStore(java.nio.file.Path.of(get<AppConfig>().imageDir)) }
+    single { ImageService(get(), get(), clock) }
+    single { EntryService(get(), get(), clock) }
+    single<WebApp> { buildWebApp(get(), get(), get(), get()) }
 }
 
 fun appContainer(config: AppConfig, log: Logger, clock: Clock = Clock.System): Container =

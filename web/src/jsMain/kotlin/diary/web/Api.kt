@@ -36,6 +36,14 @@ class EntriesApi(private val http: HttpClient) {
     fun update(date: String, body: String, version: Long): Task<EntryDto> =
         send(HttpRequest("PUT", "/api/entries/" + encode(date), json { name("body").value(body).name("version").value(version) }), entry)
 
+    fun uploadImage(date: String, file: diary.framework.ui.FileRef): Task<diary.shared.ImageDto> = send(
+        HttpRequest("POST", "/api/entries/" + encode(date) + "/images", form = listOf(diary.framework.ui.FormField.File("image", file))),
+        ApiCodecs.data(ApiCodecs.IMAGE),
+    )
+
+    fun deleteImage(id: Long): Task<Unit> =
+        http.send(HttpRequest("DELETE", "/api/images/$id")).map { r -> if (r.status != 204) throw error(r) }
+
     fun delete(date: String): Task<Unit> =
         http.send(HttpRequest("DELETE", "/api/entries/" + encode(date))).map { r -> if (r.status != 204) throw error(r) }
 

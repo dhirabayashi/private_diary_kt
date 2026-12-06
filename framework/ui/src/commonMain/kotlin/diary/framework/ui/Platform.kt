@@ -91,7 +91,22 @@ class Task<T> {
     }
 }
 
-class HttpRequest(val method: String, val url: String, val body: String? = null, val headers: List<Pair<String, String>> = emptyList())
+/**
+ * A request. [body] is sent as JSON; [form] instead as `multipart/form-data` (files and fields;
+ * the browser chooses the boundary).
+ */
+class HttpRequest(
+    val method: String,
+    val url: String,
+    val body: String? = null,
+    val headers: List<Pair<String, String>> = emptyList(),
+    val form: List<FormField>? = null,
+)
+
+sealed class FormField(val name: String) {
+    class Text(name: String, val value: String) : FormField(name)
+    class File(name: String, val file: FileRef) : FormField(name)
+}
 
 class HttpResult(val status: Int, val body: String, val contentType: String? = null)
 

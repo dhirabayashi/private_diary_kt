@@ -64,5 +64,14 @@ object DomHost : Host {
         override val key: String? get() = (e as? KeyboardEvent)?.key
         override val modified: Boolean
             get() = (e as? MouseEvent)?.let { it.ctrlKey || it.metaKey || it.shiftKey || it.altKey || it.button.toInt() != 0 } ?: false
+        override val files: List<FileRef>
+            get() {
+                val list = e.asDynamic().dataTransfer?.files ?: e.target?.asDynamic()?.files ?: return emptyList()
+                val n = (list.length as Int?) ?: 0
+                return (0 until n).map { i ->
+                    val f = list.item(i)
+                    FileRef(f.name as String, (f.size as Number).toLong(), f.type as String, f)
+                }
+            }
     }
 }

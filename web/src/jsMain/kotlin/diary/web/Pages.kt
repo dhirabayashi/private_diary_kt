@@ -166,7 +166,11 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
                             }
                         }
                         div(cls("panel")) { switch({ q.data()?.body ?: "" }) { body -> entryBody(body) } }
-                        images { q.data() }
+                        images(api, e.date) { q.data() }
+                        div(cls("images")) {
+                            h2(cls("section-title")) { text("画像を追加") }
+                            imageUploader(api, e.date)
+                        }
                     }
                 }
             }
@@ -174,14 +178,29 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
     }
 }
 
-/** Attached images (shown; upload and removal come with M4). */
-private fun Ui.images(entry: () -> EntryDto?) {
+/** Attached images, each with a remove button (the original removed without asking; this asks first). */
+private fun Ui.images(api: EntriesApi, date: String, entry: () -> EntryDto?) {
+    val queries = queryClient()
+    val toast = toaster()
+    val dialogs = platform().dialogs
     show({ (entry()?.images ?: emptyList()).isNotEmpty() }) {
         div(cls("images")) {
             h2(cls("section-title")) { text("添付画像") }
             div(cls("image-grid")) {
                 each({ entry()?.images ?: emptyList() }, key = { it.id }) { img ->
-                    el("img", cls("image"), attr("src") { imageUrl(img().filename) }, attr("alt") { img().originalName }, attr("loading", "lazy"))
+                    div(cls("image-item")) {
+                        el("img", cls("image"), attr("src") { imageUrl(img().filename) }, attr("alt") { img().originalName }, attr("loading", "lazy"))
+                        el(
+                            "button", attr("type", "button"), cls("image-remove"), attr("aria-label") { "画像を削除: " + img().originalName },
+                            on("click") {
+                                if (dialogs.confirm("この画像を削除しますか？")) {
+                                    api.deleteImage(img().id)
+                                        .onSuccess { queries.invalidate(listOf("entry", date)); queries.invalidate(listOf("entries")) }
+                                        .onFailure { e -> toast.show((e as? ApiError)?.message ?: "画像の削除に失敗しました", error = true) }
+                                }
+                            },
+                        ) { text("×") }
+                    }
                 }
             }
         }

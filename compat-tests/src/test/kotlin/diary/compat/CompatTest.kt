@@ -29,6 +29,10 @@ class CompatTest {
      */
     private val allowedDifferences = mapOf(
         "http-chunked-body" to "chunked request bodies are refused with 411 (request smuggling defence)",
+        "img-dir-listing" to "no directory listing of the image files (PLAN.md 1.5: Go's FileServer lists them)",
+        "img-content-mismatch" to "the content must be the format the extension names (PLAN.md 1.5: magic bytes)",
+        "img-too-large" to "images are limited to 20MB (PLAN.md 1.5, S0)",
+        "img-serve-with-location" to "metadata such as the location is removed before storing (PLAN.md 2.2)",
         "http-raw-utf8-in-target" to "the request target must be ASCII (RFC 9112); browsers percent-encode, Go accepts raw bytes",
     )
 
@@ -41,7 +45,7 @@ class CompatTest {
 
         val dir = createTempDirectory("compat")
         val log = Logger("compat", MemoryLogSink())
-        val config = AppConfig(ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to dir.resolve("diary.db").toString()), emptyList())))
+        val config = AppConfig(ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to dir.resolve("diary.db").toString(), "DIARY_IMAGE_DIR" to dir.resolve("images").toString()), emptyList())))
         val container = appContainer(config, log)
         val server = WebServer(container.get<WebApp>(), HttpServerConfig(InetSocketAddress("127.0.0.1", 0)), log, onStopped = { container.close() }).start()
         val port = (server.localAddress as InetSocketAddress).port
@@ -49,7 +53,9 @@ class CompatTest {
         val problems = ArrayList<String>()
         try {
             for (step in SCENARIO) {
-                val actual = Recorded.of(step.name, RawHttp.send("127.0.0.1", port, step.bytes(dates)))
+                val raw = RawHttp.send("127.0.0.1", port, step.bytes(dates))
+                dates.capture(step, raw.body)
+                val actual = Recorded.of(step.name, raw)
                 if (step.name in allowedDifferences) continue
                 compare(byName.getValue(step.name), golden.dates, actual, dates)?.let { problems += "${step.name}: $it" }
             }

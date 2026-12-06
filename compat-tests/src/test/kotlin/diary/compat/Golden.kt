@@ -79,6 +79,8 @@ class Golden(val conditions: List<Pair<String, String>>, val dates: Dates, val r
  * so key order and spacing do not matter (PLAN.md 1.5: "the same meaning is a match").
  */
 object Normalize {
+    /** Stored image names are random UUIDs in both versions. */
+    private val IMAGE_NAME = Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z]+$""")
     private val TIMESTAMP = Regex("""^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$""")
 
     fun body(r: Recorded, dates: Dates): String {
@@ -101,6 +103,7 @@ object Normalize {
         is JsonString -> {
             val m = TIMESTAMP.find(v.value)
             when {
+                IMAGE_NAME.matches(v.value) -> JsonString("<image name>." + v.value.substringAfterLast('.'))
                 m != null -> JsonString("<timestamp ${if (m.groupValues[1].isEmpty()) "seconds" else "fraction"} ${m.groupValues[2]}>")
                 v.value == dates.today -> JsonString("\${today}")
                 v.value == dates.tomorrow -> JsonString("\${tomorrow}")

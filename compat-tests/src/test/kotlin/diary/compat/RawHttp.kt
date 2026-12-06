@@ -18,7 +18,11 @@ object RawHttp {
         Socket().use { s ->
             s.soTimeout = 15_000
             s.connect(InetSocketAddress(host, port), 5_000)
-            s.getOutputStream().apply { write(request); flush() }
+            try {
+                s.getOutputStream().apply { write(request); flush() }
+            } catch (_: java.net.SocketException) {
+                // The server answered early (e.g. 413 for a body over its limit) and closed; read that answer.
+            }
             // Read what arrives; a server that closes with unread request bytes may reset the
             // connection after its response, so keep whatever came before the reset.
             val buf = ByteArrayOutputStream()
