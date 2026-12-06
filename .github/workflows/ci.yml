@@ -49,6 +49,10 @@ jobs:
           echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png
           f=$(curl -s -F "image=@dot.png" http://127.0.0.1:18080/api/entries/2024-03-15/images | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["filename"])')
           test "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' http://127.0.0.1:18080/data/images/$f)" = "200 image/png"
+          printf 'imported by the smoke test' > 20240101.txt
+          test "$(curl -s -o /dev/null -w '%{http_code}' -F "file=@20240101.txt" http://127.0.0.1:18080/api/import)" = 200
+          curl -s -o export.zip http://127.0.0.1:18080/api/export
+          python3 -c "import zipfile; n = zipfile.ZipFile('export.zip').namelist(); assert '20240101.txt' in n and '20240315.txt' in n, n"
           if echo 'SELECT 1;' | "$bin" sql; then echo "the shell opened a DB held by the server"; exit 1; fi
           kill -TERM "$pid"
           wait "$pid" || true

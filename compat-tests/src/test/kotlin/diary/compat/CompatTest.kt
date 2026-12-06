@@ -33,7 +33,15 @@ class CompatTest {
         "img-content-mismatch" to "the content must be the format the extension names (PLAN.md 1.5: magic bytes)",
         "img-too-large" to "images are limited to 20MB (PLAN.md 1.5, S0)",
         "img-serve-with-location" to "metadata such as the location is removed before storing (PLAN.md 2.2)",
+        "import-zip-text-under-images" to "texts under images/ are not imported as entries (PLAN.md 2.6)",
+        "export-duplicate-image-names" to "a repeated image name in one day gets \" (2)\" instead of a duplicate ZIP entry name (PLAN.md 1.5)",
         "http-raw-utf8-in-target" to "the request target must be ASCII (RFC 9112); browsers percent-encode, Go accepts raw bytes",
+    )
+
+    /** Members this version adds to a response (PLAN.md 2.6: the image report of the ZIP import). */
+    private val addedMembers = mapOf(
+        "import-zip-ok" to setOf("data.images_imported", "data.images_skipped"),
+        "import-zip-upper-name" to setOf("data.images_imported", "data.images_skipped"),
     )
 
     @Test
@@ -57,7 +65,7 @@ class CompatTest {
                 dates.capture(step, raw.body)
                 val actual = Recorded.of(step.name, raw)
                 if (step.name in allowedDifferences) continue
-                compare(byName.getValue(step.name), golden.dates, actual, dates)?.let { problems += "${step.name}: $it" }
+                compare(byName.getValue(step.name), golden.dates, actual, dates, addedMembers[step.name].orEmpty())?.let { problems += "${step.name}: $it" }
             }
         } finally {
             server.stop()
@@ -69,7 +77,7 @@ class CompatTest {
     /** Allow as a set: chi builds it from a map, so its order changes from run to run in Go. */
     private fun allow(values: List<String>) = values.flatMap { it.split(',') }.map { it.trim() }.sorted()
 
-    private fun compare(expected: Recorded, expectedDates: Dates, actual: Recorded, actualDates: Dates): String? {
+    private fun compare(expected: Recorded, expectedDates: Dates, actual: Recorded, actualDates: Dates, added: Set<String>): String? {
         val diffs = ArrayList<String>()
         if (expected.status != actual.status) diffs += "status ${actual.status}, Go ${expected.status}"
         for (h in COMPARED_HEADERS) {
@@ -79,7 +87,7 @@ class CompatTest {
             if (e != a) diffs += "$h $a, Go $e"
         }
         val eb = Normalize.body(expected, expectedDates)
-        val ab = Normalize.body(actual, actualDates)
+        val ab = Normalize.body(actual, actualDates).let { if (added.isEmpty()) it else Normalize.withoutMembers(it, added) }
         if (eb != ab) diffs += "body\n    ours: ${ab.take(600)}\n    Go:   ${eb.take(600)}"
         return diffs.takeIf { it.isNotEmpty() }?.joinToString("; ")
     }

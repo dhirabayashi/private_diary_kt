@@ -29,6 +29,10 @@ import diary.server.entries.entryRoutes
 import diary.server.images.ImageService
 import diary.server.images.ImageStore
 import diary.server.images.imageRoutes
+import diary.server.transfer.ExportService
+import diary.server.transfer.ImportService
+import diary.server.transfer.TempFiles
+import diary.server.transfer.transferRoutes
 import kotlin.time.Clock
 
 /**
@@ -44,7 +48,10 @@ class ServerErrors : WebErrors() {
         ApiException(500, "INTERNAL_ERROR", Messages.INTERNAL_ERROR).toResponse()
 }
 
-fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore): WebApp = webApp(log) {
+/** The parts of the API besides entries and images (import and export, M5). */
+class Transfer(val imports: ImportService, val exports: ExportService, val temp: TempFiles, val zipMaxBytes: Long)
+
+fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer): WebApp = webApp(log) {
     errors = ServerErrors()
     // chi answers HEAD on a GET route with 405 (PLAN.md 1.5).
     autoHead = false
@@ -55,6 +62,7 @@ fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files:
     routing {
         entryRoutes(entries)
         imageRoutes(images, files) { entries.exists(it) }
+        transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes)
     }
     install(StaticResources(root = "static", excludedPrefixes = listOf("/api/", "/data/")))
 }
@@ -77,7 +85,18 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
     single { ImageStore(java.nio.file.Path.of(get<AppConfig>().imageDir)) }
     single { ImageService(get(), get(), clock) }
     single { EntryService(get(), get(), clock) }
-    single<WebApp> { buildWebApp(get(), get(), get(), get()) }
+    single { TempFiles.besideDatabase(get<AppConfig>().dbPath) }
+    single {
+        val c = get<AppConfig>()
+        val files = get<ImageStore>()
+        Transfer(
+            ImportService(get(), files, clock, zipLimits = diary.lib.zip.ZipLimits(maxEntries = c.zipMaxEntries), imageSpace = { files.usableSpace() }),
+            ExportService(get(), files, get(), clock),
+            get(),
+            c.zipMaxBytes,
+        )
+    }
+    single<WebApp> { buildWebApp(get(), get(), get(), get(), get()) }
 }
 
 fun appContainer(config: AppConfig, log: Logger, clock: Clock = Clock.System): Container =

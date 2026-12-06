@@ -49,6 +49,8 @@ fun Ui.diaryApp(api: EntriesApi) {
             Route("/") { topPage(api) },
             Route("/new") { newPage(api) },
             Route("/search") { searchPage(api) },
+            Route("/import") { importPage(api) },
+            Route("/export") { exportPage() },
             Route("/:date") { params -> detailPage(api, params.getValue("date")) },
             Route("/:date/edit") { params -> editPage(api, params.getValue("date")) },
         ),
@@ -151,6 +153,8 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
                                 h1(cls("page-title")) { text(formatDate(e.date) + "の日記") }
                             }
                             div(cls("actions")) {
+                                // A plain link: the server answers with an attachment, so the browser downloads it.
+                                el("a", attr("href", "/api/entries/${e.date}/export"), attr("download", ""), cls("btn", "btn-ghost", "btn-sm")) { text("ダウンロード") }
                                 link("/${e.date}/edit", cls("btn", "btn-secondary", "btn-sm")) { text("編集") }
                                 btn("削除", Variant.DANGER, small = true) {
                                     if (dialogs.confirm("この日記を削除しますか？")) {

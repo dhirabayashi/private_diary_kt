@@ -27,7 +27,7 @@ class ImageApiTest {
     private val store = openDataStore(Database.inMemory(), Clock.System)
     private val files = ImageStore(dir)
     private val images = ImageService(store, files, maxBytes = 200_000)
-    private val client = TestClient(buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, files), images, files))
+    private val client = TestClient(diary.server.testWebApp(store, files = files, images = images))
 
     private val boundary = "----boundary7MA4YWxkTrZu0gW"
 

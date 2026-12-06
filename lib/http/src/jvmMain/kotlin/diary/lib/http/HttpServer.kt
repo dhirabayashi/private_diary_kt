@@ -78,7 +78,7 @@ class HttpServer(
                 try {
                     conn.serve()
                 } finally {
-                    conn.close()
+                    conn.lingerAndClose()
                     connections -= conn
                     permits.release()
                 }
@@ -167,6 +167,29 @@ class HttpServer(
         fun close() {
             try { ch.close() } catch (_: IOException) {}
         }
+
+        /**
+         * Closes after the response without losing it. A client may still be sending a body the server
+         * did not read (an early 413, say); closing with unread input makes the OS send a reset, and the
+         * client's OS may then drop the response it already received. So, as Go's net/http does: stop
+         * sending (FIN), read and discard until the client stops or [LINGER] passes, then close.
+         */
+        fun lingerAndClose() {
+            try {
+                if (ch.isOpen) {
+                    ch.shutdownOutput()
+                    enter(Phase.IDLE, LINGER) // the reaper closes the channel when this runs out
+                    val buf = ByteBuffer.allocate(16 * 1024)
+                    while (true) {
+                        buf.clear()
+                        if (ch.read(buf) < 0) break
+                    }
+                }
+            } catch (_: IOException) {
+            } finally {
+                close()
+            }
+        }
     }
 
     private class ChannelSource(private val ch: SocketChannel) : ByteSource {
@@ -182,6 +205,7 @@ class HttpServer(
 
     private companion object {
         const val NO_DEADLINE = Long.MIN_VALUE
+        val LINGER = 1.seconds
 
         fun describe(a: SocketAddress?): String = when (a) {
             is InetSocketAddress -> (a.address?.hostAddress ?: a.hostString) + ":" + a.port

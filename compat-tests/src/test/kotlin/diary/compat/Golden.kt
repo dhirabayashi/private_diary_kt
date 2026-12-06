@@ -86,6 +86,7 @@ object Normalize {
     fun body(r: Recorded, dates: Dates): String {
         val contentType = r.headers["Content-Type"]?.firstOrNull() ?: ""
         val text = r.body.decodeToString()
+        if (contentType == "application/zip") return zipListing(r.body)
         if (contentType.startsWith("application/json") && r.body.isNotEmpty()) {
             val v = try {
                 JsonParser.parse(r.body)
@@ -95,6 +96,29 @@ object Normalize {
             return JsonWriter().value(normalize(v, dates)).toString()
         }
         return text
+    }
+
+    /** A ZIP by its contents: entry names in order with their data (text as text, else a SHA-256). */
+    private fun zipListing(b: ByteArray): String = try {
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(b)).use { z ->
+            generateSequence { z.nextEntry }.map { e ->
+                val data = z.readBytes()
+                e.name + " = " + if (e.name.endsWith(".txt")) data.decodeToString() else
+                    java.security.MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+            }.joinToString("\n")
+        }
+    } catch (e: Exception) {
+        "<invalid ZIP: ${e.message}>"
+    }
+
+    /** Removes the members at [paths] (dot-separated, e.g. `data.images_imported`) from a JSON text. */
+    fun withoutMembers(json: String, paths: Set<String>): String {
+        if (paths.isEmpty()) return json
+        fun strip(v: JsonValue, prefix: String): JsonValue = when (v) {
+            is JsonObject -> JsonObject(v.members.filter { (k, _) -> "$prefix$k" !in paths }.map { (k, x) -> k to strip(x, "$prefix$k.") })
+            else -> v
+        }
+        return JsonWriter().value(strip(JsonParser.parse(json), "")).toString()
     }
 
     private fun normalize(v: JsonValue, dates: Dates): JsonValue = when (v) {

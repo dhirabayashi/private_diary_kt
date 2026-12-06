@@ -68,6 +68,8 @@ fun Ui.header() {
             el("nav", cls("nav")) {
                 link("/", cls("nav-link")) { text("一覧") }
                 link("/new", cls("nav-link")) { text("新規投稿") }
+                link("/import", cls("nav-link")) { text("インポート") }
+                link("/export", cls("nav-link")) { text("エクスポート") }
             }
             form({ val q = query.peek().trim(); if (q.isNotEmpty()) r.navigate(diary.framework.ui.Location.build("/search", listOf("q" to q))) }, cls("header-search")) {
                 input(attr("type", "search"), attr("placeholder", "キーワード検索..."), attr("aria-label", "キーワード検索"),

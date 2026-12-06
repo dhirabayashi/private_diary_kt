@@ -17,6 +17,9 @@ object Messages {
     /** Not the original's (it returned internal error strings); details go to the log only (PLAN.md 1.5). */
     const val INTERNAL_ERROR = "内部エラーが発生しました"
 
+    /** New in this version (PLAN.md 2.6): the ZIP import checks for room first. */
+    const val INSUFFICIENT_STORAGE = "ディスクの空き容量が足りません"
+
     /** New in this version: request bodies have a size limit (PLAN.md S0). */
     fun requestTooLarge(limitBytes: Long) = "リクエストが大きすぎます（上限${limitBytes / (1024 * 1024)}MB）"
 }

@@ -1,0 +1,209 @@
+package diary.server.transfer
+
+import diary.framework.web.TestClient
+import diary.lib.db.Database
+import diary.server.images.ImageStore
+import diary.server.openDataStore
+import diary.server.testWebApp
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import javax.imageio.ImageIO
+import kotlin.io.path.createTempDirectory
+import kotlin.io.path.listDirectoryEntries
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Instant
+
+class TransferApiTest {
+    private class FixedClock(val now: Instant) : Clock { override fun now() = now }
+
+    private val clock = FixedClock(Instant.parse("2024-03-14T15:30:00Z")) // 2024-03-15 00:30 JST
+    private val imageDir = createTempDirectory("transfer-images")
+    private val files = ImageStore(imageDir)
+    private val store = openDataStore(Database.inMemory(), clock)
+    private val temp = TempFiles(createTempDirectory("transfer-tmp"))
+    private val client = TestClient(
+        testWebApp(store, clock, files, imports = ImportService(store, files, clock, maxImageBytes = 50_000, maxTextBytes = 100_000), zipMaxBytes = 1L shl 20, temp = temp),
+    )
+    private val boundary = "----transferBoundary"
+
+    private fun png(shade: Int = 0): ByteArray {
+        val img = BufferedImage(5, 4, BufferedImage.TYPE_INT_RGB).also { it.setRGB(0, 0, shade) }
+        return ByteArrayOutputStream().also { ImageIO.write(img, "png", it) }.toByteArray()
+    }
+
+    private fun multipart(vararg parts: Triple<String, String?, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        for ((name, filename, data) in parts) {
+            out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"${filename?.let { "; filename=\"$it\"" } ?: ""}\r\n\r\n".toByteArray())
+            out.write(data)
+            out.write("\r\n".toByteArray())
+        }
+        out.write("--$boundary--\r\n".toByteArray())
+        return out.toByteArray()
+    }
+
+    private fun post(path: String, body: ByteArray, contentType: String = "multipart/form-data; boundary=$boundary") =
+        client.request("POST", path, body, listOf("Content-Type" to contentType))
+
+    private fun importText(name: String, text: String, vararg extra: Triple<String, String?, ByteArray>, query: String = "") =
+        post("/api/import$query", multipart(Triple("file", name, text.toByteArray()), *extra))
+
+    private fun zip(vararg entries: Pair<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { z -> for ((n, d) in entries) { z.putNextEntry(java.util.zip.ZipEntry(n)); z.write(d); z.closeEntry() } }
+        return out.toByteArray()
+    }
+
+    private fun importZip(zip: ByteArray, name: String = "backup.zip") = post("/api/import/zip", multipart(Triple("file", name, zip)))
+
+    private fun message(r: TestClient.Response) = r.status to Regex("\"message\":\"([^\"]*)\"").find(r.text)!!.groupValues[1]
+
+    // --- one text file ---
+
+    @Test
+    fun textImportCreatesAndAsksBeforeOverwriting() {
+        val r = importText("20240310.txt", "インポートした本文")
+        assertEquals(200, r.status, r.text)
+        assertTrue(r.text.contains("\"entry_date\":\"2024-03-10\",\"body\":\"インポートした本文\",\"version\":1"), r.text)
+        assertEquals(409 to "その日付にはすでに日記が存在します。上書きしますか？", message(importText("20240310.txt", "二回目")))
+        val o = importText("20240310.txt", "上書き", Triple("overwrite", null, "true".toByteArray()))
+        assertTrue(o.text.contains("\"body\":\"上書き\",\"version\":2"), o.text)
+        assertTrue(importText("20240310.txt", "クエリで", query = "?overwrite=true").text.contains("\"version\":3"))
+        assertEquals(200, importText("20240310.txt", "x", Triple("overwrite", null, "false".toByteArray()), query = "?overwrite=true").status, "the URL query wins, as in Go")
+        assertEquals(409, importText("20240310.txt", "x", Triple("overwrite", null, "true".toByteArray()), query = "?overwrite=no").status)
+    }
+
+    @Test
+    fun textImportRulesFollowTheOriginal() {
+        for (bad in listOf("20240310.TXT", "2024031.txt", "20241301.txt", "note.txt", "20240310.md")) {
+            assertEquals(400 to "不正なファイル名です", message(importText(bad, "x")), bad)
+        }
+        assertEquals(200, importText("dir/00000101.txt", "西暦0年").status, "the last path element; year 0000 as Go's time.Parse")
+        assertEquals(200, importText("20990101.txt", "未来").status, "no future-date check in the import, as the original")
+        assertEquals(400 to "failed to parse form", message(post("/api/import", "{}".toByteArray(), "application/json")))
+        assertEquals(400 to "file field required", message(post("/api/import", multipart(Triple("other", "20240311.txt", "x".toByteArray())))))
+        assertEquals(413 to "ファイルサイズが大きすぎます（上限10MB）", message(importText("20240311.txt", "x".repeat(10 * 1024 * 1024))))
+        val invalid = post("/api/import", multipart(Triple("file", "20240312.txt", byteArrayOf('a'.code.toByte(), 0xFF.toByte(), 'b'.code.toByte()))))
+        assertTrue(invalid.text.contains("\"body\":\"a�b\""), invalid.text)
+    }
+
+    // --- ZIP ---
+
+    @Test
+    fun zipImportTakesTextsAndTheirImages() {
+        importText("20240105.txt", "既存")
+        val pngA = png(1)
+        val r = importZip(zip(
+            "20240101.txt" to "一月一日".toByteArray(),
+            "images/20240101/a.png" to pngA,
+            "images/20240101/bad.txt" to "not an image".toByteArray(),
+            "images/20240101/fake.png" to "not a png".toByteArray(),
+            "images/20240101/big.png" to (png() + ByteArray(60_000)),
+            "diary_export_x/20240102.txt" to "一月二日".toByteArray(),
+            "diary_export_x/images/20240102/b\u0007名前.png" to png(2),
+            "images/20240103/c.png" to png(3),
+            "20240105.txt" to "上書きされない".toByteArray(),
+            "images/20240105/d.png" to png(4),
+            "images/../x.png" to png(5),
+            "images/2024010/e.png" to png(6),
+            "images/20240101.txt" to "画像の下のテキスト".toByteArray(),
+            ".DS_Store" to ByteArray(3),
+            "__MACOSX/._20240101.txt" to ByteArray(3),
+            "dir/" to ByteArray(0),
+        ))
+        assertEquals(200, r.status, r.text)
+        assertEquals(
+            """{"data":{"imported":2,"skipped":[{"date":"2024-01-05","reason":"already_exists"}],"images_imported":2,"images_skipped":[""" +
+                """{"path":"images/20240101/bad.txt","reason":"unsupported_format"},{"path":"images/20240101/fake.png","reason":"unsupported_format"},""" +
+                """{"path":"images/20240101/big.png","reason":"too_large"},{"path":"images/20240103/c.png","reason":"no_entry"},""" +
+                """{"path":"images/20240105/d.png","reason":"entry_skipped"},{"path":"images/../x.png","reason":"invalid_path"},""" +
+                """{"path":"images/2024010/e.png","reason":"invalid_path"},{"path":"images/20240101.txt","reason":"invalid_path"}]}}""" + "\n",
+            r.text,
+        )
+        val day1 = client.get("/api/entries/2024-01-01").text
+        assertTrue(day1.contains("\"body\":\"一月一日\"") && day1.contains("\"original_name\":\"a.png\""), day1)
+        assertTrue(client.get("/api/entries/2024-01-02").text.contains("\"original_name\":\"b名前.png\""), "control characters removed")
+        assertTrue(client.get("/api/entries/2024-01-05").text.contains("\"body\":\"既存\""))
+        assertEquals(2, imageDir.listDirectoryEntries().size)
+    }
+
+    @Test
+    fun zipImportErrors() {
+        assertEquals(400 to "zip ファイルのみ対応しています", message(importZip(zip("20240101.txt" to "x".toByteArray()), name = "backup.tar")))
+        assertEquals(400 to "ZIPファイルが読み込めません", message(importZip("not a zip".toByteArray())))
+        assertEquals(400 to "file field required", message(post("/api/import/zip", multipart(Triple("other", "a.zip", ByteArray(1))))))
+        assertEquals(400 to "failed to parse form", message(post("/api/import/zip", "x".toByteArray(), "text/plain")))
+        assertEquals(413 to "ファイルサイズが大きすぎます（上限1MB）", message(importZip(ByteArray(1 shl 20))))
+        assertEquals(413 to "ファイルサイズが大きすぎます（上限0MB）", message(importZip(zip("20240101.txt" to ByteArray(200_000)))), "a text over the limit stops it first")
+        assertEquals(404, client.get("/api/entries/2024-01-01").status, "nothing was imported")
+        assertEquals(0L, Files.list(temp.dir).use { it.count() }, "uploads are deleted after the import")
+    }
+
+    // --- export ---
+
+    private fun unzip(b: ByteArray): List<Pair<String, ByteArray>> = ZipInputStream(ByteArrayInputStream(b)).use { z ->
+        generateSequence { z.nextEntry }.map { it.name to z.readBytes() }.toList()
+    }
+
+    @Test
+    fun exportWritesTextsAndImagesNewestFirst() {
+        importZip(zip(
+            "20240101.txt" to "一".toByteArray(), "images/20240101/a.png" to png(1), "images/20240101/b" to png(3),
+            "20240102.txt" to "二".toByteArray(),
+        ))
+        // A second image with the same name on the same day (uploaded later).
+        val up = client.request("POST", "/api/entries/2024-01-01/images", multipart(Triple("image", "a.png", png(2))), listOf("Content-Type" to "multipart/form-data; boundary=$boundary"))
+        assertEquals(201, up.status, up.text)
+        val r = client.get("/api/export")
+        assertEquals(200, r.status)
+        assertEquals("application/zip", r.header("Content-Type"))
+        assertEquals("attachment; filename=diary_export_20240101_20240102.zip", r.header("Content-Disposition"))
+        val entries = unzip(r.body)
+        assertEquals(listOf("20240102.txt", "20240101.txt", "images/20240101/a.png", "images/20240101/a (2).png"), entries.map { it.first })
+        assertEquals("二", entries[0].second.decodeToString())
+        assertEquals(
+            listOf("diary_export_20240101_20240101.zip", "diary_export_20240301_20240331.zip"),
+            listOf(client.get("/api/export?to=2024-01-01"), client.get("/api/export?from=2024-03-01&to=2024-03-31")).map { it.header("Content-Disposition")!!.substringAfter("filename=") },
+        )
+        // No entries in the range and no "to": today (JST) labels the end, as in the original.
+        assertEquals("attachment; filename=diary_export_20300101_20240315.zip", client.get("/api/export?from=2030-01-01").header("Content-Disposition"))
+        assertEquals(0L, Files.list(temp.dir).use { it.count() }, "the temporary ZIPs were deleted after sending")
+    }
+
+    @Test
+    fun aRoundTripKeepsDatesBodiesImagesOrderAndNames() {
+        importZip(zip(
+            "20240101.txt" to "一月一日\n二行目".toByteArray(), "images/20240101/z.png" to png(9), "images/20240101/写真.png" to png(8),
+            "20240102.txt" to "".toByteArray(),
+        ))
+        val exported = client.get("/api/export").body
+        val fresh = openDataStore(Database.inMemory(), clock)
+        val freshDir = createTempDirectory("fresh-images")
+        val other = TestClient(testWebApp(fresh, clock, ImageStore(freshDir)))
+        val r = other.request("POST", "/api/import/zip", multipart(Triple("file", "export.zip", exported)), listOf("Content-Type" to "multipart/form-data; boundary=$boundary"))
+        assertTrue(r.text.contains("\"imported\":2") && r.text.contains("\"images_imported\":2"), r.text)
+        val again = other.get("/api/export").body
+        val a = unzip(exported)
+        val b = unzip(again)
+        assertEquals(a.map { it.first }, b.map { it.first })
+        for ((x, y) in a.zip(b)) assertContentEquals(x.second, y.second, x.first)
+    }
+
+    @Test
+    fun oneEntryDownloadsAsText() {
+        importText("20240310.txt", "ダウンロード")
+        val r = client.get("/api/entries/2024-03-10/export")
+        assertEquals("text/plain; charset=utf-8", r.header("Content-Type"))
+        assertEquals("attachment; filename=20240310.txt", r.header("Content-Disposition"))
+        assertEquals("ダウンロード", r.text)
+        assertEquals(404, client.get("/api/entries/2024-01-01/export").status)
+    }
+}

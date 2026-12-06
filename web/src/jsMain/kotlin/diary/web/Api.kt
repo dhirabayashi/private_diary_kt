@@ -44,6 +44,37 @@ class EntriesApi(private val http: HttpClient) {
     fun deleteImage(id: Long): Task<Unit> =
         http.send(HttpRequest("DELETE", "/api/images/$id")).map { r -> if (r.status != 204) throw error(r) }
 
+    /** The result of importing one text file: the entry, or null when it exists and needs [overwrite]. */
+    fun importText(file: diary.framework.ui.FileRef, overwrite: Boolean): Task<EntryDto?> {
+        val form = buildList {
+            add(diary.framework.ui.FormField.File("file", file))
+            if (overwrite) add(diary.framework.ui.FormField.Text("overwrite", "true"))
+        }
+        return http.send(HttpRequest("POST", "/api/import", form = form)).map { r ->
+            when {
+                r.status == 409 && error(r).code == "ALREADY_EXISTS" -> null
+                r.status in 200..299 -> ApiCodecs.data(ApiCodecs.ENTRY).decode(JsonParser.parse(r.body), diary.lib.json.JsonDecodeOptions.GO)
+                else -> throw error(r)
+            }
+        }
+    }
+
+    class ZipResult(val imported: Long, val skipped: List<String>, val imagesImported: Long, val imagesSkipped: List<Pair<String, String>>)
+
+    fun importZip(file: diary.framework.ui.FileRef): Task<ZipResult> =
+        http.send(HttpRequest("POST", "/api/import/zip", form = listOf(diary.framework.ui.FormField.File("file", file)))).map { r ->
+            if (r.status !in 200..299) throw error(r)
+            val d = (JsonParser.parse(r.body) as JsonObject)["data"] as JsonObject
+            fun num(k: String) = (d[k] as? JsonNumber)?.toLongOrNull() ?: 0
+            fun objs(k: String) = (d[k] as? diary.lib.json.JsonArray)?.items?.map { it as JsonObject } ?: emptyList()
+            ZipResult(
+                num("imported"),
+                objs("skipped").map { (it["date"] as JsonString).value },
+                num("images_imported"),
+                objs("images_skipped").map { (it["path"] as JsonString).value to (it["reason"] as JsonString).value },
+            )
+        }
+
     fun delete(date: String): Task<Unit> =
         http.send(HttpRequest("DELETE", "/api/entries/" + encode(date))).map { r -> if (r.status != 204) throw error(r) }
 

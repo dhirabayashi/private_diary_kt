@@ -39,7 +39,7 @@ class EntryApiTest {
     private val store: DataStore = openDataStore(Database.inMemory(), clock)
     private val imageDir = kotlin.io.path.createTempDirectory("entry-images")
     private val files = diary.server.images.ImageStore(imageDir)
-    private val client = TestClient(buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, files, clock), diary.server.images.ImageService(store, files, clock), files))
+    private val client = TestClient(diary.server.testWebApp(store, clock, files))
 
     @Test
     fun todayIsTheJapaneseDate() {

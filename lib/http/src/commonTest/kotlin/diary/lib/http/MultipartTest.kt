@@ -77,3 +77,31 @@ class MultipartTest {
         assertFailsWith<MultipartException>("header too long") { Multipart.parse(longHeader, b) }
     }
 }
+
+class MultipartStreamTest {
+    private val b = "XyZ"
+
+    /** Every piece size gives the same parts as reading at once (the delimiter may be split anywhere). */
+    @Test
+    fun pieceSizesDoNotMatter() {
+        val data = ByteArray(5000) { (it * 7).toByte() } + "\r\n--XyNot".encodeToByteArray() + ByteArray(100) { 13 }
+        val body = "pre\r\n--$b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.zip\"\r\n\r\n".encodeToByteArray() + data +
+            "\r\n--$b\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--$b--".encodeToByteArray()
+        for (piece in listOf(1, 2, 3, 7, 64, 1000, 100_000)) {
+            var pos = 0
+            val got = ArrayList<Pair<String?, ByteArray>>()
+            Multipart.stream({ buf, off, len ->
+                if (pos >= body.size) -1 else minOf(len, piece, body.size - pos).also { body.copyInto(buf, off, pos, pos + it); pos += it }
+            }, b) { head ->
+                object : PartReceiver {
+                    val out = ArrayList<Byte>()
+                    override fun write(buf: ByteArray, off: Int, len: Int) { for (k in off until off + len) out += buf[k] }
+                    override fun end() { got += head.name to out.toByteArray() }
+                }
+            }
+            assertEquals(listOf("f", "overwrite"), got.map { it.first }, "piece $piece")
+            assertContentEquals(data, got[0].second, "piece $piece")
+            assertEquals("true", got[1].second.decodeToString())
+        }
+    }
+}

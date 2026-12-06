@@ -220,6 +220,41 @@ val SCENARIO: List<Step> = buildList {
     add(get("img-get-after-delete", "/api/entries/2024-03-15"))
     add(get("img-dir-listing", "/data/images/"))
 
+    // --- import and export ---
+    add(get("export-single", "/api/entries/2024-03-15/export"))
+    add(get("export-single-missing", "/api/entries/1999-01-01/export"))
+    add(importText("import-text-ok", "20230101.txt", "インポートした本文\n二行目"))
+    add(importText("import-text-exists", "20230101.txt", "二回目"))
+    add(importText("import-text-overwrite", "20230101.txt", "上書き", overwrite = "true"))
+    add(importText("import-text-overwrite-query", "20230101.txt", "クエリで上書き", query = "?overwrite=true"))
+    add(importText("import-text-overwrite-false", "20230101.txt", "上書きしない", overwrite = "false", query = "?overwrite=true"))
+    add(importText("import-text-path", "dir/sub/20230102.txt", "パス付き"))
+    add(importText("import-text-year-zero", "00000202.txt", "西暦0年"))
+    add(importText("import-text-future", "20990303.txt", "未来"))
+    for ((i, n) in listOf("20230101.TXT", "2023011.txt", "20231301.txt", "note.txt", "20230101.md", "20230101").withIndex()) {
+        add(importText("import-text-bad-name-$i", n, "x"))
+    }
+    add(Step("import-text-not-multipart", "POST", "/api/import", json("{}"), listOf("Content-Type" to "application/json")))
+    add(Step("import-text-no-file", "POST", "/api/import", multipart("other", "20230104.txt", json("x")), listOf("Content-Type" to "multipart/form-data; boundary=$BOUNDARY")))
+    add(Step("import-text-invalid-utf8", "POST", "/api/import", multipart("file", "20230105.txt", byteArrayOf(0x61, 0xFF.toByte(), 0x62)), listOf("Content-Type" to "multipart/form-data; boundary=$BOUNDARY")))
+    add(importText("import-text-too-large", "20230106.txt", "x".repeat(10 * 1024 * 1024)))
+    add(importZip("import-zip-ok", "backup.zip", zipOf(
+        "20230201.txt" to json("ZIPから一"), "dir/20230202.txt" to json("ZIPから二"), "20240315.txt" to json("既存なので飛ばす"),
+        ".DS_Store" to ByteArray(3), "__MACOSX/._20230201.txt" to ByteArray(3), "note.md" to json("無視"),
+    )))
+    add(importZip("import-zip-upper-name", "BACKUP.ZIP", zipOf("20230203.txt" to json("大文字の名前"))))
+    add(importZip("import-zip-not-zip-name", "backup.tar", zipOf("20230204.txt" to json("x"))))
+    add(importZip("import-zip-invalid", "backup.zip", json("this is not a zip archive")))
+    add(Step("import-zip-no-file", "POST", "/api/import/zip", multipart("other", "a.zip", ByteArray(1)), listOf("Content-Type" to "multipart/form-data; boundary=$BOUNDARY")))
+    add(Step("import-zip-not-multipart", "POST", "/api/import/zip", json("{}"), listOf("Content-Type" to "application/json")))
+    add(get("export-range", "/api/export?from=2023-01-01&to=2023-12-31"))
+    add(get("export-empty-range", "/api/export?from=2030-01-01&to=2030-12-31"))
+    add(get("export-to-only", "/api/export?to=2023-02-01"))
+    // Two images with the same name on one day: Go writes the ZIP entry name twice, this version adds " (2)".
+    add(upload("export-dup-upload-1", "2023-02-01", multipart("image", "same.png", png)))
+    add(upload("export-dup-upload-2", "2023-02-01", multipart("image", "same.png", png)))
+    add(get("export-duplicate-image-names", "/api/export?from=2023-02-01&to=2023-02-01"))
+
     // --- delete ---
     add(Step("delete-ok", "DELETE", "/api/entries/2024-03-23"))
     add(Step("delete-again", "DELETE", "/api/entries/2024-03-23"))
@@ -248,6 +283,8 @@ val SCENARIO: List<Step> = buildList {
     add(Step("http-bad-content-length", "", "", raw = "POST /api/entries HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: x\r\nConnection: close\r\n\r\n{}"))
 
     // --- intended differences that change data: last ---
+    // A text under images/: Go imports it by its file name; this version leaves images/ to images (PLAN.md 2.6).
+    add(importZip("import-zip-text-under-images", "backup.zip", zipOf("images/20230301.txt" to json("画像の下"), "images/20230302/a.png" to png)))
     // Accepted by both (only the stored bytes differ), so it comes before the uploads only Go accepts.
     add(upload("img-with-location", "2024-03-15", multipart("image", "gps.jpg", withLocation(jpg)), capture = "gps"))
     add(get("img-serve-with-location", "/data/images/\${gps}"))
@@ -284,4 +321,25 @@ private fun withLocation(jpeg: ByteArray): ByteArray {
     val body = "Exif\u0000\u0000MM\u0000*\u0000\u0000\u0000\u0008\u0000\u0000\u0000\u0000\u0000\u0000GPS 35.6895N 139.6917E".encodeToByteArray()
     val len = body.size + 2
     return jpeg.copyOfRange(0, 2) + byteArrayOf(0xFF.toByte(), 0xE1.toByte(), (len shr 8).toByte(), len.toByte()) + body + jpeg.copyOfRange(2, jpeg.size)
+}
+
+private fun importText(name: String, filename: String, text: String, overwrite: String? = null, query: String = ""): Step {
+    var body = multipart("file", filename, text.encodeToByteArray())
+    if (overwrite != null) {
+        // A second part before the closing delimiter.
+        val close = "--$BOUNDARY--\r\n".encodeToByteArray()
+        body = body.copyOf(body.size - close.size) +
+            "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\n$overwrite\r\n".encodeToByteArray() + close
+    }
+    return Step(name, "POST", "/api/import$query", body, listOf("Content-Type" to "multipart/form-data; boundary=$BOUNDARY"))
+}
+
+private fun importZip(name: String, filename: String, zip: ByteArray) =
+    Step(name, "POST", "/api/import/zip", multipart("file", filename, zip), listOf("Content-Type" to "multipart/form-data; boundary=$BOUNDARY"))
+
+/** A ZIP made with the JDK (deflated, like most tools make them). */
+private fun zipOf(vararg entries: Pair<String, ByteArray>): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    java.util.zip.ZipOutputStream(out).use { z -> for ((n, d) in entries) { z.putNextEntry(java.util.zip.ZipEntry(n)); z.write(d); z.closeEntry() } }
+    return out.toByteArray()
 }

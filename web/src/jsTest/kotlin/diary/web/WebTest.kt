@@ -60,6 +60,19 @@ class FakeServer {
                 val d = str("date")
                 if (d in entries) err(409, "DUPLICATE_DATE", "その日付にはすでに日記が存在します") else ok(201, add(d, str("body")))
             }
+            r.method == "POST" && path == "/api/import" -> {
+                val file = r.form!!.filterIsInstance<diary.framework.ui.FormField.File>().single().file
+                val overwrite = r.form!!.filterIsInstance<diary.framework.ui.FormField.Text>().any { it.name == "overwrite" && it.value == "true" }
+                val d = file.name.removeSuffix(".txt").let { "${it.substring(0, 4)}-${it.substring(4, 6)}-${it.substring(6)}" }
+                val e = entries[d]
+                when {
+                    e != null && !overwrite -> err(409, "ALREADY_EXISTS", "その日付にはすでに日記が存在します。上書きしますか？")
+                    e != null -> ok(200, EntryDto(e.id, d, "上書き", e.version + 1, "", e.images, e.createdAt, e.updatedAt).also { entries[d] = it })
+                    else -> ok(200, add(d, "取り込み"))
+                }
+            }
+            r.method == "POST" && path == "/api/import/zip" ->
+                200 to """{"data":{"imported":2,"skipped":[{"date":"2024-01-05","reason":"already_exists"}],"images_imported":1,"images_skipped":[{"path":"images/20240109/x.png","reason":"no_entry"}]}}"""
             r.method == "POST" && path.startsWith("/api/entries/") && path.endsWith("/images") -> {
                 val d = path.removePrefix("/api/entries/").removeSuffix("/images")
                 val e = entries[d] ?: return err(404, "NOT_FOUND", "日記が見つかりません")
@@ -391,6 +404,62 @@ class WebTest {
         assertEquals(listOf("この画像を削除しますか？", "この画像を削除しますか？"), t.dialogs.asked)
         assertTrue(t.find("img.image").isEmpty())
         assertTrue(server.entries.getValue("2024-03-10").images.isEmpty())
+    }
+
+    // --- import / export ---
+
+    @Test
+    fun theHeaderLinksToImportAndExport() {
+        val t = app("/")
+        assertEquals("/import", t.byText("インポート", "a").attributes["href"])
+        t.click(t.byText("エクスポート", "a"))
+        assertEquals("/export", t.navigation.location)
+        assertEquals("/api/export", t.first("a.download").attributes["href"])
+        t.type(t.first("#from"), "2024-01-01")
+        t.type(t.first("#to"), "2024-03-31")
+        assertEquals("/api/export?from=2024-01-01&to=2024-03-31", t.first("a.download").attributes["href"])
+        assertEquals("", t.first("a.download").attributes["download"])
+    }
+
+    @Test
+    fun theDetailPageDownloadsTheEntry() {
+        server.add("2024-03-10", "x")
+        val t = app("/2024-03-10")
+        assertEquals("/api/entries/2024-03-10/export", t.byText("ダウンロード", "a").attributes["href"])
+    }
+
+    @Test
+    fun importingATextFileAsksBeforeOverwriting() {
+        server.add("2024-03-10", "元")
+        val t = app("/import")
+        val input = t.find("input[type=file]")[1]
+        input.dispatch(TestEvent("change", files = listOf(file("memo.md", "text/markdown"))))
+        assertEquals(listOf(".txt ファイルのみ対応しています"), t.toasts())
+        input.dispatch(TestEvent("change", files = listOf(file("20240310.txt", "text/plain"))))
+        assertTrue(t.text.contains("20240310.txt"))
+        t.click(t.byText("インポートする", "button"))
+        assertTrue(t.text.contains("この日付にはすでに日記が存在します。上書きしますか？"))
+        assertEquals("元", server.entries.getValue("2024-03-10").body)
+        t.click(t.first("button.overwrite"))
+        assertEquals("上書き", server.entries.getValue("2024-03-10").body)
+        assertEquals("/2024-03-10", t.navigation.location)
+        assertTrue(t.text.contains("上書き"), "the entry page shows the new text, not a cached old one")
+    }
+
+    @Test
+    fun aZipImportReportsTextsAndImages() {
+        val t = app("/import")
+        val zone = t.find("label.dropzone")[0]
+        zone.dispatch(TestEvent("drop", files = listOf(file("backup.tar", "application/x-tar"))))
+        assertEquals(listOf(".zip ファイルのみ対応しています"), t.toasts())
+        zone.dispatch(TestEvent("drop", files = listOf(file("backup.zip", "application/zip"))))
+        t.click(t.byText("一括インポートする", "button"))
+        assertTrue(t.text.contains("2件 インポートしました。"), t.text)
+        assertTrue(t.text.contains("画像 1 枚を取り込みました。"))
+        assertTrue(t.text.contains("2024-01-05"))
+        assertTrue(t.text.contains("images/20240109/x.png：同じ日付のテキストがありません"))
+        t.click(t.byText("別のファイルをインポート", "button"))
+        assertFalse(t.text.contains("インポートしました。"))
     }
 
     @Test

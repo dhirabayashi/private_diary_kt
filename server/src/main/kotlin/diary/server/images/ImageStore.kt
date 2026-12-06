@@ -66,6 +66,13 @@ class ImageStore(private val dir: Path) {
         }
     }
 
+    /** Free bytes on the image directory's file system (its parent while it does not exist yet). */
+    fun usableSpace(): Long {
+        var d: Path? = dir.toAbsolutePath()
+        while (d != null && !Files.exists(d)) d = d.parent
+        return if (d == null) Long.MAX_VALUE else Files.getFileStore(d).usableSpace
+    }
+
     /** The file of a name this store could have made, or null for any other name. */
     fun pathOf(name: String): Path? = if (isStoredName(name)) dir.resolve(name) else null
 

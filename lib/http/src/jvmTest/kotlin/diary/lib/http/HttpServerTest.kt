@@ -35,6 +35,32 @@ class HttpServerTest {
 
     private val hello = HttpHandler { HttpResponse.text(200, "hello") }
 
+    /** An early answer (here 413 without reading the body) reaches a client that is still uploading. */
+    @Test
+    fun anEarlyAnswerSurvivesAnUnreadUpload() {
+        val port = start { HttpResponse.text(413, "too large", close = true) }
+        repeat(5) {
+            connect(port).use { s ->
+                s.soTimeout = 10_000
+                val size = 30 * 1024 * 1024
+                val writer = Thread {
+                    try {
+                        val out = s.getOutputStream()
+                        out.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: $size\r\n\r\n".encodeToByteArray())
+                        val chunk = ByteArray(64 * 1024)
+                        var left = size
+                        while (left > 0) { out.write(chunk, 0, minOf(left, chunk.size)); left -= chunk.size }
+                    } catch (_: java.io.IOException) {
+                        // the server stopped reading; expected
+                    }
+                }.apply { start() }
+                val text = s.getInputStream().readAllBytes().decodeToString()
+                writer.join()
+                assertTrue(text.startsWith("HTTP/1.1 413") && text.endsWith("too large\n"), text)
+            }
+        }
+    }
+
     @Test
     fun servesKeepAliveRequestsOnOneConnection() {
         val port = start(handler = hello)
