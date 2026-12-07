@@ -15,6 +15,7 @@ class Attributes {
     @Suppress("UNCHECKED_CAST")
     operator fun <T : Any> get(key: AttributeKey<T>): T? = map[key] as T?
     operator fun <T : Any> set(key: AttributeKey<T>, value: T) { map[key] = value }
+    fun remove(key: AttributeKey<*>) { map.remove(key) }
 }
 
 /** Per-route settings. */

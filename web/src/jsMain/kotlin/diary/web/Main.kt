@@ -13,6 +13,6 @@ fun main() {
     val platform = browserPlatform()
     render(DomHost, root) {
         provide(PLATFORM, platform)
-        diaryApp(EntriesApi(platform.http))
+        diaryApp(platform.http)
     }
 }

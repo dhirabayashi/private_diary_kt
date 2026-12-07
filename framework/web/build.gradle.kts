@@ -10,5 +10,8 @@ kotlin {
             api(project(":lib:log"))
             implementation(project(":lib:text"))
         }
+        jvmMain.dependencies {
+            api(project(":lib:security"))
+        }
     }
 }

@@ -36,6 +36,8 @@ abstract class CheckNativeImagePackages : DefaultTask() {
         val ALLOWED_PREFIXES = listOf(
             // JDK and the native-image runtime
             "java", "javax", "jdk", "sun", "com.sun", "com.oracle.svm", "org.graalvm", "org.ietf.jgss", "org.w3c", "org.xml",
+            // the macOS JDK's keychain KeyStore (java.base), reachable once KeyStore is used (TLS, M6)
+            "apple.security",
             // Kotlin stdlib (+ org.jetbrains.annotations, which has no runtime code)
             "kotlin", "org.jetbrains.annotations",
             // this repository

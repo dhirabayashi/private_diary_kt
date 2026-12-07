@@ -17,6 +17,8 @@ class WebServer(
     private val log: Logger,
     private val grace: Duration = 10.seconds,
     private val onStopped: () -> Unit = {},
+    /** Runs once the server listens (before requests are waited for). */
+    private val onStarted: () -> Unit = {},
 ) {
     private val server = HttpServer(config, app, log)
     private val done = CountDownLatch(1)
@@ -25,6 +27,7 @@ class WebServer(
 
     fun start(): WebServer {
         server.start()
+        onStarted()
         return this
     }
 

@@ -9,6 +9,15 @@ import diary.framework.di.module
 import diary.framework.web.AccessLog
 import diary.framework.web.ApiException
 import diary.framework.web.Call
+import diary.framework.web.CsrfToken
+import diary.framework.web.Forwarding
+import diary.framework.web.IpRange
+import diary.framework.web.RequireSession
+import diary.framework.web.SameOrigin
+import diary.framework.web.SessionCookie
+import diary.lib.security.SessionStore
+import diary.lib.security.SessionLimits
+import diary.framework.web.Sessions
 import diary.framework.web.Health
 import diary.framework.web.RequestId
 import diary.framework.web.SecurityHeaders
@@ -21,6 +30,9 @@ import diary.lib.db.open
 import diary.lib.http.HttpResponse
 import diary.lib.log.Logger
 import diary.lib.time.DateTime
+import diary.server.auth.AuthErrors
+import diary.server.auth.AuthService
+import diary.server.auth.authRoutes
 import diary.server.entries.EntryService
 import diary.server.entries.MIGRATIONS
 import diary.server.entries.Messages
@@ -34,6 +46,8 @@ import diary.server.transfer.ImportService
 import diary.server.transfer.TempFiles
 import diary.server.transfer.transferRoutes
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 /**
  * The framework's own error responses, as the original's router and server answered them (PLAN.md
@@ -48,18 +62,62 @@ class ServerErrors : WebErrors() {
         ApiException(500, "INTERNAL_ERROR", Messages.INTERNAL_ERROR).toResponse()
 }
 
+/**
+ * Who may use the server and from where (PLAN.md S1). [auth] null: no login (local mode with
+ * DIARY_AUTH=off). [https]: the client reaches us over HTTPS (our TLS, or a proxy's).
+ */
+class Security(
+    val auth: AuthService?,
+    val sessions: SessionStore,
+    val hosts: List<String>,
+    val https: Boolean,
+    /** Set in proxy mode: whose forwarding headers to believe (empty with a Unix domain socket). */
+    val trustedProxies: List<IpRange>? = null,
+) {
+    companion object {
+        /** Local mode without a login: the original's behaviour, plus the host and origin checks. */
+        fun localWithoutLogin() = Security(null, SessionStore(), listOf("localhost", "127.0.0.1", "[::1]"), https = false)
+    }
+}
+
+/** API paths and images need a session; the pages (static files) and the session state do not. */
+private fun needsLogin(call: Call): Boolean {
+    val p = call.path
+    return (p.startsWith("/api/") && !p.startsWith("/api/auth/")) || p.startsWith("/data/")
+}
+
 /** The parts of the API besides entries and images (import and export, M5). */
 class Transfer(val imports: ImportService, val exports: ExportService, val temp: TempFiles, val zipMaxBytes: Long)
 
-fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer): WebApp = webApp(log) {
+fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer, security: Security): WebApp = webApp(log) {
     errors = ServerErrors()
     // chi answers HEAD on a GET route with 405 (PLAN.md 1.5).
     autoHead = false
     install(RequestId)
-    install(SecurityHeaders())
+    // HSTS only where HTTPS is guaranteed (PLAN.md S1); a year, this host only.
+    install(SecurityHeaders(extra = if (security.https) listOf("Strict-Transport-Security" to "max-age=31536000") else emptyList()))
     install(AccessLog(log.child("access")))
     install(Health())
+    val health: (Call) -> Boolean = { it.path == "/healthz" }
+    install(Forwarding(if (security.https && security.trustedProxies == null) "https" else "http", security.trustedProxies))
+    install(SameOrigin(
+        security.hosts,
+        badHost = { AuthErrors.badHost().toResponse() },
+        crossOrigin = { AuthErrors.crossOrigin().toResponse() },
+        requireHttps = security.trustedProxies != null,
+        notHttps = { AuthErrors.httpsRequired().toResponse() },
+        exempt = health,
+    ))
+    if (security.auth != null) {
+        val cookie = if (security.https) SessionCookie.https("diary_session") else SessionCookie.plain("diary_session")
+        install(Sessions(security.sessions, cookie))
+        // The login itself has no token yet (a stale cookie may still name a live session); the
+        // same-origin check above guards it.
+        install(CsrfToken(rejected = { AuthErrors.csrf().toResponse() }, exempt = { it.path == "/api/auth/login" }))
+        install(RequireSession(::needsLogin) { AuthErrors.unauthorized().toResponse() })
+    }
     routing {
+        authRoutes(security.auth)
         entryRoutes(entries)
         imageRoutes(images, files) { entries.exists(it) }
         transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes)
@@ -96,7 +154,18 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
             c.zipMaxBytes,
         )
     }
-    single<WebApp> { buildWebApp(get(), get(), get(), get(), get()) }
+    single { AuthService(get(), log.child("auth"), clock) }
+    single {
+        val c = get<AppConfig>()
+        Security(
+            auth = if (c.auth) get<AuthService>() else null,
+            sessions = SessionStore(SessionLimits(idle = c.sessionIdleMinutes.minutes, absolute = c.sessionMaxHours.hours), clock),
+            hosts = c.hosts,
+            https = c.mode != Mode.LOCAL,
+            trustedProxies = if (c.mode == Mode.PROXY) c.trustedProxies else null,
+        )
+    }
+    single<WebApp> { buildWebApp(get(), get(), get(), get(), get(), get()) }
 }
 
 fun appContainer(config: AppConfig, log: Logger, clock: Clock = Clock.System): Container =

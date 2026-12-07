@@ -35,6 +35,7 @@
             <option value="$PROJECT_DIR$/lib/image" />
             <option value="$PROJECT_DIR$/lib/json" />
             <option value="$PROJECT_DIR$/lib/log" />
+            <option value="$PROJECT_DIR$/lib/security" />
             <option value="$PROJECT_DIR$/lib/text" />
             <option value="$PROJECT_DIR$/lib/time" />
             <option value="$PROJECT_DIR$/lib/zip" />

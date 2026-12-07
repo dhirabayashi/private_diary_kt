@@ -42,8 +42,25 @@ class FakeServer {
 
     private fun ok(status: Int, e: EntryDto) = status to ApiCodecs.data(ApiCodecs.ENTRY).encodeToString(e)
 
+    /** With a login (PLAN.md S1): the password, the session, and the tokens sent with changes. */
+    var authRequired = false
+    var loggedIn = false
+    val tokensSent = ArrayList<String?>()
+
+    private fun status() = 200 to ApiCodecs.data(ApiCodecs.AUTH_STATUS).encodeToString(
+        diary.shared.AuthStatus(authRequired, !authRequired || loggedIn, if (authRequired && loggedIn) "tok" else null))
+
     fun handle(r: HttpRequest): Pair<Int, String> {
         val path = r.url.substringBefore('?')
+        if (path == "/api/auth/session") return status()
+        if (path == "/api/auth/login") {
+            if ("\"password\":\"correct password\"" !in r.body!!) return err(401, "INVALID_PASSWORD", "パスワードが正しくありません")
+            loggedIn = true
+            return status()
+        }
+        if (path == "/api/auth/logout") { loggedIn = false; return 204 to "" }
+        if (authRequired && !loggedIn) return err(401, "UNAUTHORIZED", "ログインしてください")
+        if (r.method != "GET") tokensSent += r.headers.firstOrNull { it.first == "X-CSRF-Token" }?.second
         val query = diary.framework.ui.Location.parse(r.url)
         val body = r.body?.let { JsonParser.parse(it) as JsonObject }
         fun str(k: String) = (body?.get(k) as? JsonString)?.value ?: ""
@@ -114,7 +131,9 @@ class WebTest {
     private fun app(start: String, manual: Boolean = false): TestApp {
         val t = TestApp(start)
         if (!manual) t.http.auto = { server.handle(it) }
-        t.render { diaryApp(EntriesApi(t.http)) }
+        t.render { diaryApp(t.http) }
+        // The app first asks whether a login is needed; manual tests start after that.
+        if (manual) t.http.open.single().also { assertEquals("/api/auth/session", it.request.url) }.answer(server)
         return t
     }
 
@@ -262,7 +281,7 @@ class WebTest {
         assertTrue(follow.request.body!!.contains("一二三") && follow.request.body!!.contains("\"version\":4"), follow.request.body)
         follow.answer(server)
         assertEquals("一二三", server.entries.getValue("2024-03-10").body)
-        assertEquals(t.http.requests.size, 3, "get, first save, one follow-up")
+        assertEquals(4, t.http.requests.size, "the login state, get, first save, one follow-up")
         assertEquals("/2024-03-10", t.navigation.location, "the submit resolved with its round")
     }
 
@@ -469,6 +488,66 @@ class WebTest {
         t.type(t.first("#body"), "x")
         t.submit(t.first("form.entry-form"))
         assertEquals(listOf("その日付にはすでに日記が存在します"), t.toasts())
+    }
+
+    // --- login (PLAN.md S1) ---
+
+    @Test
+    fun aLoginIsAskedForFirstWhenNeeded() {
+        server.authRequired = true
+        server.add("2024-03-10", "秘密の日記")
+        val t = app("/2024-03-10")
+        assertTrue(t.find(".header").isEmpty(), "no page before the login")
+        assertFalse(t.text.contains("秘密の日記"))
+        t.type(t.first("#password"), "wrong password")
+        t.submit(t.first("form.login-form"))
+        assertTrue(t.text.contains("パスワードが正しくありません"))
+        t.type(t.first("#password"), "correct password")
+        t.submit(t.first("form.login-form"))
+        assertTrue(t.text.contains("秘密の日記"), "the page that was asked for")
+        assertEquals("/2024-03-10", t.navigation.location)
+        t.dialogs.answers += true
+        t.click(t.byText("削除", "button"))
+        assertEquals(listOf<String?>("tok"), server.tokensSent, "changes carry the CSRF token")
+    }
+
+    @Test
+    fun anExpiredSessionKeepsWhatIsBeingWritten() {
+        server.authRequired = true
+        server.loggedIn = true
+        server.add("2024-03-10", "本文")
+        val t = app("/2024-03-10/edit")
+        t.type(t.first("#body"), "本文と続き")
+        server.loggedIn = false // the session ran out on the server
+        t.timers.advance(30_000) // the autosave gets 401
+        assertTrue(t.find(".overlay").isNotEmpty(), "a login dialog over the page")
+        assertEquals("本文と続き", t.first("#body").properties["value"], "the text is still there")
+        t.type(t.find("#password").single(), "correct password")
+        t.submit(t.first("form.login-form"))
+        assertTrue(t.find(".overlay").isEmpty())
+        t.type(t.first("#body"), "本文と続きとまた続き")
+        t.timers.advance(30_000)
+        assertEquals("本文と続きとまた続き", server.entries.getValue("2024-03-10").body, "saving works again")
+    }
+
+    @Test
+    fun loggingOutReturnsToTheLoginPage() {
+        server.authRequired = true
+        server.loggedIn = true
+        server.add("2024-03-10", "本文")
+        val t = app("/")
+        assertTrue(t.text.contains("本文"))
+        t.click(t.byText("ログアウト", "button"))
+        assertFalse(server.loggedIn)
+        assertTrue(t.find("form.login-form").isNotEmpty())
+        assertFalse(t.text.contains("本文"))
+    }
+
+    @Test
+    fun withoutALoginThereIsNoLogoutButton() {
+        val t = app("/")
+        assertTrue(t.find(".logout").isEmpty())
+        assertTrue(t.find("form.login-form").isEmpty())
     }
 }
 

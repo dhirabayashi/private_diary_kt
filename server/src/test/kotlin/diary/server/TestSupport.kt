@@ -22,6 +22,7 @@ fun testWebApp(
     imports: ImportService = ImportService(store, files, clock),
     zipMaxBytes: Long = 2L shl 30,
     temp: TempFiles = TempFiles(createTempDirectory("test-tmp")),
+    security: Security = Security.localWithoutLogin(),
 ): WebApp {
-    return buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, files, clock), images, files, Transfer(imports, ExportService(store, files, temp, clock), temp, zipMaxBytes))
+    return buildWebApp(Logger("t", MemoryLogSink()), EntryService(store, files, clock), images, files, Transfer(imports, ExportService(store, files, temp, clock), temp, zipMaxBytes), security)
 }

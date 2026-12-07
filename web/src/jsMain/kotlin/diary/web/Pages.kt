@@ -38,28 +38,45 @@ import diary.shared.EntryPage
 const val PAGE_SIZE = 10
 
 /** The whole app: routes, the query cache and the toasts (the original's App.tsx). */
-fun Ui.diaryApp(api: EntriesApi) {
+fun Ui.diaryApp(http: diary.framework.ui.HttpClient) {
     val p = platform()
-    provide(QUERY_CLIENT, QueryClient(now = p.clock))
+    val state = AuthState()
+    provide(AUTH, state)
+    val client = AuthHttp(http, state)
+    val authApi = AuthApi(client)
+    provide(AUTH_API, authApi)
+    val api = EntriesApi(client)
     val toaster = Toaster()
     provide(TOASTER, toaster)
-    val router = Router(
-        p.navigation, p.dialogs,
-        listOf(
-            Route("/") { topPage(api) },
-            Route("/new") { newPage(api) },
-            Route("/search") { searchPage(api) },
-            Route("/import") { importPage(api) },
-            Route("/export") { exportPage() },
-            Route("/:date") { params -> detailPage(api, params.getValue("date")) },
-            Route("/:date/edit") { params -> editPage(api, params.getValue("date")) },
-        ),
-    )
-    routes(
-        router,
-        notFound = { page { notice("ページが見つかりません。"); p(cls("center")) { link("/", cls("link")) { text("一覧へ戻る") } } } },
-        error = { page { notice("画面を表示できませんでした。再読み込みしてください。", error = true) } },
-    )
+    val failed = signal(false)
+    authApi.session().onDone { r ->
+        r.onSuccess { state.update(it) }
+        r.onFailure { failed.set(true) }
+    }
+    show({ failed() }) { div(cls("app")) { el("main", cls("main")) { notice("サーバーに接続できませんでした。再読み込みしてください。", error = true) } } }
+    show({ state.status() != null && !state.entered() }) { loginPage(authApi, state) }
+    show({ state.entered() }) {
+        // A cache per login: nothing read before a logout is shown after it.
+        provide(QUERY_CLIENT, QueryClient(now = p.clock))
+        val router = Router(
+            p.navigation, p.dialogs,
+            listOf(
+                Route("/") { topPage(api) },
+                Route("/new") { newPage(api) },
+                Route("/search") { searchPage(api) },
+                Route("/import") { importPage(api) },
+                Route("/export") { exportPage() },
+                Route("/:date") { params -> detailPage(api, params.getValue("date")) },
+                Route("/:date/edit") { params -> editPage(api, params.getValue("date")) },
+            ),
+        )
+        routes(
+            router,
+            notFound = { page { notice("ページが見つかりません。"); p(cls("center")) { link("/", cls("link")) { text("一覧へ戻る") } } } },
+            error = { page { notice("画面を表示できませんでした。再読み込みしてください。", error = true) } },
+        )
+        show({ state.expired() }) { loginDialog(authApi, state) }
+    }
     toasts(toaster)
 }
 

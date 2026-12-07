@@ -23,7 +23,14 @@ object Images : Table("images") {
     val createdAt = text("created_at")
 }
 
-val TABLES = listOf(Entries, Images)
+/** The login password's hash (PLAN.md S1; one user, one row with id 1). New in this version. */
+object Credentials : Table("credentials") {
+    val id = long("id").primaryKey()
+    val passwordHash = text("password_hash")
+    val updatedAt = text("updated_at")
+}
+
+val TABLES = listOf(Entries, Images, Credentials)
 
 /**
  * The schema history. Version 1 is the original's final schema (its `CREATE TABLE` statements with
@@ -49,6 +56,16 @@ val MIGRATIONS = listOf(
             original_name TEXT    NOT NULL,
             sort_order    INTEGER NOT NULL DEFAULT 0,
             created_at    TEXT    NOT NULL
+        );
+        """.trimIndent(),
+    ),
+    Migration(
+        2, "login password",
+        """
+        CREATE TABLE credentials (
+            id            INTEGER PRIMARY KEY,
+            password_hash TEXT    NOT NULL,
+            updated_at    TEXT    NOT NULL
         );
         """.trimIndent(),
     ),

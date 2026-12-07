@@ -71,6 +71,14 @@ fun Ui.header() {
                 link("/import", cls("nav-link")) { text("インポート") }
                 link("/export", cls("nav-link")) { text("エクスポート") }
             }
+            val state = inject(AUTH)
+            show({ state.status()?.authRequired == true }) {
+                val api = inject(AUTH_API)
+                button(cls("btn", "btn-ghost", "btn-sm", "logout"), on("click") {
+                    // Unsaved changes ask first, as leaving the page would.
+                    if (r.mayLeave()) api.logout().onDone { state.loggedOut() }
+                }) { text("ログアウト") }
+            }
             form({ val q = query.peek().trim(); if (q.isNotEmpty()) r.navigate(diary.framework.ui.Location.build("/search", listOf("q" to q))) }, cls("header-search")) {
                 input(attr("type", "search"), attr("placeholder", "キーワード検索..."), attr("aria-label", "キーワード検索"),
                     prop("value") { query() }, on("input") { e -> query.set(e.targetValue ?: "") })

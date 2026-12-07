@@ -99,7 +99,8 @@ class Router(
         onCleanup { guards.remove(check) }
     }
 
-    private fun mayLeave(): Boolean {
+    /** Asks the current page's guards (with a confirmation when one objects): may the page go away? */
+    fun mayLeave(): Boolean {
         val message = guards.firstNotNullOfOrNull { it() } ?: return true
         return dialogs.confirm(message)
     }

@@ -87,17 +87,20 @@ class EntriesApi(private val http: HttpClient) {
         codec.decode(JsonParser.parse(r.body), diary.lib.json.JsonDecodeOptions.GO)
     }
 
-    private fun error(r: HttpResult): ApiError {
-        val e = try {
-            (JsonParser.parse(r.body) as? JsonObject)?.get("error") as? JsonObject
-        } catch (_: Exception) {
-            null
-        }
-        return ApiError(
-            code = (e?.get("code") as? JsonString)?.value ?: "UNKNOWN",
-            message = (e?.get("message") as? JsonString)?.value ?: "サーバーでエラーが発生しました（${r.status}）",
-            status = r.status,
-            currentVersion = (e?.get("current_version") as? JsonNumber)?.toLongOrNull(),
-        )
+    private fun error(r: HttpResult): ApiError = apiError(r)
+}
+
+/** An error response as [ApiError]: the server's code and message, or a general one when there is none. */
+fun apiError(r: HttpResult): ApiError {
+    val e = try {
+        (JsonParser.parse(r.body) as? JsonObject)?.get("error") as? JsonObject
+    } catch (_: Exception) {
+        null
     }
+    return ApiError(
+        code = (e?.get("code") as? JsonString)?.value ?: "UNKNOWN",
+        message = (e?.get("message") as? JsonString)?.value ?: "サーバーでエラーが発生しました（${r.status}）",
+        status = r.status,
+        currentVersion = (e?.get("current_version") as? JsonNumber)?.toLongOrNull(),
+    )
 }

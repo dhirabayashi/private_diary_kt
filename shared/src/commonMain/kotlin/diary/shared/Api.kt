@@ -28,6 +28,15 @@ class EntryDto(
     val updatedAt: String,
 )
 
+/**
+ * Whether the user must log in and is (`GET /api/auth/session`, new in this version, PLAN.md S1).
+ * [csrfToken] goes with every request that changes something, in `X-CSRF-Token`.
+ */
+class AuthStatus(val authRequired: Boolean, val authenticated: Boolean, val csrfToken: String?)
+
+/** `{"password": …}` for `POST /api/auth/login`. */
+class LoginRequest(val password: String)
+
 class EntryPage(val entries: List<EntryDto>, val page: Long, val pageSize: Long, val total: Long)
 
 object ApiCodecs {
@@ -62,6 +71,18 @@ object ApiCodecs {
         val pageSize = field("page_size", JsonCodecs.LONG) { it.pageSize }
         val total = field("total", JsonCodecs.LONG) { it.total }
         constructor { EntryPage(entries.required(), page.required(), pageSize.required(), total.required()) }
+    }
+
+    val AUTH_STATUS: JsonCodec<AuthStatus> = JsonCodecs.obj {
+        val required = field("auth_required", JsonCodecs.BOOLEAN) { it.authRequired }
+        val authenticated = field("authenticated", JsonCodecs.BOOLEAN) { it.authenticated }
+        val token = field("csrf_token", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.csrfToken }
+        constructor { AuthStatus(required.required(), authenticated.required(), token.orDefault(null)) }
+    }
+
+    val LOGIN: JsonCodec<LoginRequest> = JsonCodecs.obj {
+        val password = field("password", JsonCodecs.STRING) { it.password }
+        constructor { LoginRequest(password.required()) }
     }
 
     /** `{"data": …}`, the envelope of every successful response. */

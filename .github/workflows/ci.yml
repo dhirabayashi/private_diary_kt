@@ -31,10 +31,14 @@ jobs:
 
       # Start the server, check a few responses, then stop it with SIGTERM (graceful shutdown).
       # While it runs, the SQL shell must refuse the locked DB; afterwards it must work (PLAN.md 2.3).
+      # Login (PLAN.md S1): no start without a password; the API needs the session and the CSRF token.
       - name: Smoke test the binary
         run: |
           bin="$PWD/server/build/native/diary"
           mkdir smoke && cd smoke
+          if DIARY_PORT=18080 "$bin" > nopass.log 2>&1; then echo "started without a password"; exit 1; fi
+          grep -q 'no login password is set' nopass.log
+          printf 'smoke test password\n' | "$bin" passwd
           DIARY_PORT=18080 "$bin" > server.log 2>&1 &
           pid=$!
           for i in $(seq 1 50); do curl -sf http://127.0.0.1:18080/healthz > /dev/null && break; sleep 0.2; done
@@ -42,27 +46,58 @@ jobs:
           curl -s http://127.0.0.1:18080/ | grep -q '<div id="app">'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/web.js)" = 200
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/styles.css)" = 200
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/nothing)" = 404
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 201
-          curl -s http://127.0.0.1:18080/api/entries/2024-03-15 | grep -q '"body":"smoke"'
-          curl -s 'http://127.0.0.1:18080/api/entries?q=smo' | grep -q '"total":1'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/entries)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"password":"wrong password"}' http://127.0.0.1:18080/api/auth/login)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -c jar -H 'Content-Type: application/json' -d '{"password":"smoke test password"}' http://127.0.0.1:18080/api/auth/login)" = 200
+          tok=$(curl -s -b jar http://127.0.0.1:18080/api/auth/session | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["csrf_token"])')
+          c="curl -s -b jar -H X-CSRF-Token:$tok"
+          test "$($c -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/nothing)" = 404
+          test "$(curl -s -b jar -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 403
+          test "$($c -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 201
+          $c http://127.0.0.1:18080/api/entries/2024-03-15 | grep -q '"body":"smoke"'
+          $c 'http://127.0.0.1:18080/api/entries?q=smo' | grep -q '"total":1'
           echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png
-          f=$(curl -s -F "image=@dot.png" http://127.0.0.1:18080/api/entries/2024-03-15/images | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["filename"])')
-          test "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' http://127.0.0.1:18080/data/images/$f)" = "200 image/png"
+          f=$($c -F "image=@dot.png" http://127.0.0.1:18080/api/entries/2024-03-15/images | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["filename"])')
+          test "$($c -o /dev/null -w '%{http_code} %{content_type}' http://127.0.0.1:18080/data/images/$f)" = "200 image/png"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/data/images/$f)" = 401
           printf 'imported by the smoke test' > 20240101.txt
-          test "$(curl -s -o /dev/null -w '%{http_code}' -F "file=@20240101.txt" http://127.0.0.1:18080/api/import)" = 200
-          curl -s -o export.zip http://127.0.0.1:18080/api/export
+          test "$($c -o /dev/null -w '%{http_code}' -F "file=@20240101.txt" http://127.0.0.1:18080/api/import)" = 200
+          $c -o export.zip http://127.0.0.1:18080/api/export
           python3 -c "import zipfile; n = zipfile.ZipFile('export.zip').namelist(); assert '20240101.txt' in n and '20240315.txt' in n, n"
           if echo 'SELECT 1;' | "$bin" sql; then echo "the shell opened a DB held by the server"; exit 1; fi
           kill -TERM "$pid"
           wait "$pid" || true
           cat server.log
           grep -q '"msg":"stopped"' server.log
+          if grep -q 'smoke test password' server.log; then echo "a password reached the log"; exit 1; fi
           printf "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\nINSERT INTO t (v) VALUES ('a'), ('b');\n" | "$bin" sql
           echo 'SELECT COUNT(*) FROM t; PRAGMA integrity_check;' | "$bin" sql | tee out.txt
           grep -q '^2' out.txt
           grep -q '^ok' out.txt
           echo 'SELECT body FROM entries;' | "$bin" sql | grep -q '^smoke'
+
+      # tls mode (PLAN.md 2.4): JSSE in the native binary, TLS 1.3 only, HSTS, and the redirect port.
+      - name: Smoke test TLS
+        run: |
+          bin="$PWD/server/build/native/diary"
+          cd smoke
+          openssl ecparam -name prime256v1 -genkey -noout -out ec.pem
+          openssl pkcs8 -topk8 -nocrypt -in ec.pem -out key.pem
+          openssl req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=localhost
+          chmod 600 key.pem
+          DIARY_MODE=tls DIARY_HOSTS=localhost DIARY_TLS_CERT=cert.pem DIARY_TLS_KEY=key.pem DIARY_PORT=18443 DIARY_HTTP_REDIRECT_PORT=18081 "$bin" > tls.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 50); do curl -skf https://localhost:18443/healthz > /dev/null && break; sleep 0.2; done
+          curl -sk -D - -o /dev/null https://localhost:18443/ | tee head.txt
+          grep -qi '^strict-transport-security: max-age=31536000' head.txt
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -c tjar -H 'Content-Type: application/json' -H 'Origin: https://localhost:18443' -d '{"password":"smoke test password"}' https://localhost:18443/api/auth/login)" = 200
+          grep -q '__Host-diary_session' tjar
+          if curl -sk --tls-max 1.2 -o /dev/null https://localhost:18443/healthz; then echo "TLS 1.2 was accepted"; exit 1; fi
+          test "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost:18081/a?b=1)" = "308 https://localhost:18443/a?b=1"
+          kill -TERM "$pid"
+          wait "$pid" || true
+          cat tls.log
+          grep -q '"msg":"stopped"' tls.log
 
       - uses: actions/upload-artifact@v7
         with:

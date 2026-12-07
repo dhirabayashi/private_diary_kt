@@ -142,3 +142,15 @@ button, input, textarea { font: inherit; }
 .warning ul { margin: 0; padding-left: 1.25rem; }
 .tree { font-size: 0.75rem; background: var(--stone-100); color: var(--stone-600); border-radius: 4px; padding: 0.75rem; margin: 0; }
 a.btn { text-decoration: none; }
+
+/* --- login (PLAN.md S1) --- */
+.login { max-width: 24rem; padding-top: 6rem; }
+.login .page-title { text-align: center; }
+.login-form { display: flex; flex-direction: column; gap: 0.75rem; background: #fff; border: 1px solid var(--stone-200); border-radius: var(--radius-lg); padding: 1.5rem; }
+.login-form .notice { padding: 0; text-align: left; font-size: 0.875rem; }
+.logout { flex-shrink: 0; }
+.overlay { position: fixed; inset: 0; z-index: 60; background: rgba(28, 25, 23, 0.5); display: flex; align-items: center; justify-content: center; padding: 1rem; }
+.dialog { width: 100%; max-width: 24rem; background: #fff; border-radius: var(--radius-lg); padding: 1.5rem; box-shadow: var(--shadow-lg); }
+.dialog .login-form { border: none; padding: 0; }
+.dialog-title { font-size: 1.125rem; font-weight: 700; color: var(--stone-800); margin: 0 0 0.5rem; }
+.dialog-text { font-size: 0.875rem; color: var(--stone-600); margin: 0 0 1rem; }

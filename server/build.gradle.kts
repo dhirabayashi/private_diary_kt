@@ -17,6 +17,7 @@ dependencies {
     implementation(project(":lib:time"))
     implementation(project(":lib:image"))
     implementation(project(":lib:zip"))
+    implementation(project(":lib:security"))
 }
 
 nativeApp {

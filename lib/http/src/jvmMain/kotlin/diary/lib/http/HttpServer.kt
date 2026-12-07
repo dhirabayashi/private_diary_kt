@@ -2,11 +2,16 @@ package diary.lib.http
 
 import diary.lib.log.Logger
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.SocketAddress
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -26,6 +31,19 @@ data class HttpServerConfig(
     /** A keep-alive connection is closed after this long without a new request. */
     val idleTimeout: Duration = 60.seconds,
     val connection: HttpConnectionConfig = HttpConnectionConfig(),
+    /** Serve HTTPS with these settings instead of plain HTTP. */
+    val tls: TlsSettings? = null,
+)
+
+/**
+ * TLS on accepted connections (PLAN.md 2.4: JSSE, not our own). The handshake must finish within the
+ * header timeout. [context] may swap its certificate underneath (a reloading key manager).
+ */
+class TlsSettings(
+    val context: SSLContext,
+    val protocols: List<String>,
+    /** null: the JDK's defaults for [protocols]. */
+    val cipherSuites: List<String>? = null,
 )
 
 /**
@@ -39,7 +57,8 @@ class HttpServer(
     private val handler: HttpHandler,
     private val log: Logger,
 ) : AutoCloseable {
-    private val server: ServerSocketChannel = ServerSocketChannel.open()
+    private val server: ServerSocketChannel =
+        if (config.address is UnixDomainSocketAddress) ServerSocketChannel.open(StandardProtocolFamily.UNIX) else ServerSocketChannel.open()
     private val permits = Semaphore(config.maxConnections)
     private val connections = ConcurrentHashMap.newKeySet<Conn>()
     private val draining = AtomicBoolean(false)
@@ -54,7 +73,7 @@ class HttpServer(
         server.bind(config.address, 128)
         acceptThread = Thread.ofPlatform().name("http-accept").daemon(false).start(::acceptLoop)
         reaperThread = Thread.ofVirtual().name("http-reaper").start(::reapLoop)
-        log.info("listening", "address" to describe(server.localAddress))
+        log.info("listening", "address" to describe(server.localAddress), "tls" to (config.tls != null))
         return this
     }
 
@@ -113,6 +132,7 @@ class HttpServer(
     fun stop(grace: Duration = 10.seconds) {
         if (!draining.compareAndSet(false, true)) return
         server.close()
+        (config.address as? UnixDomainSocketAddress)?.let { try { java.nio.file.Files.deleteIfExists(it.path) } catch (_: IOException) {} }
         acceptThread.interrupt()
         val end = System.nanoTime() + grace.inWholeNanoseconds
         while (connections.isNotEmpty() && System.nanoTime() - end < 0) {
@@ -151,15 +171,29 @@ class HttpServer(
         }
         override val draining: Boolean get() = this@HttpServer.draining.get()
 
+        /** The TLS layer over [ch], once the handshake is done; null for plain HTTP. */
+        private var ssl: SSLSocket? = null
+
         fun serve() {
             val remote = try { describe(ch.remoteAddress) } catch (_: IOException) { "?" }
-            val source = BufferedByteSource(ChannelSource(ch))
-            val sink = ChannelSink(ch)
             try {
-                HttpConnection(source, sink, remote, handler, config.connection, this,
+                val (source, sink) = when (val tls = config.tls) {
+                    null -> ChannelSource(ch) to ChannelSink(ch)
+                    else -> {
+                        enter(Phase.HEAD, config.headerTimeout) // the reaper ends a slow handshake
+                        val s = tls.context.socketFactory.createSocket(ch.socket(), null as InputStream?, false) as SSLSocket
+                        s.enabledProtocols = tls.protocols.toTypedArray()
+                        tls.cipherSuites?.let { s.enabledCipherSuites = it.toTypedArray() }
+                        s.useClientMode = false
+                        ssl = s
+                        s.startHandshake()
+                        StreamSource(s.inputStream) to StreamSink(s.outputStream)
+                    }
+                }
+                HttpConnection(BufferedByteSource(source), sink, remote, handler, config.connection, this,
                     onHandlerError = { e -> log.error("unhandled error in handler", "error" to e) }).run()
             } catch (_: IOException) {
-                // Peer went away, or the reaper closed the channel on a timeout.
+                // Peer went away, the reaper closed the channel on a timeout, or the TLS handshake failed.
             } catch (_: HttpIoException) {
             }
         }
@@ -177,15 +211,24 @@ class HttpServer(
         fun lingerAndClose() {
             try {
                 if (ch.isOpen) {
-                    ch.shutdownOutput()
+                    val s = ssl
                     enter(Phase.IDLE, LINGER) // the reaper closes the channel when this runs out
-                    val buf = ByteBuffer.allocate(16 * 1024)
-                    while (true) {
-                        buf.clear()
-                        if (ch.read(buf) < 0) break
+                    if (s == null) {
+                        ch.shutdownOutput()
+                        val buf = ByteBuffer.allocate(16 * 1024)
+                        while (true) {
+                            buf.clear()
+                            if (ch.read(buf) < 0) break
+                        }
+                    } else {
+                        s.shutdownOutput() // close_notify
+                        val buf = ByteArray(16 * 1024)
+                        val input = s.inputStream
+                        while (input.read(buf) >= 0) Unit
                     }
                 }
             } catch (_: IOException) {
+            } catch (_: UnsupportedOperationException) {
             } finally {
                 close()
             }
@@ -194,6 +237,15 @@ class HttpServer(
 
     private class ChannelSource(private val ch: SocketChannel) : ByteSource {
         override fun read(buf: ByteArray, off: Int, len: Int): Int = ch.read(ByteBuffer.wrap(buf, off, len))
+    }
+
+    private class StreamSource(private val input: InputStream) : ByteSource {
+        override fun read(buf: ByteArray, off: Int, len: Int): Int = input.read(buf, off, len)
+    }
+
+    private class StreamSink(private val out: java.io.OutputStream) : ByteSink {
+        override fun write(buf: ByteArray, off: Int, len: Int) = out.write(buf, off, len)
+        override fun flush() = out.flush()
     }
 
     private class ChannelSink(private val ch: SocketChannel) : ByteSink {
@@ -208,7 +260,11 @@ class HttpServer(
         val LINGER = 1.seconds
 
         fun describe(a: SocketAddress?): String = when (a) {
-            is InetSocketAddress -> (a.address?.hostAddress ?: a.hostString) + ":" + a.port
+            is InetSocketAddress -> {
+                val host = a.address?.hostAddress ?: a.hostString
+                (if (':' in host) "[$host]" else host) + ":" + a.port
+            }
+            is UnixDomainSocketAddress -> if (a.path.toString().isEmpty()) "unix" else "unix:" + a.path
             null -> "?"
             else -> a.toString()
         }

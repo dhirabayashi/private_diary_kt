@@ -12,7 +12,12 @@ import diary.lib.http.RequestHead
  * Sends requests straight to a handler without sockets (PLAN.md 2.5: test support is a feature).
  * HTTP parsing and framing are bypassed; use the real server for protocol-level tests.
  */
-class TestClient(private val handler: HttpHandler, private val defaultHeaders: List<Pair<String, String>> = listOf("Host" to "localhost")) {
+class TestClient(
+    private val handler: HttpHandler,
+    private val defaultHeaders: List<Pair<String, String>> = listOf("Host" to "localhost"),
+    /** The peer the requests seem to come from. */
+    private val remoteAddress: String = "test",
+) {
     class Response(val status: Int, val headers: Headers, val body: ByteArray) {
         val text: String get() = body.decodeToString()
         fun header(name: String): String? = headers[name]
@@ -20,7 +25,7 @@ class TestClient(private val handler: HttpHandler, private val defaultHeaders: L
 
     fun request(method: String, target: String, body: ByteArray = ByteArray(0), headers: List<Pair<String, String>> = emptyList()): Response {
         val head = RequestHead(method, target, HttpVersion.HTTP_1_1, Headers(defaultHeaders + headers))
-        val response = handler.handle(HttpRequest(head, MemoryBody(body), "test"))
+        val response = handler.handle(HttpRequest(head, MemoryBody(body), remoteAddress))
         val out = ArrayList<Byte>()
         if (method != "HEAD") {
             response.body.writeTo(object : ByteSink {

@@ -116,14 +116,14 @@ class EntryApiTest {
         val dir = createTempDirectory("entries")
         try {
             val path = dir.resolve("diary.db").toString()
-            fun start() = appContainer(AppConfig(ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to path), emptyList()))), Logger("t", MemoryLogSink()), clock)
+            fun start() = appContainer(AppConfig(ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to path, "DIARY_AUTH" to "off"), emptyList()))), Logger("t", MemoryLogSink()), clock)
             start().use { c ->
                 assertEquals(201, TestClient(c.get<WebApp>()).post("/api/entries", """{"date":"2024-03-15","body":"残る"}""").status)
             }
             start().use { c ->
                 assertTrue(TestClient(c.get<WebApp>()).get("/api/entries/2024-03-15").text.contains("残る"))
                 val versions = c.get<DataStore>().read { query("SELECT version FROM schema_migrations") { it[0].toString() } }
-                assertEquals(listOf("1"), versions)
+                assertEquals(listOf("1", "2"), versions)
             }
         } finally {
             dir.deleteRecursively()

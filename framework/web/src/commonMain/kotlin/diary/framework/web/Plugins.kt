@@ -51,11 +51,14 @@ class AccessLog(private val log: Logger) : Plugin {
                 "path" to call.path,
                 "status" to response.status,
                 "duration_ms" to ms,
-                "remote" to call.request.remoteAddress,
+                "remote" to (call.attributes[CLIENT_ADDRESS] ?: call.request.remoteAddress),
             )
         }
     }
 }
+
+/** The client's address when a plugin knows better than the socket's peer (a trusted proxy's word). */
+val CLIENT_ADDRESS = AttributeKey<String>("clientAddress")
 
 /** `GET <path>` → 200 `ok` for health checks (PLAN.md 2.5 lifecycle). */
 class Health(private val path: String = "/healthz") : Plugin {

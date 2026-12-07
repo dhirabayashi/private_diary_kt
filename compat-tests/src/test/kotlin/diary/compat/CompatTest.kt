@@ -53,7 +53,7 @@ class CompatTest {
 
         val dir = createTempDirectory("compat")
         val log = Logger("compat", MemoryLogSink())
-        val config = AppConfig(ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to dir.resolve("diary.db").toString(), "DIARY_IMAGE_DIR" to dir.resolve("images").toString()), emptyList())))
+        val config = AppConfig(ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to dir.resolve("diary.db").toString(), "DIARY_IMAGE_DIR" to dir.resolve("images").toString(), "DIARY_AUTH" to "off"), emptyList())))
         val container = appContainer(config, log)
         val server = WebServer(container.get<WebApp>(), HttpServerConfig(InetSocketAddress("127.0.0.1", 0)), log, onStopped = { container.close() }).start()
         val port = (server.localAddress as InetSocketAddress).port

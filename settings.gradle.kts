@@ -26,6 +26,7 @@ include(
     ":lib:zip",
     ":lib:db",
     ":lib:image",
+    ":lib:security",
     ":framework:di",
     ":framework:config",
     ":framework:web",
