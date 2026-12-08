@@ -61,11 +61,11 @@ fun main(args: Array<String>) {
     }
     // PLAN.md S1: no default password, so a server that needs a login cannot start without one.
     if (config.auth && !container.get<AuthService>().hasPassword()) {
-        log.error("no login password is set: run `diary passwd` (or DIARY_AUTH=off to use it on this Mac only, without a login)", "path" to config.dbPath)
+        log.error("no login password is set: run `diary passwd` first", "path" to config.dbPath)
         container.close()
         exitProcess(1)
     }
-    if (!config.auth) log.warn("login is off (DIARY_AUTH=off): anyone who can use this Mac can read the diary")
+    log.info("login", "required" to config.auth)
 
     val redirect = listeners.redirect?.let { (cfg, handler) -> HttpServer(cfg, handler, log.child("redirect")) }
     val server = WebServer(

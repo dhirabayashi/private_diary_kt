@@ -12,6 +12,7 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** The startup checks of PLAN.md 2.4 ("安全側の起動チェック") and `diary passwd`. */
@@ -27,7 +28,9 @@ class ModeConfigTest {
     fun localIsTheDefaultAndStaysOnThisMachine() {
         val c = config()
         assertEquals(Mode.LOCAL, c.mode)
-        assertTrue(c.auth, "login is on unless turned off")
+        assertFalse(c.auth, "no login on this Mac unless asked for")
+        assertTrue(config("DIARY_AUTH" to "on").auth)
+        assertTrue(config("DIARY_MODE" to "proxy", "DIARY_HOSTS" to "diary.example", "DIARY_SOCKET" to "/tmp/s").auth, "always on elsewhere")
         assertEquals(listOf("localhost", "127.0.0.1", "[::1]"), c.hosts)
         assertTrue("loopback" in errors("DIARY_BIND" to "0.0.0.0"))
         assertTrue("loopback" in errors("DIARY_BIND" to "192.168.1.10"))

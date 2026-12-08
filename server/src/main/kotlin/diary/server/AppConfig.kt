@@ -27,8 +27,11 @@ class AppConfig(r: ConfigReader) {
 
     val mode: Mode = r.choice("DIARY_MODE", cli = "mode", default = Mode.LOCAL, values = Mode.entries)
 
-    /** Login required (S1). Only `local` mode may turn it off. */
-    val auth: Boolean = r.choice("DIARY_AUTH", cli = "auth", default = Switch.ON, values = Switch.entries) == Switch.ON
+    /**
+     * Login required (S1). Off by default in `local` mode, where only this Mac can connect (turn it
+     * on with DIARY_AUTH=on); always on in the other modes.
+     */
+    val auth: Boolean = r.choice("DIARY_AUTH", cli = "auth", default = if (mode == Mode.LOCAL) Switch.OFF else Switch.ON, values = Switch.entries) == Switch.ON
 
     /**
      * Host names the server answers to (the port is not compared). Required outside `local`, where

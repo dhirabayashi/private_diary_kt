@@ -36,10 +36,18 @@ jobs:
         run: |
           bin="$PWD/server/build/native/diary"
           mkdir smoke && cd smoke
-          if DIARY_PORT=18080 "$bin" > nopass.log 2>&1; then echo "started without a password"; exit 1; fi
+          # local mode needs no login by default (PLAN.md 2.4)
+          DIARY_PORT=18080 DIARY_DB_PATH=plain.db DIARY_IMAGE_DIR=plain-images "$bin" > plain.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:18080/healthz > /dev/null && break; sleep 0.2; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/entries)" = 200
+          kill -TERM "$pid"
+          wait "$pid" || true
+          # with DIARY_AUTH=on: no start without a password, then the login flow
+          if DIARY_AUTH=on DIARY_PORT=18080 "$bin" > nopass.log 2>&1; then echo "started without a password"; exit 1; fi
           grep -q 'no login password is set' nopass.log
           printf 'smoke test password\n' | "$bin" passwd
-          DIARY_PORT=18080 "$bin" > server.log 2>&1 &
+          DIARY_AUTH=on DIARY_PORT=18080 "$bin" > server.log 2>&1 &
           pid=$!
           for i in $(seq 1 50); do curl -sf http://127.0.0.1:18080/healthz > /dev/null && break; sleep 0.2; done
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = 200
