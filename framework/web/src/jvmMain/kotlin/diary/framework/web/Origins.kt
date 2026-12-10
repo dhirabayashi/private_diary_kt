@@ -96,7 +96,7 @@ class Forwarding(private val scheme: String, private val trusted: List<IpRange>?
             val addr = stripPort(f)
             client = addr
             val ip = parseIp(addr)
-            if (ip == null || trusted!!.none { it.contains(ip) }) break
+            if (ip == null || trusted.none { it.contains(ip) }) break
         }
         return Info(client, nearest["proto"]?.lowercase() ?: "http", nearest["host"] ?: call.headers["Host"], viaProxy = true)
     }

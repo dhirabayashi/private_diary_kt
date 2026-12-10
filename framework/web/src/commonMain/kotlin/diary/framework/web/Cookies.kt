@@ -14,7 +14,7 @@ object Cookies {
                 var value = p.substring(eq + 1).trim()
                 if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.substring(1, value.length - 1)
                 if (name.isEmpty() || !name.all(::isToken) || !value.all(::isValueChar)) continue
-                out.getOrPut(name) { value }
+                if (name !in out) out[name] = value
             }
         }
         return out

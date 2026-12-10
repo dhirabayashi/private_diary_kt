@@ -45,3 +45,9 @@ bin/
 .DS_Store
 .idea/workspace.xml
 .idea/artifacts/
+
+### The app's data when run from the repository root (a private diary: never commit) ###
+/diary.db
+/diary.db-*
+/data/
+/tmp/

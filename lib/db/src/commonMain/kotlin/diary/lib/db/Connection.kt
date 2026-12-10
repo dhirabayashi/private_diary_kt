@@ -379,7 +379,7 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
                     is Analysis.ExplainQuery -> ResultSet(listOf("plan"), a.lines.asSequence().map { listOf(SqlValue.Text(it)) })
                     else -> error("unexpected analysis")
                 }
-                if (wantRows) Outcome(ExecResult(0, null), rs) else { while (rs.next()) Unit; noRows() }
+                if (wantRows) Outcome(ExecResult(0, null), rs) else { while (rs.next()) {}; noRows() }
             }
             is Pragma -> {
                 val src = readSource()
@@ -406,7 +406,6 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
                     is BoundInsert -> b.returning
                     is BoundUpdate -> b.returning
                     is BoundDelete -> b.returning
-                    else -> null
                 }
                 val rows = r.returned?.let { ResultSet(returning!!.map { it.name }, it.asSequence()) }
                 Outcome(ExecResult(r.rowsAffected, r.lastInsertRowid), rows)

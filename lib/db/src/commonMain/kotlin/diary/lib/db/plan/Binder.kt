@@ -71,7 +71,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val bound = when {
                 byAlias != null -> outputs[s.items.indexOf(byAlias).let { idx -> outputIndex(s.items, idx, scope) }].expr
                 e is Literal && e.value is SqlValue.Int -> {
-                    val k = (e.value as SqlValue.Int).value
+                    val k = e.value.value
                     if (k < 1 || k > outputs.size) fail("ORDER BY term out of range: $k (1..${outputs.size})")
                     outputs[(k - 1).toInt()].expr
                 }

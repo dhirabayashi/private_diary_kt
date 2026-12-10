@@ -49,6 +49,6 @@ class FailureLimiter(
         if (entries.size < maxKeys) return
         entries.entries.removeAll { (_, e) -> (e.lockedUntil == null || e.lockedUntil!! <= now) && now - e.windowStart >= window }
         val it = entries.entries.iterator()
-        while (entries.size >= maxKeys && it.hasNext()) { it.next(); it.remove() }
+        while (entries.size >= maxKeys && it.hasNext()) { val _ = it.next(); it.remove() }
     }
 }

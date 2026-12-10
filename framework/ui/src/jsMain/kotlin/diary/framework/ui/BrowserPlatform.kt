@@ -45,7 +45,8 @@ private object FetchHttp : HttpClient {
         init.asDynamic().signal = controller.signal
         // The app's own origin only; credentials (the session cookie, from S1) go with same-origin requests.
         init.asDynamic().credentials = "same-origin"
-        window.fetch(request.url, init).then(
+        // The outcome goes to the task; the promises the chain returns are not needed.
+        val _ = window.fetch(request.url, init).then(
             onFulfilled = { res: Response ->
                 res.text().then(
                     onFulfilled = { text -> task.succeed(HttpResult(res.status.toInt(), text, res.headers.get("Content-Type"))) },

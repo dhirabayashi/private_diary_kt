@@ -34,7 +34,7 @@ class Parser private constructor(private val sql: String) {
             val parser = Parser(sql)
             val out = ArrayList<ParsedStatement>()
             while (true) {
-                while (parser.accept(";")) Unit
+                while (parser.accept(";")) {}
                 if (parser.peek.kind == TokenKind.EOF) return out
                 parser.positional = 0
                 parser.named.clear()

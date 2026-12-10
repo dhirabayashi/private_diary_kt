@@ -87,8 +87,8 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
                 val v = k[eq.size]
                 val pos = when {
                     v.isNull -> -1
-                    lo != null && v.compareTo(lo).let { it < 0 || (it == 0 && !a.lower!!.inclusive) } -> -1
-                    hi != null && v.compareTo(hi).let { it > 0 || (it == 0 && !a.upper!!.inclusive) } -> 1
+                    lo != null && v.compareTo(lo).let { it < 0 || (it == 0 && !a.lower.inclusive) } -> -1
+                    hi != null && v.compareTo(hi).let { it > 0 || (it == 0 && !a.upper.inclusive) } -> 1
                     else -> 0
                 }
                 result = if (dirs.getOrElse(eq.size) { false }) -pos else pos

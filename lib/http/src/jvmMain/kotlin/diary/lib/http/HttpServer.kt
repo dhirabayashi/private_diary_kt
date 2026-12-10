@@ -224,7 +224,7 @@ class HttpServer(
                         s.shutdownOutput() // close_notify
                         val buf = ByteArray(16 * 1024)
                         val input = s.inputStream
-                        while (input.read(buf) >= 0) Unit
+                        while (input.read(buf) >= 0) {}
                     }
                 }
             } catch (_: IOException) {
