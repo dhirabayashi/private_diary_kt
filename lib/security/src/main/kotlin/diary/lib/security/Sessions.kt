@@ -37,7 +37,7 @@ class SessionStore(private val limits: SessionLimits = SessionLimits(), private 
         val key = Secrets.sha256Hex(id)
         val s = Session(key, Secrets.token(), clock.now())
         sessions[key] = s
-        prune()
+        prune(keep = s)
         return id to s
     }
 
@@ -60,10 +60,12 @@ class SessionStore(private val limits: SessionLimits = SessionLimits(), private 
 
     private fun expired(s: Session, now: Instant) = now - s.lastSeen >= limits.idle || now - s.createdAt >= limits.absolute
 
-    private fun prune() {
+    /** Drops expired sessions, then the least recently used beyond the limit, never [keep] (just made). */
+    private fun prune(keep: Session) {
         val now = clock.now()
         sessions.values.filter { expired(it, now) }.forEach { sessions.remove(it.key) }
         val excess = sessions.size - limits.maxSessions
-        if (excess > 0) sessions.values.sortedBy { it.lastSeen }.take(excess).forEach { sessions.remove(it.key) }
+        // Without the exclusion, a session last seen at the same instant could push out the new one.
+        if (excess > 0) sessions.values.filter { it !== keep }.sortedBy { it.lastSeen }.take(excess).forEach { sessions.remove(it.key) }
     }
 }

@@ -97,8 +97,14 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
         repeat(len) { emit(bits(8), out) }
     }
 
-    /** Canonical Huffman code (RFC 1951 3.2.2) as count/symbol tables, decoded bit by bit. */
-    private class Huffman(lengths: IntArray) {
+    /**
+     * Canonical Huffman code (RFC 1951 3.2.2) as count/symbol tables, decoded bit by bit. A dynamic
+     * block's codes are checked as zlib (and so the JDK) checks them: never over-subscribed, and
+     * complete, except that a code with a single symbol of length 1 (or none at all) is allowed for
+     * the literal/length and distance codes. [dynamic] false: the fixed codes, whose distance code is
+     * incomplete by definition.
+     */
+    private class Huffman(lengths: IntArray, dynamic: Boolean = false, codeLengthCode: Boolean = false) {
         val count = IntArray(16)
         val symbols: IntArray
 
@@ -110,6 +116,8 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
                 left = (left shl 1) - count[len]
                 if (left < 0) throw ZipException("over-subscribed Huffman code")
             }
+            val longest = (15 downTo 1).firstOrNull { count[it] > 0 } ?: 0
+            if (dynamic && longest > 0 && left > 0 && (codeLengthCode || longest != 1)) throw ZipException("incomplete Huffman code")
             val offs = IntArray(16)
             for (len in 1 until 15) offs[len + 1] = offs[len] + count[len]
             symbols = IntArray(lengths.size)
@@ -140,7 +148,7 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
         if (nlen > 286 || ndist > 30) throw ZipException("bad code lengths")
         val lengths = IntArray(19)
         for (i in 0 until ncode) lengths[CODE_ORDER[i]] = bits(3)
-        val codeCode = Huffman(lengths)
+        val codeCode = Huffman(lengths, dynamic = true, codeLengthCode = true)
         val all = IntArray(nlen + ndist)
         var i = 0
         while (i < nlen + ndist) {
@@ -159,7 +167,7 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
             }
         }
         if (all[256] == 0) throw ZipException("no end-of-block code")
-        return Huffman(all.copyOfRange(0, nlen)) to Huffman(all.copyOfRange(nlen, nlen + ndist))
+        return Huffman(all.copyOfRange(0, nlen), dynamic = true) to Huffman(all.copyOfRange(nlen, nlen + ndist), dynamic = true)
     }
 
     private fun huffman(lit: Huffman, dist: Huffman, out: ByteOutput) {

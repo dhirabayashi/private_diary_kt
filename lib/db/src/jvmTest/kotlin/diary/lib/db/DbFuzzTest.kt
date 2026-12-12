@@ -1,0 +1,176 @@
+package diary.lib.db
+
+import diary.lib.db.storage.Codec
+import diary.lib.fuzz.Fuzz
+import diary.lib.zip.Crc32
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.io.path.createTempDirectory
+import kotlin.io.path.deleteRecursively
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+/**
+ * Fuzzing of the DB (PLAN.md S2): SQL text through the whole engine, and damaged database files.
+ * SQL may be refused with the engine's errors, and whatever it runs leaves the data consistent
+ * (`PRAGMA integrity_check`). A damaged file is refused as corrupt or opens into a consistent DB.
+ */
+@OptIn(kotlin.io.path.ExperimentalPathApi::class)
+class DbFuzzTest {
+    private val dir: Path = createTempDirectory("dbfuzz")
+
+    @AfterTest
+    fun cleanup() = dir.deleteRecursively()
+
+    private val schema = """
+        CREATE TABLE entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, entry_date TEXT NOT NULL UNIQUE, body TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL, original_name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+        );
+        CREATE INDEX images_entry ON images (entry_id, sort_order);
+        INSERT INTO entries (entry_date, body, created_at, updated_at) VALUES
+            ('2024-03-15', '一月一日。晴れ', '2024-03-15T10:00:00+09:00', '2024-03-15T10:00:00+09:00'),
+            ('2024-03-16', 'abc%_\', '2024-03-16T10:00:00+09:00', '2024-03-16T11:00:00+09:00');
+        INSERT INTO images (entry_id, filename, original_name, sort_order, created_at) VALUES
+            (1, 'a.png', 'a.png', 0, 'x'), (1, 'b.jpg', '写真.jpg', 1, 'x'), (2, 'c.gif', 'c.gif', 0, 'x');
+    """.trimIndent()
+
+    private fun integrity(c: Connection) =
+        assertEquals(listOf(listOf<SqlValue>(SqlValue.Text("ok"))), c.queryList("PRAGMA integrity_check"), "integrity_check")
+
+    /** The engine's own refusals; corruption and I/O errors cannot come from SQL on a sound DB. */
+    private fun refusal(t: Throwable) = t is DbException && t !is DbCorruptException && t !is DbIoException
+
+    @Test
+    fun sql() {
+        val seeds = listOf(
+            "SELECT id, entry_date, body FROM entries WHERE entry_date >= '2024-01-01' AND entry_date <= ? ORDER BY entry_date DESC LIMIT 20 OFFSET 0",
+            "SELECT COUNT(*) FROM entries WHERE body LIKE '%晴%' ESCAPE '\\' OR body LIKE ?",
+            "UPDATE entries SET body = 'x' || body, version = version + 1 WHERE entry_date = '2024-03-15' AND version = 1",
+            "DELETE FROM entries WHERE id = 1; SELECT * FROM images",
+            "INSERT INTO images (entry_id, filename, original_name, created_at) VALUES (2, 'd', 'd', 'x'), (3, 'e', 'e', 'x')",
+            "BEGIN; INSERT INTO entries (entry_date, created_at, updated_at) VALUES ('2025-01-01', 'a', 'b'); ROLLBACK",
+            "EXPLAIN SELECT * FROM images WHERE entry_id = 1 ORDER BY sort_order",
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT UNIQUE, c REAL CHECK (c > 0)); INSERT INTO t VALUES (1, 'x', 1.5); SELECT a, -b, c * 2 FROM t",
+            "SELECT CASE WHEN id IN (1, 2) THEN 'a' ELSE NULL END, length(body), substr(body, 2, 3), coalesce(NULL, 1) FROM entries",
+            "PRAGMA table_info(entries); DROP INDEX images_entry; CREATE UNIQUE INDEX u ON images (filename)",
+        ).map { it.encodeToByteArray() }
+        val tokens = listOf(
+            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC",
+            "LIMIT ", "OFFSET ", "INSERT INTO ", "VALUES (", "UPDATE ", "SET ", "DELETE ", "CREATE TABLE ", "CREATE INDEX ", "DROP TABLE ",
+            "PRIMARY KEY", "UNIQUE", "REFERENCES entries(id)", "ON DELETE CASCADE", "DEFAULT ", "CHECK (", "BEGIN", "COMMIT", "ROLLBACK",
+            "(", ")", "((((((((", ",", ";", "'", "''", "\"", "?", "?1", "*", "/", "%", "||", "-", "--", "/*", "*/", "=", "<>", ">=",
+            "9223372036854775807", "-9223372036854775808", "1e308", "0x", "CAST(", " AS ", "INTEGER", "TEXT", "REAL", "BLOB", "X'00ff'",
+        ).map { it.encodeToByteArray() }
+        // Messages end with the name or text they are about ("no such column: x"): leave that out.
+        val describe = { m: String -> m.substringBefore(": ").substringBefore(" (at offset").substringBefore(" starting with ") }
+        Fuzz.run(Fuzz.Target("sql", seeds, tokens, maxLength = 4096, weight = 0.5, rejects = ::refusal, describe = describe) { input ->
+            Database.inMemory().use { db ->
+                db.withConnection { c ->
+                    c.executeScript(schema)
+                    val statements = c.prepareScript(input.decodeToString()).take(20)
+                    var rows = 0
+                    try {
+                        for (ps in statements) {
+                            // Unbound parameters stay NULL; a few get values.
+                            runCatching { ps.bindAll("2024-12-31", "%a%") }
+                            if (ps.returnsRows) ps.query().use { rows += it.toList().size } else ps.execute()
+                        }
+                    } finally {
+                        if (c.inTransaction) runCatching { c.execute("ROLLBACK") }
+                        integrity(c)
+                    }
+                    "${statements.size} statements"
+                }
+            }
+        })
+    }
+
+    // --- files ---
+
+    private val walMagic = Codec.WAL_MAGIC.size
+
+    /** A database file and a WAL (as a crash leaves them), with the app's tables and some data. */
+    private fun files(): Pair<ByteArray, ByteArray> {
+        val d = createTempDirectory(dir, "src")
+        val path = d.resolve("diary.db")
+        val db = Database.open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE))
+        db.withConnection { c ->
+            c.executeScript(schema)
+        }
+        db.close() // folds the WAL into the snapshot
+        Database.open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE)).let { open ->
+            open.withConnection { c ->
+                c.execute("UPDATE entries SET body = 'changed', version = 2 WHERE id = 1")
+                c.execute("DELETE FROM images WHERE id = 2")
+                c.execute("INSERT INTO entries (entry_date, body, created_at, updated_at) VALUES ('2024-03-17', 'new', 'a', 'b')")
+                c.execute("CREATE TABLE extra (k TEXT PRIMARY KEY, v BLOB)")
+            }
+            // Copied while open: what a crash would leave.
+            val files = Files.readAllBytes(path) to Files.readAllBytes(d.resolve("diary.db-wal"))
+            open.close()
+            return files
+        }
+    }
+
+    /** Puts right CRCs on a damaged file, so that the damage reaches the decoder behind them. */
+    private fun fixSnapshotCrc(b: ByteArray) {
+        if (b.size < 4) return
+        val crc = Crc32.of(b, 0, b.size - 4)
+        for (k in 0 until 4) b[b.size - 4 + k] = (crc ushr (24 - 8 * k)).toByte()
+    }
+
+    private fun fixWalCrcs(b: ByteArray) {
+        var pos = walMagic
+        while (b.size - pos >= 8) {
+            val len = (0 until 4).fold(0L) { v, k -> (v shl 8) or (b[pos + k].toLong() and 0xFF) }
+            if (len < 9 || len > (b.size - pos - 8).toLong()) return
+            val crc = Crc32.of(b, pos + 8, len.toInt())
+            for (k in 0 until 4) b[pos + 4 + k] = (crc ushr (24 - 8 * k)).toByte()
+            pos += 8 + len.toInt()
+        }
+    }
+
+    private fun openDamaged(snapshot: ByteArray, wal: ByteArray): String {
+        val d = createTempDirectory(dir, "run")
+        try {
+            val path = d.resolve("diary.db")
+            Files.write(path, snapshot)
+            Files.write(d.resolve("diary.db-wal"), wal)
+            return Database.open(path).use { db ->
+                db.withConnection { c ->
+                    val check = c.queryList("PRAGMA integrity_check")
+                    // Read every row of the tables that were made (damage may have lost one).
+                    for (t in listOf("entries", "images", "extra")) {
+                        try {
+                            c.queryList("SELECT * FROM $t")
+                        } catch (_: SqlSemanticException) {
+                        }
+                    }
+                    if (check == listOf(listOf<SqlValue>(SqlValue.Text("ok")))) "opened" else "opened, integrity_check: ${check.size} problems"
+                }
+            }
+        } finally {
+            d.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun damagedFiles() {
+        val (snapshot, wal) = files()
+        val rejects = { t: Throwable -> t is DbCorruptException || t is SqliteFileException }
+        Fuzz.run(Fuzz.Target("db-snapshot", listOf(snapshot), maxLength = 64 * 1024, weight = 0.3, rejects = rejects) { input ->
+            fixSnapshotCrc(input)
+            openDamaged(input, wal)
+        })
+        Fuzz.run(Fuzz.Target("db-wal", listOf(wal), listOf(Codec.WAL_MAGIC), maxLength = 64 * 1024, weight = 0.3, rejects = rejects) { input ->
+            fixWalCrcs(input)
+            openDamaged(snapshot, input)
+        })
+    }
+}

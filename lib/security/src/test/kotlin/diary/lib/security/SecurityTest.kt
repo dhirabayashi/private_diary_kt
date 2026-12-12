@@ -58,6 +58,17 @@ class SecurityTest {
     }
 
     @Test
+    fun aNewSessionIsNeverTheOneDroppedForTheLimit() {
+        // All last seen at the same instant (found by fuzzing): the new one used to be dropped at random.
+        val store = SessionStore(SessionLimits(maxSessions = 3), FakeClock())
+        repeat(200) {
+            val (id, _) = store.create()
+            assertNotNull(store.find(id), "session $it right after its login")
+            assertEquals(minOf(it + 1, 3), store.size)
+        }
+    }
+
+    @Test
     fun failuresLockAKeyForAWhile() {
         val clock = FakeClock()
         val l = FailureLimiter(3, window = 10.minutes, lockout = 5.minutes, maxKeys = 4, clock = clock)

@@ -1,6 +1,7 @@
 package diary.lib.db.catalog
 
 import diary.lib.db.DbCorruptException
+import diary.lib.db.DbException
 import diary.lib.db.SqlSemanticException
 import diary.lib.db.SqlType
 import diary.lib.db.SqlValue
@@ -101,6 +102,18 @@ class Catalog private constructor(
 
     fun hasObject(name: String) = norm(name) in tables || norm(name) in indexes
 
+    /**
+     * Checks, when a file is opened, that every table and index has a tree of its own among [trees]:
+     * the engine keeps this so, so only damage breaks it.
+     */
+    fun checkTrees(trees: Set<Int>) {
+        val used = HashSet<Int>()
+        for ((name, tree) in tables.values.map { it.name to it.treeId } + indexes.values.map { it.name to it.treeId }) {
+            if (tree !in trees) throw DbCorruptException("the data of $name is missing from the database file")
+            if (!used.add(tree)) throw DbCorruptException("$name shares its data with another object in the database file")
+        }
+    }
+
     /** Foreign keys in other (or the same) tables that point at [parent]. */
     fun referencing(parent: Table): List<Pair<Table, ForeignKey>> =
         tables.values.flatMap { t -> t.foreignKeys.filter { norm(it.parentTable) == norm(parent.name) }.map { t to it } }
@@ -118,8 +131,20 @@ class Catalog private constructor(
 
         fun autoIndexName(table: String, n: Int) = "${RESERVED_PREFIX}autoindex_${table}_$n"
 
-        /** Builds the catalog from the schema tree. [cache] avoids re-parsing when the schema has not changed. */
-        fun load(schema: Tree): Catalog {
+        /**
+         * Builds the catalog from the schema tree. The stored SQL was checked when it was written, so
+         * any error in reading it back means the file is damaged: it is reported as such, not as an
+         * SQL error the user could fix.
+         */
+        fun load(schema: Tree): Catalog = try {
+            loadStored(schema)
+        } catch (e: DbCorruptException) {
+            throw e
+        } catch (e: DbException) {
+            throw DbCorruptException("bad schema in the database file: ${e.message}")
+        }
+
+        private fun loadStored(schema: Tree): Catalog {
             val tables = LinkedHashMap<String, Table>()
             val indexes = LinkedHashMap<String, Index>()
             tables[norm(SCHEMA_TABLE)] = schemaTable
@@ -139,7 +164,7 @@ class Catalog private constructor(
                 }
             }
             for (row in indexRows) {
-                val name = (row[1] as SqlValue.Text).value
+                val name = (row[1] as? SqlValue.Text)?.value ?: throw DbCorruptException("bad index row")
                 val tableName = (row[2] as? SqlValue.Text)?.value ?: throw DbCorruptException("bad index row")
                 val tree = (row[3] as? SqlValue.Int)?.value?.toInt() ?: throw DbCorruptException("bad tree id")
                 val table = tables[norm(tableName)] ?: throw DbCorruptException("index $name on missing table")

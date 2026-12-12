@@ -11,5 +11,8 @@ kotlin {
         jvmMain.dependencies {
             implementation(project(":lib:log"))
         }
+        jvmTest.dependencies {
+            implementation(project(":lib:fuzz"))
+        }
     }
 }

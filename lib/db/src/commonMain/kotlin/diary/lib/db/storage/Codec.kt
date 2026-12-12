@@ -106,7 +106,8 @@ class ByteReader(private val buf: ByteArray, var pos: Int = 0, private val end: 
 
     fun count(): Int {
         val v = varint()
-        if (v > remaining) throw DbCorruptException("count larger than the data")
+        // A varint of ten bytes can be negative.
+        if (v < 0 || v > remaining) throw DbCorruptException("count larger than the data")
         return v.toInt()
     }
 }

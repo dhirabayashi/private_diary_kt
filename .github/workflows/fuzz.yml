@@ -1,0 +1,43 @@
+name: Fuzz
+
+# Long fuzzing runs (PLAN.md S2, lib/fuzz). The ordinary CI runs every target briefly with a fixed
+# seed; this runs them much longer with a new seed each time. A failing input is kept as an artifact:
+# copy it into the module's src/jvmTest/fuzz/<target>/ (src/test/fuzz/ in a JVM module) to replay it.
+on:
+  schedule:
+    - cron: '0 18 * * 6' # Sunday 03:00 JST
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Mutated inputs per target
+        default: '300000'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm-community'
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Fuzz
+        run: |
+          ./gradlew :lib:http:jvmTest :lib:json:jvmTest :lib:zip:jvmTest :lib:image:jvmTest :lib:db:jvmTest :server:test \
+            --tests '*FuzzTest' --continue \
+            -Pfuzz.iterations=${{ inputs.iterations || '300000' }} -Pfuzz.seed=${{ github.run_number }} \
+            -Porg.gradle.java.installations.auto-download=false
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: '**/build/fuzz-failures/'

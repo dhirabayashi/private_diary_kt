@@ -2,6 +2,8 @@ package diary.lib.db.exec
 
 import diary.lib.db.ConstraintException
 import diary.lib.db.ConstraintKind
+import diary.lib.db.DbCorruptException
+import diary.lib.db.DbException
 import diary.lib.db.SqlExecutionException
 import diary.lib.db.SqlSemanticException
 import diary.lib.db.SqlValue
@@ -380,6 +382,23 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
             rowKey(last + 1),
             listOf(SqlValue.Text(type), SqlValue.Text(name), SqlValue.Text(table), SqlValue.Int(tree.toLong()), sql?.let { SqlValue.Text(it) } ?: SqlValue.Null),
         )
+    }
+
+    /**
+     * Checks a schema read from a file as each table was checked when it was made: a table that no
+     * longer passes (a foreign key to a missing column, say) can only come from damage.
+     */
+    fun checkStoredSchema(catalog: Catalog) {
+        for (t in catalog.allTables()) {
+            if (t.system) continue
+            try {
+                validateTable(t, catalog)
+            } catch (e: DbCorruptException) {
+                throw e
+            } catch (e: DbException) {
+                throw DbCorruptException("bad schema in the database file: ${e.message}")
+            }
+        }
     }
 
     /** Checks defaults, CHECKs and foreign keys of a new table definition against the schema. */

@@ -44,6 +44,12 @@ open class WebErrors {
         ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "request body too large").toResponse()
     open fun invalidJson(call: Call, e: InvalidJsonException): HttpResponse =
         ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "invalid JSON").toResponse()
+    /**
+     * The request body ended before its Content-Length (the client stopped sending). The connection
+     * is closed after this answer, which the client has usually stopped waiting for.
+     */
+    open fun incompleteBody(call: Call): HttpResponse =
+        HttpResponse.text(HttpStatus.BAD_REQUEST, "400 Bad Request: the request body ended early", close = true)
     /** Unhandled exception: details go to the log only (PLAN.md S0). */
     open fun internal(call: Call, e: Throwable): HttpResponse =
         ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "internal error").toResponse()

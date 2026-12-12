@@ -18,6 +18,7 @@ dependencies {
     implementation(project(":lib:image"))
     implementation(project(":lib:zip"))
     implementation(project(":lib:security"))
+    testImplementation(project(":lib:fuzz"))
 }
 
 nativeApp {

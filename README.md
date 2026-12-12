@@ -12,6 +12,16 @@
 ./gradlew :server:nativeCompile  # server/build/native/diary ができる
 ```
 
+### ファジング
+
+自作のパーサ（HTTP・JSON・multipart・PEM・Inflate・ZIP・画像・SQL・DB のファイル）と、サーバー全体に、壊した入力を流すテストがあります（`*FuzzTest`）。普段の `./gradlew build` では、決まった種で短く回します。長く回すときは、回数と種を指定します。
+
+```sh
+./gradlew :lib:zip:jvmTest --tests '*FuzzTest' -Pfuzz.iterations=300000 -Pfuzz.seed=7
+```
+
+失敗した入力は `build/fuzz-failures/<対象>/` に保存されます。それをモジュールの `src/jvmTest/fuzz/<対象>/`（JVM だけのモジュールでは `src/test/fuzz/<対象>/`）に置くと、毎回再生されます。GitHub Actions でも、週に 1 回（と手動で）長く回します（`.github/workflows/fuzz.yml`）。
+
 ## 使い方
 
 ### 起動する

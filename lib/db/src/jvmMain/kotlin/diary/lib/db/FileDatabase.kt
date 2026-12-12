@@ -1,5 +1,7 @@
 package diary.lib.db
 
+import diary.lib.db.catalog.Catalog
+import diary.lib.db.exec.Executor
 import diary.lib.db.storage.Codec
 import diary.lib.db.storage.Op
 import diary.lib.db.storage.Persistence
@@ -183,6 +185,10 @@ internal class FilePersistence private constructor(
             expected++
         }
         builder?.let { state = it.build(expected - 1) }
+        // Damage behind a valid checksum shows here, as corruption, rather than in a later statement.
+        val catalog = Catalog.load(state.tree(StoreState.SCHEMA_TREE))
+        catalog.checkTrees(state.trees.keys)
+        Executor { catalog }.checkStoredSchema(catalog)
         if (walBytes.size > HEADER_SIZE && scan.validEnd < walBytes.size) {
             // A torn last commit: it was never acknowledged, so drop it.
             wal.truncate(scan.validEnd.toLong())

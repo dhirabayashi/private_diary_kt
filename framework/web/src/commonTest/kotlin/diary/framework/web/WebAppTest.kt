@@ -105,6 +105,19 @@ class WebAppTest {
     }
 
     @Test
+    fun aBodyThatEndsEarlyIsTheClientsErrorNotAnInternalOne() {
+        // Found by fuzzing: a client that stops sending mid-upload got a 500 and an ERROR with a stack trace.
+        val sink = MemoryLogSink()
+        val app = webApp(Logger("web", sink)) {
+            routing { post("/upload") { throw diary.lib.http.HttpIoException("connection closed in request body") } }
+        }
+        val r = TestClient(app).request("POST", "/upload", "abc".encodeToByteArray())
+        assertEquals(400, r.status)
+        assertFalse(sink.lines.any { "\"level\":\"ERROR\"" in it }, sink.lines.toString())
+        assertTrue(sink.lines.any { "the request body ended early" in it && "\"level\":\"INFO\"" in it })
+    }
+
+    @Test
     fun securityHeadersOnEveryResponse() {
         val c = TestClient(app())
         for (r in listOf(c.get("/api/entries"), c.get("/nope"), c.get("/boom"), c.request("PATCH", "/api/entries/x"))) {

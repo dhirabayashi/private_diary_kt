@@ -1,6 +1,7 @@
 package diary.framework.web
 
 import diary.lib.http.HttpHandler
+import diary.lib.http.HttpIoException
 import diary.lib.http.HttpRequest
 import diary.lib.http.HttpResponse
 import diary.lib.log.Logger
@@ -118,6 +119,12 @@ class WebApp internal constructor(b: WebAppBuilder) : HttpHandler {
                 is ApiException -> e.toResponse()
                 is BodyTooLargeException -> errors.payloadTooLarge(call, e.limit)
                 is InvalidJsonException -> errors.invalidJson(call, e)
+                // The client's doing (it went away mid-upload), not a fault here: no stack trace.
+                is HttpIoException -> {
+                    log.info("the request body ended early", "method" to call.method, "path" to call.path,
+                        "request_id" to call.attributes[RequestId.KEY])
+                    errors.incompleteBody(call)
+                }
                 else -> {
                     log.error("unhandled exception", "method" to call.method, "path" to call.path,
                         "request_id" to call.attributes[RequestId.KEY], "error" to e)
