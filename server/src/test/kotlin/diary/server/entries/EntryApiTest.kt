@@ -123,7 +123,7 @@ class EntryApiTest {
             start().use { c ->
                 assertTrue(TestClient(c.get<WebApp>()).get("/api/entries/2024-03-15").text.contains("残る"))
                 val versions = c.get<DataStore>().read { query("SELECT version FROM schema_migrations") { it[0].toString() } }
-                assertEquals(listOf("1", "2"), versions)
+                assertEquals(listOf("1", "2", "3"), versions)
             }
         } finally {
             dir.deleteRecursively()

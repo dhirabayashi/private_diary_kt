@@ -73,10 +73,11 @@ fun Ui.header() {
             }
             val state = inject(AUTH)
             show({ state.status()?.authRequired == true }) {
+                link("/settings", cls("nav-link")) { text("設定") }
                 val api = inject(AUTH_API)
                 button(cls("btn", "btn-ghost", "btn-sm", "logout"), on("click") {
                     // Unsaved changes ask first, as leaving the page would.
-                    if (r.mayLeave()) api.logout().onDone { state.loggedOut() }
+                    if (r.mayLeave()) api.logout().onDone { state.loggedOut(); state.refresh(api) }
                 }) { text("ログアウト") }
             }
             form({ val q = query.peek().trim(); if (q.isNotEmpty()) r.navigate(diary.framework.ui.Location.build("/search", listOf("q" to q))) }, cls("header-search")) {

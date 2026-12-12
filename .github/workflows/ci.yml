@@ -98,15 +98,49 @@ jobs:
           openssl pkcs8 -topk8 -nocrypt -in ec.pem -out key.pem
           openssl req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=localhost
           chmod 600 key.pem
+          # tls mode needs a second factor (ASVS 5.0 6.3.3): no start without one, then `diary totp` with a
+          # code computed from the key it prints. totp.py also gives a later code for the login.
+          if DIARY_MODE=tls DIARY_HOSTS=localhost DIARY_TLS_CERT=cert.pem DIARY_TLS_KEY=key.pem DIARY_PORT=18443 "$bin" > nototp.log 2>&1; then echo "started without TOTP"; exit 1; fi
+          grep -q 'no TOTP is set' nototp.log
+          cat > totp.py <<'PY'
+          import base64, hashlib, hmac, struct, subprocess, sys, time
+          def code(key, step):
+              h = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+              o = h[-1] & 15
+              return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000)
+          if sys.argv[1] == "setup":
+              p = subprocess.Popen([sys.argv[2], "totp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+              key = None
+              for line in p.stdout:
+                  if line.startswith("鍵: "):
+                      k = line[3:].replace(" ", "").strip()
+                      key = base64.b32decode(k + "=" * (-len(k) % 8))
+                  if line.startswith("URI: "):
+                      break
+              open("totp.key", "wb").write(key)
+              out, _ = p.communicate(code(key, int(time.time()) // 30) + "\n")
+              print(out)
+              sys.exit(p.returncode)
+          else:
+              # The step after the one the setup used (a code works once).
+              print(code(open("totp.key", "rb").read(), int(time.time()) // 30 + 1))
+          PY
+          python3 totp.py setup "$bin"
           DIARY_MODE=tls DIARY_HOSTS=localhost DIARY_TLS_CERT=cert.pem DIARY_TLS_KEY=key.pem DIARY_PORT=18443 DIARY_HTTP_REDIRECT_PORT=18081 "$bin" > tls.log 2>&1 &
           pid=$!
           for i in $(seq 1 50); do curl -skf https://localhost:18443/healthz > /dev/null && break; sleep 0.2; done
           curl -sk -D - -o /dev/null https://localhost:18443/ | tee head.txt
           grep -qi '^strict-transport-security: max-age=31536000' head.txt
-          test "$(curl -sk -o /dev/null -w '%{http_code}' -c tjar -H 'Content-Type: application/json' -H 'Origin: https://localhost:18443' -d '{"password":"smoke test password"}' https://localhost:18443/api/auth/login)" = 200
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: https://localhost:18443' -d '{"password":"smoke test password"}' https://localhost:18443/api/auth/login)" = 401
+          # The body in a variable first: macOS's bash 3.2 brace-expands it inside "$(...)".
+          login="{\"password\":\"smoke test password\",\"code\":\"$(python3 totp.py code)\"}"
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -c tjar -H 'Content-Type: application/json' -H 'Origin: https://localhost:18443' -d "$login" https://localhost:18443/api/auth/login)" = 200
           grep -q '__Host-diary_session' tjar
           if curl -sk --tls-max 1.2 -o /dev/null https://localhost:18443/healthz; then echo "TLS 1.2 was accepted"; exit 1; fi
           test "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost:18081/a?b=1)" = "308 https://localhost:18443/a?b=1"
+          # Pages only: a plain API call is refused, not moved (ASVS 5.0 4.1.2).
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:18081/api/entries)" = 400
+          test "$(curl -s -o /dev/null -w '%{http_code}' -d x http://localhost:18081/)" = 400
           kill -TERM "$pid"
           wait "$pid" || true
           cat tls.log

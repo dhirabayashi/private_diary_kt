@@ -154,3 +154,11 @@ a.btn { text-decoration: none; }
 .dialog .login-form { border: none; padding: 0; }
 .dialog-title { font-size: 1.125rem; font-weight: 700; color: var(--stone-800); margin: 0 0 0.5rem; }
 .dialog-text { font-size: 0.875rem; color: var(--stone-600); margin: 0 0 1rem; }
+
+/* Settings: the sessions of the login (ASVS 5.0 7.5.2) */
+.sessions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+.session { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.75rem; border: 1px solid var(--stone-200); border-radius: var(--radius); }
+.session-info { min-width: 0; }
+.session-client { font-size: 0.875rem; font-weight: 600; color: var(--stone-800); overflow-wrap: anywhere; }
+.session-times { margin: 0.25rem 0 0; font-size: 0.75rem; color: var(--stone-500); }
+.badge { display: inline-block; margin-left: 0.5rem; padding: 0 0.5rem; font-size: 0.75rem; border-radius: 999px; background: var(--stone-100); color: var(--stone-700); }

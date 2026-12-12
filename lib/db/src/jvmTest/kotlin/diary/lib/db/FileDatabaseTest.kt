@@ -364,4 +364,19 @@ class FileDatabaseTest {
         check(db)
         db.close()
     }
+
+    @Test
+    fun theFilesAreForTheirOwnerOnly() {
+        // The DB holds the diary and the login secrets: other users of the Mac must not read it.
+        fun perms(p: Path) = java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(p))
+        Database.open(path).use { db -> db.withConnection { it.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)") } }
+        assertEquals("rw-------", perms(path))
+        assertEquals("rw-------", perms(wal))
+        // Files from before (made with the default umask) are tightened when opened.
+        Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"))
+        Files.setPosixFilePermissions(wal, java.nio.file.attribute.PosixFilePermissions.fromString("rw-rw-r--"))
+        Database.open(path).use { }
+        assertEquals("rw-------", perms(path))
+        assertEquals("rw-------", perms(wal))
+    }
 }

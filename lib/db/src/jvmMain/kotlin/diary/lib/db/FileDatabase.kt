@@ -9,6 +9,7 @@ import diary.lib.db.storage.StateBuilder
 import diary.lib.db.storage.Store
 import diary.lib.db.storage.StoreState
 import diary.lib.fs.Durability
+import diary.lib.fs.OwnerOnly
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -108,7 +109,9 @@ internal class FilePersistence private constructor(
             val walPath = walPathOf(path)
             val walExisted = Files.exists(walPath)
             val wal = try {
-                FileChannel.open(walPath, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
+                // Owner-only (the DB holds the diary and the login secrets); an older looser file is tightened.
+                FileChannel.open(walPath, setOf(StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE), *OwnerOnly.fileIn(walPath.parent))
+                    .also { OwnerOnly.tighten(walPath); if (Files.exists(path)) OwnerOnly.tighten(path) }
             } catch (e: IOException) {
                 throw DbIoException("cannot open $walPath: ${e.message}", e)
             }
@@ -227,7 +230,7 @@ internal class FilePersistence private constructor(
     /** Writes [state] as the new snapshot: temp file, fsync, rename, fsync the directory. */
     private fun writeSnapshot(state: StoreState) {
         val bytes = Codec.encodeSnapshot(state)
-        FileChannel.open(tmpPath, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE).use { ch ->
+        FileChannel.open(tmpPath, setOf(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE), *OwnerOnly.fileIn(dir)).use { ch ->
             writeFully(ch, bytes, 0)
             Durability.syncFile(ch)
         }

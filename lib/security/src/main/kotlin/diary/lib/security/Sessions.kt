@@ -16,8 +16,18 @@ data class SessionLimits(
     val maxSessions: Int = 64,
 )
 
-/** A logged-in session. Its ID exists only in the cookie; the store keeps the ID's SHA-256. */
-class Session internal constructor(internal val key: String, val csrfToken: String, val createdAt: Instant) {
+/**
+ * A logged-in session. Its ID exists only in the cookie; the store keeps the ID's SHA-256. [handle]
+ * names it in the list of sessions (ASVS 5.0 7.5.2) without giving away anything that opens it.
+ * [client] is the address it logged in from.
+ */
+class Session internal constructor(
+    internal val key: String,
+    val csrfToken: String,
+    val createdAt: Instant,
+    val handle: String = Secrets.token().take(16),
+    val client: String = "",
+) {
     @Volatile var lastSeen: Instant = createdAt
         internal set
 }
@@ -32,10 +42,10 @@ class SessionStore(private val limits: SessionLimits = SessionLimits(), private 
     val size: Int get() = sessions.size
 
     /** A new session and the ID to put in the cookie. */
-    fun create(): Pair<String, Session> {
+    fun create(client: String = ""): Pair<String, Session> {
         val id = Secrets.token()
         val key = Secrets.sha256Hex(id)
-        val s = Session(key, Secrets.token(), clock.now())
+        val s = Session(key, Secrets.token(), clock.now(), client = client)
         sessions[key] = s
         prune(keep = s)
         return id to s
@@ -55,6 +65,25 @@ class SessionStore(private val limits: SessionLimits = SessionLimits(), private 
     }
 
     fun remove(session: Session) { sessions.remove(session.key) }
+
+    /** The live sessions, most recently used first. */
+    fun list(): List<Session> {
+        val now = clock.now()
+        return sessions.values.filter { !expired(it, now) }.sortedByDescending { it.lastSeen }
+    }
+
+    /** Ends the session named [handle]; false when there is none. */
+    fun removeByHandle(handle: String): Boolean {
+        val s = sessions.values.firstOrNull { Secrets.equal(it.handle, handle) } ?: return false
+        return sessions.remove(s.key) != null
+    }
+
+    /** Ends every session but [keep]; returns how many ended. */
+    fun removeAllExcept(keep: Session?): Int {
+        val others = sessions.values.filter { it !== keep }
+        others.forEach { sessions.remove(it.key) }
+        return others.size
+    }
 
     fun clear() = sessions.clear()
 

@@ -53,9 +53,9 @@ class TlsTest {
     private fun ownerOnly(p: Path) = Files.setPosixFilePermissions(p, PosixFilePermissions.fromString("rw-------"))
 
     /** `<name>.crt` and `<name>.key` (PKCS#8, 0600); `<name>.raw` is the key as first generated (SEC1 for EC). */
-    private fun identity(name: String, ec: Boolean = true): Pair<Path, Path> {
-        if (ec) openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "$name.raw")
-        else openssl("genrsa", "-out", "$name.raw", "2048")
+    private fun identity(name: String, ec: Boolean = true, rsaBits: Int = 3072, curve: String = "prime256v1"): Pair<Path, Path> {
+        if (ec) openssl("ecparam", "-name", curve, "-genkey", "-noout", "-out", "$name.raw")
+        else openssl("genrsa", "-out", "$name.raw", rsaBits.toString())
         openssl("pkcs8", "-topk8", "-nocrypt", "-in", "$name.raw", "-out", "$name.key")
         openssl("req", "-x509", "-new", "-key", "$name.key", "-out", "$name.crt", "-days", "2", "-subj", "/CN=$name")
         ownerOnly(dir.resolve("$name.key"))
@@ -184,6 +184,34 @@ class TlsTest {
         assertContains(error(cert, dir.resolve("missing.key")), "does not exist")
         val two = dir.resolve("two.key").also { it.writeText(key.readText() + key.readText()); ownerOnly(it) }
         assertContains(error(cert, two), "exactly one")
+    }
+
+    @Test
+    fun keysWeakerThan128BitSecurityAreRefused() {
+        // ASVS 5.0 11.2.3: RSA 2048 (about 112 bits) and P-224 fall short.
+        val (rsaCert, rsaKey) = identity("rsa2048", ec = false, rsaBits = 2048)
+        assertContains(assertFailsWith<PemException> { TlsFiles.load(rsaCert, rsaKey) }.message!!, "at least 3072")
+        val (ecCert, ecKey) = identity("p224", curve = "secp224r1")
+        assertContains(assertFailsWith<PemException> { TlsFiles.load(ecCert, ecKey) }.message!!, "at least 256")
+        val (p384Cert, p384Key) = identity("p384", curve = "secp384r1")
+        TlsFiles.load(p384Cert, p384Key)
+    }
+
+    @Test
+    fun onlyStrongKeyExchangeGroupsAreOfferedAndFailedHandshakesAreLogged() {
+        val (cert, key) = identity("ec")
+        val tls = settings(cert, key)
+        val groups = tls.namedGroups!!
+        assertTrue(groups.isNotEmpty())
+        assertTrue(groups.none { it.startsWith("ffdhe") || it == "secp224r1" }, groups.toString())
+        val port = start(tls)
+        // A client that offers only a group the server does not take cannot complete the handshake.
+        assertFailsWith<javax.net.ssl.SSLException> {
+            client(cert, port = port).use { s -> s.sslParameters = s.sslParameters.also { it.namedGroups = arrayOf("ffdhe2048") }; s.get("/") }
+        }
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (log.lines.none { "tls handshake failed" in it } && System.nanoTime() < deadline) Thread.sleep(20)
+        assertTrue(log.lines.any { "tls handshake failed" in it && "\"remote\"" in it }, log.lines.toString())
     }
 
     @Test

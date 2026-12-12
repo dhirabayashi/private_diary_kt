@@ -56,6 +56,8 @@ class AppConfig(r: ConfigReader) {
     val trustedProxies: List<IpRange> = list(r.string("DIARY_TRUSTED_PROXIES", cli = "trusted-proxies", default = "",
         validate = { s -> list(s).all { IpRange.parse(it) != null } })).mapNotNull(IpRange::parse)
 
+    /** `includeSubDomains` in HSTS (tls and proxy modes). */
+    val hstsSubdomains: Boolean = r.boolean("DIARY_HSTS_SUBDOMAINS", cli = "hsts-subdomains", default = false)
     val sessionIdleMinutes: Int = r.int("DIARY_SESSION_IDLE_MINUTES", cli = "session-idle-minutes", default = 30, range = 1..24 * 60)
     val sessionMaxHours: Int = r.int("DIARY_SESSION_MAX_HOURS", cli = "session-max-hours", default = 12, range = 1..24 * 30)
 
@@ -71,6 +73,7 @@ class AppConfig(r: ConfigReader) {
                 notIn("DIARY_TLS_CERT", tlsCert.isNotEmpty()); notIn("DIARY_TLS_KEY", tlsKey.isNotEmpty())
                 notIn("DIARY_HTTP_REDIRECT_PORT", httpRedirectPort != 0); notIn("DIARY_SOCKET", socket.isNotEmpty())
                 notIn("DIARY_TRUSTED_PROXIES", trustedProxies.isNotEmpty()); notIn("DIARY_TLS12", tls12)
+                notIn("DIARY_HSTS_SUBDOMAINS", hstsSubdomains)
             }
             Mode.TLS -> {
                 r.check(tlsCert.isNotEmpty() && tlsKey.isNotEmpty()) { "tls mode needs DIARY_TLS_CERT and DIARY_TLS_KEY (PEM files)" }

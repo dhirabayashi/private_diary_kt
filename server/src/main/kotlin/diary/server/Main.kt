@@ -24,6 +24,9 @@ fun main(args: Array<String>) {
         val code = SqlShell(System.`in`, System.out, System.err, interactive = System.console() != null).run(args.drop(1), System.getenv())
         exitProcess(code)
     }
+    if (args.firstOrNull() == "totp") {
+        exitProcess(TotpCommand(System.`in`, System.out, System.err, terminal = System.console() != null).run(args.drop(1), System.getenv()))
+    }
     if (args.firstOrNull() == "passwd") {
         val console = System.console()
         val prompt: ((String) -> CharArray?)? = if (console == null) null else { p -> console.readPassword("%s", p) }
@@ -65,11 +68,19 @@ fun main(args: Array<String>) {
         container.close()
         exitProcess(1)
     }
+    // ASVS 5.0 6.3.3: where the server is reachable from other machines, a second factor too.
+    if (config.auth && config.mode != Mode.LOCAL && !container.get<AuthService>().hasTotp()) {
+        log.error("no TOTP is set: run `diary totp` first (tls and proxy modes need a second factor)", "path" to config.dbPath)
+        container.close()
+        exitProcess(1)
+    }
     log.info("login", "required" to config.auth)
     // `diary passwd` runs with the server stopped, so a changed password shows here, as a new time.
     val audit = container.get<Audit>()
     audit.info("server.started", "mode" to config.mode.name.lowercase(), "login_required" to config.auth,
-        "password_set_at" to if (config.auth) container.get<AuthService>().passwordSetAt() else null)
+        "password_set_at" to if (config.auth) container.get<AuthService>().passwordSetAt() else null,
+        "totp" to (config.auth && container.get<AuthService>().hasTotp()),
+        "totp_set_at" to if (config.auth) container.get<AuthService>().totpSetAt() else null)
 
     val redirect = listeners.redirect?.let { (cfg, handler) -> HttpServer(cfg, handler, log.child("redirect")) }
     val server = WebServer(

@@ -71,7 +71,8 @@ fun RouteBuilder.imageRoutes(images: ImageService, files: ImageStore, audit: Aud
     val serve: Handler = {
         val name = pathParam("name")
         files.pathOf(name)?.let { p ->
-            FileResponses.file(p, ImageStore.contentTypeOf(name), "Cache-Control" to "private, max-age=31536000, immutable")
+            // Kept briefly, in the browser only; logging out clears it (ASVS 5.0 14.3.2, 14.3.1).
+            FileResponses.file(p, ImageStore.contentTypeOf(name), "Cache-Control" to "private, max-age=600")
         } ?: HttpResponse.text(404, "404 page not found")
     }
     get("/data/images/{name}", handler = serve)

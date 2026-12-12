@@ -206,4 +206,25 @@ class TransferApiTest {
         assertEquals("ダウンロード", r.text)
         assertEquals(404, client.get("/api/entries/2024-01-01/export").status)
     }
+
+    @Test
+    fun oneZipImportAndOneExportAtATime() {
+        // ASVS 5.0 2.4.1, 15.2.2: a second heavy request while one runs is refused, not queued.
+        val gate = TransferGate()
+        val c = TestClient(testWebApp(store, clock, files, zipMaxBytes = 1L shl 20, temp = temp, gate = gate))
+        fun zipImport() = c.request("POST", "/api/import/zip", multipart(Triple("file", "b.zip", zip("20240101.txt" to "x".toByteArray()))),
+            listOf("Content-Type" to "multipart/form-data; boundary=$boundary"))
+        gate.imports.acquire()
+        val busy = zipImport()
+        assertEquals(429, busy.status)
+        assertTrue("\"code\":\"BUSY\"" in busy.text, busy.text)
+        assertEquals(200, c.get("/api/export").status, "an export is not held up by an import")
+        gate.imports.release()
+        assertEquals(200, zipImport().status)
+        gate.exports.acquire()
+        assertEquals(429, c.get("/api/export").status)
+        assertEquals(200, c.get("/api/entries/2024-01-01/export").status, "one entry is not limited")
+        gate.exports.release()
+        assertEquals(200, c.get("/api/export").status)
+    }
 }

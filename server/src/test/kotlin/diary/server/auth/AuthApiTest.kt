@@ -83,6 +83,7 @@ class AuthApiTest {
         val out = c.request("POST", "/api/auth/logout", headers = listOf(cookie2, "X-CSRF-Token" to relogin.token()))
         assertEquals(204, out.status)
         assertTrue(out.header("Set-Cookie")!!.contains("Max-Age=0"))
+        assertEquals("\"cache\"", out.header("Clear-Site-Data"), "cached images go too (ASVS 5.0 14.3.1)")
         assertEquals(401, c.get("/api/entries", listOf(cookie2)).status)
     }
 
@@ -122,6 +123,21 @@ class AuthApiTest {
         assertTrue(r.header("Set-Cookie")!!.startsWith("__Host-diary_session=") && "; Secure" in r.header("Set-Cookie")!!)
         assertEquals("max-age=31536000", r.header("Strict-Transport-Security"))
         assertNull(client().get("/").header("Strict-Transport-Security"))
+        val sub = TestClient(testWebApp(store, clock, security = Security(auth, SessionStore(clock = clock), listOf("localhost"), true, hstsSubdomains = true)))
+        assertEquals("max-age=31536000; includeSubDomains", sub.get("/").header("Strict-Transport-Security"))
+    }
+
+    @Test
+    fun apiAnswersAreNeverCached() {
+        // ASVS 5.0 14.2.2, 14.3.2: diary text stays out of every cache; pages may be revalidated.
+        val c = client()
+        val r = c.login()
+        assertEquals("no-store", r.header("Cache-Control"))
+        val cookie = "Cookie" to r.cookie()
+        assertEquals("no-store", c.get("/api/entries", listOf(cookie)).header("Cache-Control"))
+        assertEquals("no-store", c.get("/api/entries/2024-03-15", listOf(cookie)).header("Cache-Control"), "errors too")
+        assertEquals("no-store", c.get("/api/entries").header("Cache-Control"), "and the 401")
+        assertEquals("no-cache", c.get("/").header("Cache-Control"))
     }
 
     @Test
@@ -173,6 +189,108 @@ class AuthApiTest {
         assertEquals(AuthService.Result.Ok, auth.login(PASSWORD.toCharArray(), "x"))
         assertTrue(auth.storedHash()!!.startsWith("pbkdf2-sha256$1000$"))
         assertEquals(setAt, auth.passwordSetAt(), "a new work factor is not a new password")
+    }
+
+    private fun TestClient.postJson(path: String, json: String, vararg headers: Pair<String, String>) =
+        request("POST", path, json.encodeToByteArray(), listOf("Content-Type" to "application/json") + headers)
+
+    @Test
+    fun thePasswordChangeNeedsTheCurrentOneAndEndsEverySession() {
+        val sessions = SessionStore(clock = clock)
+        val security = Security(auth, sessions, listOf("localhost"), false)
+        val a = TestClient(testWebApp(store, clock, security = security), remoteAddress = "a")
+        val b = TestClient(testWebApp(store, clock, security = security), remoteAddress = "b")
+        val la = a.login()
+        val lb = b.login()
+        val ca = "Cookie" to la.cookie()
+        val ta = "X-CSRF-Token" to la.token()
+        assertEquals(401, a.postJson("/api/auth/password", """{"current":"x","new":"y"}""").status, "needs a session")
+        assertEquals(403, a.postJson("/api/auth/password", """{"current":"$PASSWORD","new":"another strong secret"}""", ca).status, "and the token")
+        val wrong = a.postJson("/api/auth/password", """{"current":"wrong","new":"another strong secret"}""", ca, ta)
+        assertEquals(401 to "INVALID_PASSWORD", wrong.status to wrong.code())
+        val weak = a.postJson("/api/auth/password", """{"current":"$PASSWORD","new":"passwordpassword"}""", ca, ta)
+        assertEquals(400 to "WEAK_PASSWORD", weak.status to weak.code())
+        assertEquals(200, a.get("/api/entries", listOf(ca)).status, "a refused change ends nothing")
+        val ok = a.postJson("/api/auth/password", """{"current":"$PASSWORD","new":"another strong secret"}""", ca, ta)
+        assertEquals(200, ok.status, ok.text)
+        assertEquals(401, a.get("/api/entries", listOf(ca)).status, "the old ID is gone")
+        assertEquals(200, a.get("/api/entries", listOf("Cookie" to ok.cookie())).status, "this browser goes on under a new one")
+        assertEquals(401, b.get("/api/entries", listOf("Cookie" to lb.cookie())).status, "other sessions end")
+        assertEquals(401, b.login().status)
+        assertEquals(200, b.login("another strong secret").status)
+        assertTrue(log.lines.isEmpty() || log.lines.none { "another strong secret" in it })
+    }
+
+    @Test
+    fun sessionsCanBeSeenAndEndedWithThePasswordAgain() {
+        val sessions = SessionStore(clock = clock)
+        val security = Security(auth, sessions, listOf("localhost"), false)
+        val a = TestClient(testWebApp(store, clock, security = security), remoteAddress = "198.51.100.1:5")
+        val b = TestClient(testWebApp(store, clock, security = security), remoteAddress = "198.51.100.2:5")
+        val la = a.login()
+        val lb = b.login()
+        val ca = "Cookie" to la.cookie()
+        val ta = "X-CSRF-Token" to la.token()
+        assertEquals(401, a.get("/api/auth/sessions").status)
+        val list = a.get("/api/auth/sessions", listOf(ca))
+        assertEquals("no-store", list.header("Cache-Control"))
+        val handles = Regex("\"handle\":\"([^\"]+)\"").findAll(list.text).map { it.groupValues[1] }.toList()
+        assertEquals(2, handles.size, list.text)
+        assertTrue("\"client\":\"198.51.100.2\"" in list.text && "\"current\":true" in list.text, list.text)
+        assertFalse(la.cookie().substringAfter('=') in list.text, "the list holds no session ID")
+        val mine = Regex("\"handle\":\"([^\"]+)\"[^}]*\"current\":true").find(list.text)!!.groupValues[1]
+        val other = handles.single { it != mine }
+        val wrong = a.postJson("/api/auth/sessions/end", """{"password":"wrong","handle":"$other"}""", ca, ta)
+        assertEquals(401 to "INVALID_PASSWORD", wrong.status to wrong.code())
+        assertEquals(200, b.get("/api/entries", listOf("Cookie" to lb.cookie())).status)
+        assertEquals(400 to "CURRENT_SESSION", a.postJson("/api/auth/sessions/end", """{"password":"$PASSWORD","handle":"$mine"}""", ca, ta).let { it.status to it.code() })
+        assertEquals(404, a.postJson("/api/auth/sessions/end", """{"password":"$PASSWORD","handle":"nope"}""", ca, ta).status)
+        val end = a.postJson("/api/auth/sessions/end", """{"password":"$PASSWORD","handle":"$other"}""", ca, ta)
+        assertEquals("""{"data":{"ended":1}}""", end.text.trim())
+        assertEquals(401, b.get("/api/entries", listOf("Cookie" to lb.cookie())).status)
+        assertEquals(200, a.get("/api/entries", listOf(ca)).status)
+        val lb2 = b.login()
+        val all = a.postJson("/api/auth/sessions/end", """{"password":"$PASSWORD"}""", ca, ta)
+        assertEquals("""{"data":{"ended":1}}""", all.text.trim())
+        assertEquals(401, b.get("/api/entries", listOf("Cookie" to lb2.cookie())).status)
+        assertEquals(200, a.get("/api/entries", listOf(ca)).status, "all others, not this one")
+    }
+
+    @Test
+    fun withTotpALoginNeedsTheCodeToo() {
+        val secret = diary.lib.security.Totp.newSecret()
+        auth.setTotp(secret)
+        val c = client()
+        assertEquals("""{"data":{"auth_required":true,"authenticated":false,"totp_required":true}}""" + "\n", c.get("/api/auth/session").text)
+        fun code(offset: Long = 0) = diary.lib.security.Totp.code(secret, diary.lib.security.Totp.step(clock.now.epochSeconds) + offset)
+        val none = c.login()
+        assertEquals(401, none.status)
+        assertTrue("パスワードまたは確認コードが正しくありません" in none.text, none.text)
+        val badCode = c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"000000"}""".let { if (code() == "000000") it.replace("000000", "111111") else it })
+        val badPassword = c.postJson("/api/auth/login", """{"password":"wrong","code":"${code()}"}""")
+        assertEquals(badCode.text, badPassword.text, "a wrong code and a wrong password look the same")
+        val ok = c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"${code()}"}""")
+        assertEquals(200, ok.status, ok.text)
+        assertTrue("\"totp_required\":true" in ok.text)
+        val again = c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"${code()}"}""")
+        assertEquals(401, again.status, "a code works once (ASVS 5.0 6.5.1)")
+        assertEquals(200, c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"${code(1)}"}""").status, "the next step's code still works")
+        // The password change asks for the password only (ASVS 5.0 7.5.2: at least one factor).
+        val cookie = "Cookie" to ok.cookie()
+        clock.now += 5.minutes
+        val relogin = c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"${code()}"}""")
+        val change = c.postJson("/api/auth/password", """{"current":"$PASSWORD","new":"another strong secret"}""",
+            "Cookie" to relogin.cookie(), "X-CSRF-Token" to relogin.token())
+        assertEquals(200, change.status, change.text)
+        assertTrue(cookie.second.isNotEmpty())
+    }
+
+    @Test
+    fun wrongCodesCountAgainstTheLimit() {
+        auth.setTotp(diary.lib.security.Totp.newSecret())
+        val c = client()
+        repeat(5) { assertEquals(401, c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"123456"}""").status) }
+        assertEquals(429, c.postJson("/api/auth/login", """{"password":"$PASSWORD","code":"123456"}""").status)
     }
 
     private companion object {

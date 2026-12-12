@@ -193,4 +193,17 @@ class SecurityTest {
             HttpRequest(RequestHead("GET", "/a/b?c=d", HttpVersion.HTTP_1_1, Headers.of("Host" to "diary.example")), NoBody, "x")).headers["Location"])
     }
 
+    @Test
+    fun onlyPagesAreRedirectedSoPlainApiCallsAreNoticed() {
+        // ASVS 5.0 4.1.2: a POST (or what the predicate leaves out) in plain text is refused, not moved.
+        val r = HttpsRedirect(listOf("diary.example"), 8443) { it.method == "GET" && !it.path.startsWith("/api/") }
+        fun req(method: String, path: String) = r.handle(HttpRequest(RequestHead(method, path, HttpVersion.HTTP_1_1,
+            Headers.of("Host" to "diary.example")), NoBody, "1.2.3.4:5"))
+        assertEquals(308, req("GET", "/2024-03-15").status)
+        assertEquals(400, req("GET", "/api/entries").status)
+        assertEquals(400, req("POST", "/api/auth/login").status)
+        assertEquals(400, HttpsRedirect(listOf("diary.example"), 8443).handle(HttpRequest(RequestHead("POST", "/", HttpVersion.HTTP_1_1,
+            Headers.of("Host" to "diary.example")), NoBody, "x")).status, "by default only GET and HEAD")
+    }
+
 }

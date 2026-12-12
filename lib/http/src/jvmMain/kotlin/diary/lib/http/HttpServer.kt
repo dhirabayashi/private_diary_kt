@@ -44,6 +44,8 @@ class TlsSettings(
     val protocols: List<String>,
     /** null: the JDK's defaults for [protocols]. */
     val cipherSuites: List<String>? = null,
+    /** Key exchange groups; null: the JDK's defaults. */
+    val namedGroups: List<String>? = null,
 )
 
 /**
@@ -184,9 +186,17 @@ class HttpServer(
                         val s = tls.context.socketFactory.createSocket(ch.socket(), null as InputStream?, false) as SSLSocket
                         s.enabledProtocols = tls.protocols.toTypedArray()
                         tls.cipherSuites?.let { s.enabledCipherSuites = it.toTypedArray() }
+                        tls.namedGroups?.let { g -> s.sslParameters = s.sslParameters.also { it.namedGroups = g.toTypedArray() } }
                         s.useClientMode = false
                         ssl = s
-                        s.startHandshake()
+                        try {
+                            s.startHandshake()
+                        } catch (e: javax.net.ssl.SSLException) {
+                            // ASVS 5.0 16.3.4: a security control that failed (an old protocol, no common
+                            // cipher, plain HTTP on the TLS port). The text is the JDK's, not the peer's.
+                            log.info("tls handshake failed", "remote" to remote, "error" to e.message)
+                            return
+                        }
                         StreamSource(s.inputStream) to StreamSink(s.outputStream)
                     }
                 }

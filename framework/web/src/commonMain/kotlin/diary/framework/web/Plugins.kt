@@ -9,7 +9,8 @@ import kotlin.random.Random
  * that needs different values passes its own (opt-out, PLAN.md 2.5).
  */
 class SecurityHeaders(
-    val contentSecurityPolicy: String = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    // object-src is stated even though default-src covers it (ASVS 5.0 3.4.3 asks for it by name).
+    val contentSecurityPolicy: String = "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     val extra: List<Pair<String, String>> = emptyList(),
 ) : Plugin {
     override fun install(app: WebAppBuilder) {

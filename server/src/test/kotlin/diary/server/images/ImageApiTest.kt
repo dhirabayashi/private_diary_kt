@@ -80,10 +80,33 @@ class ImageApiTest {
         val served = client.get("/data/images/$name")
         assertEquals(200, served.status)
         assertEquals("image/png", served.header("Content-Type"))
-        assertEquals("private, max-age=31536000, immutable", served.header("Cache-Control"))
+        assertEquals("private, max-age=600", served.header("Cache-Control"), "kept briefly, in the browser only (ASVS 5.0 14.3.2)")
+        // The photos are for their owner only, like the DB.
+        assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(dir.resolve(name))))
         assertContentEquals(stored, served.body)
         assertTrue(client.get("/api/entries/2024-03-15").text.contains(name))
         assertTrue(client.get("/api/entries").text.contains(name))
+    }
+
+    @Test
+    fun theFirstSavesAtOnceAllSucceed() {
+        // The directory does not exist yet; every save races to make it.
+        repeat(20) { round ->
+            val fresh = ImageStore(dir.resolve("race-$round"))
+            val start = java.util.concurrent.CountDownLatch(1)
+            val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+            val threads = List(8) {
+                Thread {
+                    start.await()
+                    try { fresh.save(byteArrayOf(1, 2, 3), ".png") } catch (e: Throwable) { errors += e }
+                }.also { it.start() }
+            }
+            start.countDown()
+            threads.forEach { it.join() }
+            assertTrue(errors.isEmpty(), errors.joinToString())
+            assertEquals(8, dir.resolve("race-$round").listDirectoryEntries().size)
+            assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(dir.resolve("race-$round"))))
+        }
     }
 
     @Test
@@ -162,5 +185,17 @@ class ImageApiTest {
     fun aFailedInsertLeavesNoFile() {
         assertFailsWith<ApiException> { images.add("2024-01-01", "a.png", png()) }
         assertTrue(dir.listDirectoryEntries().isEmpty())
+    }
+
+    @Test
+    fun aNewImageDirectoryIsForItsOwnerOnly() {
+        val parent = Files.createTempDirectory("images-parent")
+        val made = parent.resolve("data").resolve("images")
+        ImageStore(made).save(byteArrayOf(1, 2, 3), ".png")
+        assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(made)))
+        // One made before (with the default umask) is tightened at the next save.
+        Files.setPosixFilePermissions(made, java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"))
+        ImageStore(made).save(byteArrayOf(4), ".png")
+        assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(made)))
     }
 }

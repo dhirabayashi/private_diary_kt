@@ -1,5 +1,6 @@
 {
   "resources": [
-    { "glob": "static/**" }
+    { "glob": "static/**" },
+    { "glob": "passwords/**" }
   ]
 }

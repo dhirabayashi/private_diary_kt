@@ -32,10 +32,19 @@ class EntryDto(
  * Whether the user must log in and is (`GET /api/auth/session`, new in this version, PLAN.md S1).
  * [csrfToken] goes with every request that changes something, in `X-CSRF-Token`.
  */
-class AuthStatus(val authRequired: Boolean, val authenticated: Boolean, val csrfToken: String?)
+class AuthStatus(val authRequired: Boolean, val authenticated: Boolean, val csrfToken: String?, val totpRequired: Boolean = false)
 
-/** `{"password": …}` for `POST /api/auth/login`. */
-class LoginRequest(val password: String)
+/** `{"password": …, "code": …}` for `POST /api/auth/login`; the TOTP [code] when one is set (ASVS 5.0 6.3.3). */
+class LoginRequest(val password: String, val code: String? = null)
+
+/** `POST /api/auth/password`: the password now and the new one (ASVS 5.0 6.2.3). */
+class PasswordChangeRequest(val current: String, val new: String)
+
+/** `POST /api/auth/sessions/end`: the password again, and the session to end (null: all the others). */
+class SessionEndRequest(val password: String, val handle: String?)
+
+/** One logged-in session in `GET /api/auth/sessions` (ASVS 5.0 7.5.2). Times are RFC 3339. */
+class SessionInfo(val handle: String, val createdAt: String, val lastSeen: String, val client: String, val current: Boolean)
 
 class EntryPage(val entries: List<EntryDto>, val page: Long, val pageSize: Long, val total: Long)
 
@@ -77,13 +86,38 @@ object ApiCodecs {
         val required = field("auth_required", JsonCodecs.BOOLEAN) { it.authRequired }
         val authenticated = field("authenticated", JsonCodecs.BOOLEAN) { it.authenticated }
         val token = field("csrf_token", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.csrfToken }
-        constructor { AuthStatus(required.required(), authenticated.required(), token.orDefault(null)) }
+        val totp = field("totp_required", JsonCodecs.BOOLEAN, omitWhen = { !it }) { it.totpRequired }
+        constructor { AuthStatus(required.required(), authenticated.required(), token.orDefault(null), totp.orDefault(false)) }
     }
 
     val LOGIN: JsonCodec<LoginRequest> = JsonCodecs.obj {
         val password = field("password", JsonCodecs.STRING) { it.password }
-        constructor { LoginRequest(password.required()) }
+        val code = field("code", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.code }
+        constructor { LoginRequest(password.required(), code.orDefault(null)) }
     }
+
+    val PASSWORD_CHANGE: JsonCodec<PasswordChangeRequest> = JsonCodecs.obj {
+        val current = field("current", JsonCodecs.STRING) { it.current }
+        val new = field("new", JsonCodecs.STRING) { it.new }
+        constructor { PasswordChangeRequest(current.required(), new.required()) }
+    }
+
+    val SESSION_END: JsonCodec<SessionEndRequest> = JsonCodecs.obj {
+        val password = field("password", JsonCodecs.STRING) { it.password }
+        val handle = field("handle", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.handle }
+        constructor { SessionEndRequest(password.required(), handle.orDefault(null)) }
+    }
+
+    val SESSION_INFO: JsonCodec<SessionInfo> = JsonCodecs.obj {
+        val handle = field("handle", JsonCodecs.STRING) { it.handle }
+        val createdAt = field("created_at", JsonCodecs.STRING) { it.createdAt }
+        val lastSeen = field("last_seen", JsonCodecs.STRING) { it.lastSeen }
+        val client = field("client", JsonCodecs.STRING) { it.client }
+        val current = field("current", JsonCodecs.BOOLEAN) { it.current }
+        constructor { SessionInfo(handle.required(), createdAt.required(), lastSeen.required(), client.required(), current.required()) }
+    }
+
+    val SESSIONS: JsonCodec<List<SessionInfo>> = JsonCodecs.list(SESSION_INFO)
 
     /** `{"data": …}`, the envelope of every successful response. */
     fun <T> data(inner: JsonCodec<T>): JsonCodec<T> = JsonCodecs.obj {

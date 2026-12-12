@@ -62,8 +62,32 @@ object TlsFiles {
         } catch (e: java.security.GeneralSecurityException) {
             throw PemException("$keyFile: the private key cannot be read (${e.message})")
         }
+        checkStrength(chain[0], certFile)
         checkPair(key, chain[0], algorithm)
         return TlsIdentity(key, chain)
+    }
+
+    /** RSA keys of at least this many bits (ASVS 5.0 11.2.3: 128-bit security). */
+    const val MIN_RSA_BITS = 3072
+
+    /** EC keys of at least this many bits (P-256 and up). */
+    const val MIN_EC_BITS = 256
+
+    /** At least 128-bit security (ASVS 5.0 11.2.3): RSA of [MIN_RSA_BITS], EC of [MIN_EC_BITS]. */
+    private fun checkStrength(leaf: X509Certificate, certFile: Path) {
+        when (val k = leaf.publicKey) {
+            is java.security.interfaces.RSAPublicKey -> {
+                val bits = k.modulus.bitLength()
+                if (bits < MIN_RSA_BITS) throw PemException(
+                    "$certFile: the RSA key has $bits bits; at least $MIN_RSA_BITS are needed (or use an ECDSA key, e.g. certbot's default)",
+                )
+            }
+            is java.security.interfaces.ECPublicKey -> {
+                val bits = k.params.curve.field.fieldSize
+                if (bits < MIN_EC_BITS) throw PemException("$certFile: the EC key has $bits bits; at least $MIN_EC_BITS are needed (P-256 or larger)")
+            }
+            else -> throw PemException("$certFile: unsupported key type ${k.algorithm}")
+        }
     }
 
     /** No group or other permission bits: `0600` or `0400` (PLAN.md 2.4). */
@@ -140,15 +164,23 @@ object TlsContexts {
         "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
     )
 
+    /**
+     * Key exchange groups of at least 128-bit security (ASVS 5.0 11.2.3), the post-quantum hybrid
+     * first where the JDK has it. No finite-field groups: no DHE cipher suite is enabled.
+     */
+    private val GROUPS = listOf("X25519MLKEM768", "x25519", "secp256r1", "x448", "secp384r1", "secp521r1")
+
     /** TLS 1.3 only, or 1.3 and 1.2 with [allowTls12]. */
     fun server(keyManager: ReloadingKeyManager, allowTls12: Boolean): TlsSettings {
         val context = SSLContext.getInstance("TLS")
         context.init(arrayOf(keyManager), null, null)
-        val supported = context.supportedSSLParameters.cipherSuites.toSet()
+        val params = context.supportedSSLParameters
+        val supported = params.cipherSuites.toSet()
+        val groups = (params.namedGroups?.toSet() ?: emptySet()).let { have -> GROUPS.filter { it in have } }
         return if (allowTls12) {
-            TlsSettings(context, listOf("TLSv1.3", "TLSv1.2"), (TLS13_SUITES + TLS12_SUITES).filter { it in supported })
+            TlsSettings(context, listOf("TLSv1.3", "TLSv1.2"), (TLS13_SUITES + TLS12_SUITES).filter { it in supported }, groups)
         } else {
-            TlsSettings(context, listOf("TLSv1.3"), TLS13_SUITES.filter { it in supported })
+            TlsSettings(context, listOf("TLSv1.3"), TLS13_SUITES.filter { it in supported }, groups)
         }
     }
 }

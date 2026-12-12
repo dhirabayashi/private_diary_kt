@@ -40,7 +40,7 @@ class Sessions(val store: SessionStore, val cookie: SessionCookie) : Plugin {
 
     internal fun start(call: Call): Session {
         call.attributes[SESSION]?.let { store.remove(it) }
-        val (id, s) = store.create()
+        val (id, s) = store.create(call.clientAddress)
         call.attributes[SESSION] = s
         call.attributes[SET_COOKIE] = Cookies.format(cookie.name, id, secure = cookie.secure)
         return s

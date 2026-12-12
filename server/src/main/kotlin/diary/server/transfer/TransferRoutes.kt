@@ -36,6 +36,24 @@ private fun fileRequired() = ApiErrors.invalidRequest("file field required")
 private fun limitText(bytes: Long): String =
     if (bytes % (1L shl 30) == 0L) "${bytes shr 30}GB" else "${bytes / (1024 * 1024)}MB"
 
+/**
+ * One ZIP import and one ZIP export at a time (ASVS 5.0 2.4.1, 15.2.2): each can keep the disk and a
+ * CPU busy for a long while, so a second one is refused at once rather than queued.
+ */
+class TransferGate {
+    val imports = java.util.concurrent.Semaphore(1)
+    val exports = java.util.concurrent.Semaphore(1)
+
+    fun <T> one(gate: java.util.concurrent.Semaphore, what: String, block: () -> T): T {
+        if (!gate.tryAcquire()) throw ApiException(429, "BUSY", "ほかの${what}を処理しています。終わってから試してください")
+        try {
+            return block()
+        } finally {
+            gate.release()
+        }
+    }
+}
+
 private fun tooLarge(bytes: Long) = ApiException(413, "FILE_TOO_LARGE", "ファイルサイズが大きすぎます（上限${limitText(bytes)}）")
 
 /**
@@ -45,7 +63,7 @@ private fun tooLarge(bytes: Long) = ApiException(413, "FILE_TOO_LARGE", "ファ�
 private fun Call.overwrite(fields: Map<String, String>): Boolean = (queryParam("overwrite") ?: fields["overwrite"]) == "true"
 
 /** Import and export (PLAN.md 1.5, 2.6). */
-fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, temp: TempFiles, zipMaxBytes: Long, audit: Audit) {
+fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, temp: TempFiles, zipMaxBytes: Long, audit: Audit, gate: TransferGate = TransferGate()) {
     // One text file: the original reads it in memory, at most 10MB (the whole request).
     post("/api/import", RouteOptions(bodyLimit = TEXT_MAX)) {
         val body = try { receiveBytes() } catch (_: BodyTooLargeException) { throw tooLarge(TEXT_MAX) }
@@ -58,49 +76,14 @@ fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, 
         Responses.json(200, ENTRY, entry)
     }
 
-    // A ZIP: streamed into a temporary file (never into memory), then read from there.
-    post("/api/import/zip") {
-        val length = request.body.length
-        if (length > zipMaxBytes) throw tooLarge(zipMaxBytes)
-        if (length > temp.usableSpace()) throw ApiException(507, "INSUFFICIENT_STORAGE", Messages.INSUFFICIENT_STORAGE)
-        val boundary = try { Multipart.boundary(headers["Content-Type"]) } catch (_: MultipartException) { throw formError() }
-        val path = temp.create("upload-", ".zip")
-        try {
-            var filename: String? = null
-            FileChannel.open(path, StandardOpenOption.WRITE).use { ch ->
-                try {
-                    Multipart.stream({ b, o, l -> request.body.read(b, o, l) }, boundary) { head ->
-                        if (filename == null && head.name == "file" && !head.filename.isNullOrEmpty()) {
-                            filename = goBase(head.filename!!)
-                            object : PartReceiver {
-                                override fun write(buf: ByteArray, off: Int, len: Int) {
-                                    val bb = ByteBuffer.wrap(buf, off, len)
-                                    while (bb.hasRemaining()) ch.write(bb)
-                                }
-                            }
-                        } else {
-                            null
-                        }
-                    }
-                } catch (_: MultipartException) {
-                    throw formError()
-                }
-            }
-            val name = filename ?: throw fileRequired()
-            if (!name.lowercase().endsWith(".zip")) throw ApiException(400, "INVALID_FILE", "zip ファイルのみ対応しています")
-            val result = FileAccess(path).use { imports.importZip(it) }
-            audit.info(this, "import.zip", "imported" to result.imported, "skipped" to result.skipped.size,
-                "images_imported" to result.imagesImported, "images_skipped" to result.imagesSkipped.size)
-            Responses.json(200, zipResult(result))
-        } finally {
-            Files.deleteIfExists(path)
-        }
-    }
+    // A ZIP: one at a time, streamed into a temporary file.
+    post("/api/import/zip") { gate.one(gate.imports, "インポート") { importZip(imports, temp, zipMaxBytes, audit) } }
 
     get("/api/export") {
         val from = queryParam("from") ?: ""
         val to = queryParam("to") ?: ""
-        val f = exports.zip(from, to)
+        // Only the building of the file holds the gate; sending it does not.
+        val f = gate.one(gate.exports, "エクスポート") { exports.zip(from, to) }
         audit.info(this, "export.zip", "from" to from, "to" to to, "entries" to f.entries, "images" to f.images)
         FileResponses.temporary(f.path, "application/zip", "Content-Disposition" to FileResponses.attachment(f.filename))
     }
@@ -110,6 +93,45 @@ fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, 
         val (name, bytes) = exports.single(date)
         audit.info(this, "export.entry", "date" to date)
         HttpResponse(200, Headers.of("Content-Type" to "text/plain; charset=utf-8", "Content-Disposition" to FileResponses.attachment(name)), BytesBody(bytes))
+    }
+}
+
+/** A ZIP: streamed into a temporary file (never into memory), then read from there. */
+private fun Call.importZip(imports: ImportService, temp: TempFiles, zipMaxBytes: Long, audit: Audit): HttpResponse {
+    val length = request.body.length
+    if (length > zipMaxBytes) throw tooLarge(zipMaxBytes)
+    if (length > temp.usableSpace()) throw ApiException(507, "INSUFFICIENT_STORAGE", Messages.INSUFFICIENT_STORAGE)
+    val boundary = try { Multipart.boundary(headers["Content-Type"]) } catch (_: MultipartException) { throw formError() }
+    val path = temp.create("upload-", ".zip")
+    try {
+        var filename: String? = null
+        FileChannel.open(path, StandardOpenOption.WRITE).use { ch ->
+            try {
+                Multipart.stream({ b, o, l -> request.body.read(b, o, l) }, boundary) { head ->
+                    if (filename == null && head.name == "file" && !head.filename.isNullOrEmpty()) {
+                        filename = goBase(head.filename!!)
+                        object : PartReceiver {
+                            override fun write(buf: ByteArray, off: Int, len: Int) {
+                                val bb = ByteBuffer.wrap(buf, off, len)
+                                while (bb.hasRemaining()) ch.write(bb)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }
+            } catch (_: MultipartException) {
+                throw formError()
+            }
+        }
+        val name = filename ?: throw fileRequired()
+        if (!name.lowercase().endsWith(".zip")) throw ApiException(400, "INVALID_FILE", "zip ファイルのみ対応しています")
+        val result = FileAccess(path).use { imports.importZip(it) }
+        audit.info(this, "import.zip", "imported" to result.imported, "skipped" to result.skipped.size,
+            "images_imported" to result.imagesImported, "images_skipped" to result.imagesSkipped.size)
+        return Responses.json(200, zipResult(result))
+    } finally {
+        Files.deleteIfExists(path)
     }
 }
 

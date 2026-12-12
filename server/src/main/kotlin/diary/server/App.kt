@@ -15,6 +15,8 @@ import diary.framework.web.IpRange
 import diary.framework.web.RequireSession
 import diary.framework.web.SameOrigin
 import diary.framework.web.SessionCookie
+import diary.framework.web.Plugin
+import diary.framework.web.withHeaders
 import diary.lib.security.SessionStore
 import diary.lib.security.SessionLimits
 import diary.framework.web.Sessions
@@ -44,6 +46,7 @@ import diary.server.images.imageRoutes
 import diary.server.transfer.ExportService
 import diary.server.transfer.ImportService
 import diary.server.transfer.TempFiles
+import diary.server.transfer.TransferGate
 import diary.server.transfer.transferRoutes
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
@@ -73,10 +76,22 @@ class Security(
     val https: Boolean,
     /** Set in proxy mode: whose forwarding headers to believe (empty with a Unix domain socket). */
     val trustedProxies: List<IpRange>? = null,
+    /** HSTS for subdomains too (DIARY_HSTS_SUBDOMAINS; ASVS 5.0 3.4.1 at L2). */
+    val hstsSubdomains: Boolean = false,
 ) {
     companion object {
         /** Local mode without a login: the original's behaviour, plus the host and origin checks. */
         fun localWithoutLogin() = Security(null, SessionStore(), listOf("localhost", "127.0.0.1", "[::1]"), https = false)
+    }
+}
+
+/**
+ * API answers hold diary text: no cache keeps them, in the browser or on the way (ASVS 5.0 14.2.2,
+ * 14.3.2). A response that sets its own Cache-Control keeps it.
+ */
+private object NoStoreForApi : Plugin {
+    override fun install(app: diary.framework.web.WebAppBuilder) {
+        app.transform { call, r -> if (call.path.startsWith("/api/")) r.withHeaders(false, "Cache-Control" to "no-store") else r }
     }
 }
 
@@ -87,15 +102,18 @@ private fun needsLogin(call: Call): Boolean {
 }
 
 /** The parts of the API besides entries and images (import and export, M5). */
-class Transfer(val imports: ImportService, val exports: ExportService, val temp: TempFiles, val zipMaxBytes: Long)
+class Transfer(val imports: ImportService, val exports: ExportService, val temp: TempFiles, val zipMaxBytes: Long, val gate: TransferGate = TransferGate())
 
 fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer, security: Security, audit: Audit = Audit(log)): WebApp = webApp(log) {
     errors = ServerErrors()
     // chi answers HEAD on a GET route with 405 (PLAN.md 1.5).
     autoHead = false
     install(RequestId)
-    // HSTS only where HTTPS is guaranteed (PLAN.md S1); a year, this host only.
-    install(SecurityHeaders(extra = if (security.https) listOf("Strict-Transport-Security" to "max-age=31536000") else emptyList()))
+    // HSTS only where HTTPS is guaranteed (PLAN.md S1); a year, this host only unless asked for subdomains.
+    val hsts = "max-age=31536000" + if (security.hstsSubdomains) "; includeSubDomains" else ""
+    install(SecurityHeaders(extra = if (security.https) listOf("Strict-Transport-Security" to hsts) else emptyList()))
+    // API answers hold diary text: no cache keeps them, in the browser or on the way (ASVS 5.0 14.2.2, 14.3.2).
+    install(NoStoreForApi)
     install(AccessLog(log.child("access")))
     install(Health())
     val health: (Call) -> Boolean = { it.path == "/healthz" }
@@ -126,10 +144,10 @@ fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files:
         install(RequireSession(::needsLogin) { AuthErrors.unauthorized().toResponse() })
     }
     routing {
-        authRoutes(security.auth, audit)
+        authRoutes(security.auth, audit, security.sessions)
         entryRoutes(entries, audit)
         imageRoutes(images, files, audit) { entries.exists(it) }
-        transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes, audit)
+        transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes, audit, transfer.gate)
     }
     install(StaticResources(root = "static", excludedPrefixes = listOf("/api/", "/data/")))
 }
@@ -173,6 +191,7 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
             hosts = c.hosts,
             https = c.mode != Mode.LOCAL,
             trustedProxies = if (c.mode == Mode.PROXY) c.trustedProxies else null,
+            hstsSubdomains = c.hstsSubdomains,
         )
     }
     single<WebApp> { buildWebApp(get(), get(), get(), get(), get(), get(), get()) }

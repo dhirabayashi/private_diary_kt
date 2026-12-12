@@ -41,7 +41,20 @@ diary passwd            # 2 回聞かれる。12 文字以上
 diary passwd --db /path/to/diary.db
 ```
 
-変更した後でサーバーを起動し直すと、それまでのログインはすべて切れます。
+12 文字以上で、よく使われるパスワード（漏えいしたパスワードの一覧にあるもの）と、`diary`・`nikki`・`日記` などのアプリの名前を含むものは使えません。
+
+ログインした後は、画面の「設定」からパスワードを変えられます（今のパスワードが要ります。ほかの端末のログインはすべて切れます）。同じ画面で、ログイン中の端末を見て、ほかの端末をログアウトさせることもできます（パスワードを入れ直します）。`diary passwd` は、パスワードを忘れたときに使います。
+
+#### 確認コード（TOTP）
+
+`tls` と `proxy` のモードでは、パスワードに加えて、認証アプリ（Google Authenticator、1Password、iOS の「パスワード」など）の 6 桁の確認コードが要ります。登録するまでサーバーは起動しません。`local` モードでも、登録すればログインで求められます。
+
+```sh
+diary totp              # 鍵を QR コードと文字で表示する。アプリに登録して、表示されたコードを入力する
+diary totp --off        # 外す（認証アプリをなくしたとき。もう一度 diary totp で登録し直す）
+```
+
+どちらもサーバーを止めた状態で行います。端末の時計がずれているとコードが合わないので、時計を合わせておいてください。
 
 ### 動作モード
 
@@ -66,11 +79,12 @@ diary
 ```
 
 - 証明書は PEM（サーバーの証明書が先頭のチェーン。certbot の `fullchain.pem` の形）です。
-- 鍵は暗号化していない PKCS#8 の PEM（`BEGIN PRIVATE KEY`）で、RSA か ECDSA です。ほかの形式なら `openssl pkcs8 -topk8 -nocrypt -in <鍵> -out <新しい鍵>` で変換します。
+- 鍵は暗号化していない PKCS#8 の PEM（`BEGIN PRIVATE KEY`）で、RSA（3072 ビット以上）か ECDSA（P-256 以上）です。それより弱い鍵では起動しません（certbot の既定の ECDSA の鍵はそのまま使えます）。ほかの形式なら `openssl pkcs8 -topk8 -nocrypt -in <鍵> -out <新しい鍵>` で変換します。
 - 鍵のファイルは所有者だけが読める権限（`chmod 600`）にします。そうでなければ起動しません。
 - TLS 1.3 だけを受け付けます。TLS 1.2 も要るときは `DIARY_TLS12=true` にします（AEAD の暗号スイートだけ）。
 - 証明書のファイルが更新されると、1 分以内に読み込み直します（再起動は要りません）。読み込めなかったときは古い証明書を使い続け、ログにエラーを出します。証明書の取得と更新は certbot などで行ってください。
-- `DIARY_HTTP_REDIRECT_PORT` を設定すると、そのポートの HTTP へのアクセスを HTTPS へリダイレクトします。
+- `DIARY_HTTP_REDIRECT_PORT` を設定すると、そのポートの HTTP での画面へのアクセス（GET と HEAD）を HTTPS へリダイレクトします。API（`/api/`）と画像（`/data/`）へのアクセスは、平文で送ってしまったことに気づけるように、リダイレクトせずに断ります。
+- 同じドメインのサブドメインもすべて HTTPS で使っているなら、`DIARY_HSTS_SUBDOMAINS=true` で HSTS に `includeSubDomains` を付けることを勧めます。
 
 #### `proxy` モード
 
@@ -129,6 +143,7 @@ Unix ドメインソケットのファイルは所有者だけが使える権限
 | `DIARY_HOSTS` | `local` ではループバックの名前 | 使うホスト名（カンマ区切り、ポートなし）。ほかの名前へのリクエストは断る |
 | `DIARY_TLS_CERT` / `DIARY_TLS_KEY` | | `tls` モードの証明書と鍵 |
 | `DIARY_TLS12` | `false` | TLS 1.2 も受け付ける |
+| `DIARY_HSTS_SUBDOMAINS` | `false` | HSTS に `includeSubDomains` を付ける（`tls` と `proxy`） |
 | `DIARY_HTTP_REDIRECT_PORT` | なし | HTTPS へリダイレクトする HTTP のポート |
 | `DIARY_SOCKET` | なし | `proxy` モードで待ち受ける Unix ドメインソケット |
 | `DIARY_TRUSTED_PROXIES` | なし | 信頼するプロキシのアドレス（IP か CIDR。カンマ区切り） |
@@ -137,7 +152,13 @@ Unix ドメインソケットのファイルは所有者だけが使える権限
 | `DIARY_ZIP_MAX_BYTES` | 2GB | ZIP のインポートの上限 |
 | `DIARY_ZIP_MAX_ENTRIES` | `100000` | ZIP のエントリ数の上限 |
 
-ログインに 5 回失敗すると、そのアドレスからは 15 分ログインできなくなります。全体で 15 分に 50 回失敗したときも同じです（サーバーを起動し直すと解けます）。
+ログインに 5 回失敗すると、そのアドレスからは 15 分ログインできなくなります。全体で 15 分に 50 回失敗したときも同じです（サーバーを起動し直すと解けます）。確認コードの誤りも、パスワードの誤りと同じく数えます。
+
+ZIP のインポートとエクスポートは、それぞれ同時に 1 件ずつです（処理中に次が来たら「処理しています」と断ります）。
+
+DB のファイルと画像は、所有者だけが読める権限（ファイルは `0600`、ディレクトリは `0700`）で作ります。前のバージョンで作ったものは、次に開いたときに絞ります。
+
+セキュリティの方針（暗号、データの扱い、ログ、依存の更新）と ASVS 5.0 による自己レビューは `docs/ASVS.md` にあります。
 
 ### 監査ログ
 
@@ -152,15 +173,16 @@ jq -c 'select(.logger == "audit")' diary.log   # 監査ログだけを見る
 
 | 出来事（`msg`） | 内容 |
 |---|---|
-| `server.started` / `server.stopped` | 起動と停止。起動時にはモード、ログインの有無、パスワードを設定した日時（`password_set_at`）も出る |
+| `server.started` / `server.stopped` | 起動と停止。起動時にはモード、ログインの有無、パスワードと確認コードを設定した日時（`password_set_at`・`totp_set_at`）も出る |
 | `auth.login` / `auth.login_failed` / `auth.login_locked` / `auth.login_busy` | ログインの成功・失敗・回数の制限による拒否・混雑による拒否 |
 | `auth.logout` | ログアウト |
+| `auth.password_changed` / `auth.sessions_ended` / `auth.reauthentication_failed` | 画面からのパスワードの変更（切れたほかのセッションの数）、セッションの切断、そのときのパスワードの誤り |
 | `request.csrf_failed` / `request.cross_origin` | CSRF トークンの不一致、別のサイトからのリクエストの拒否（メソッドとパス） |
 | `entry.deleted` / `image.deleted` | 記事（一緒に消えた画像の数）と画像の削除 |
 | `import.text` / `import.zip` | インポート（テキストは上書きしたか、ZIP は件数） |
 | `export.zip` / `export.entry` | エクスポート（範囲と件数）と、記事 1 件のダウンロード |
 
-`diary passwd` はサーバーを止めて実行するので、それ自体は記録されません。次の起動の `password_set_at` が変わることで分かります。
+`diary passwd` と `diary totp` はサーバーを止めて実行するので、それ自体は記録されません。次の起動の `password_set_at` と `totp_set_at` が変わることで分かります。
 
 ### SQL シェル
 

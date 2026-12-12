@@ -24,6 +24,7 @@ fun testWebApp(
     temp: TempFiles = TempFiles(createTempDirectory("test-tmp")),
     security: Security = Security.localWithoutLogin(),
     log: Logger = Logger("t", MemoryLogSink()),
+    gate: diary.server.transfer.TransferGate = diary.server.transfer.TransferGate(),
 ): WebApp {
-    return buildWebApp(log, EntryService(store, files, clock), images, files, Transfer(imports, ExportService(store, files, temp, clock), temp, zipMaxBytes), security)
+    return buildWebApp(log, EntryService(store, files, clock), images, files, Transfer(imports, ExportService(store, files, temp, clock), temp, zipMaxBytes, gate), security)
 }

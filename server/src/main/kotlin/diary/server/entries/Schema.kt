@@ -23,11 +23,17 @@ object Images : Table("images") {
     val createdAt = text("created_at")
 }
 
-/** The login password's hash (PLAN.md S1; one user, one row with id 1). New in this version. */
+/**
+ * The login password's hash (PLAN.md S1; one user, one row with id 1), and the TOTP secret (Base32,
+ * ASVS 5.0 6.3.3) with the last time step a code was used for (6.5.1). New in this version.
+ */
 object Credentials : Table("credentials") {
     val id = long("id").primaryKey()
     val passwordHash = text("password_hash")
     val updatedAt = text("updated_at")
+    val totpSecret = text("totp_secret").nullable()
+    val totpLastStep = long("totp_last_step").nullable()
+    val totpUpdatedAt = text("totp_updated_at").nullable()
 }
 
 val TABLES = listOf(Entries, Images, Credentials)
@@ -67,6 +73,14 @@ val MIGRATIONS = listOf(
             password_hash TEXT    NOT NULL,
             updated_at    TEXT    NOT NULL
         );
+        """.trimIndent(),
+    ),
+    Migration(
+        3, "TOTP",
+        """
+        ALTER TABLE credentials ADD COLUMN totp_secret TEXT;
+        ALTER TABLE credentials ADD COLUMN totp_last_step INTEGER;
+        ALTER TABLE credentials ADD COLUMN totp_updated_at TEXT;
         """.trimIndent(),
     ),
 )

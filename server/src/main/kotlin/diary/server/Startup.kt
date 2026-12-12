@@ -51,7 +51,10 @@ object Startup {
             val km = ReloadingKeyManager(identity)
             val tls = TlsContexts.server(km, allowTls12 = config.tls12)
             val redirect = if (config.httpRedirectPort == 0) null else
-                HttpServerConfig(InetSocketAddress(config.bindAddress, config.httpRedirectPort)) to HttpsRedirect(config.hosts, config.port)
+                HttpServerConfig(InetSocketAddress(config.bindAddress, config.httpRedirectPort)) to HttpsRedirect(config.hosts, config.port) { r ->
+                    // Pages only: API calls and images in plain text are refused (ASVS 5.0 4.1.2).
+                    (r.method == "GET" || r.method == "HEAD") && !r.path.startsWith("/api/") && !r.path.startsWith("/data/")
+                }
             Listeners(
                 HttpServerConfig(InetSocketAddress(config.bindAddress, config.port), tls = tls),
                 redirect,

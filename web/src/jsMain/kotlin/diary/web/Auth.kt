@@ -45,11 +45,23 @@ class AuthState {
         if (s.authenticated) { expired.set(false); entered.set(true) }
     }
 
+    /**
+     * After a logout, until [refresh] has asked the server again: whether a TOTP code is needed is
+     * kept from before, so the login form still asks for it.
+     */
     fun loggedOut() {
-        status.set(AuthStatus(authRequired = true, authenticated = false, csrfToken = null))
+        status.set(AuthStatus(authRequired = true, authenticated = false, csrfToken = null, totpRequired = status.peek()?.totpRequired == true))
         entered.set(false)
         expired.set(false)
     }
+}
+
+/**
+ * Asks the server again what a login needs, before a login form is used: TOTP may have been set up
+ * (`diary totp`, with the server restarted) since the page was loaded. A failure keeps what is known.
+ */
+fun AuthState.refresh(api: AuthApi) {
+    api.session().onDone { r -> r.onSuccess { update(it) } }
 }
 
 val AUTH = ContextKey<AuthState>("auth")
@@ -69,7 +81,11 @@ class AuthHttp(private val inner: HttpClient, private val state: AuthState) : Ht
             request
         }
         return inner.send(req).map { r ->
-            if (r.status == 401 && !request.url.startsWith("/api/auth/") && state.entered.peek()) state.expired.set(true)
+            // Under /api/auth/ a 401 is often a wrong password (login, password change, ending sessions);
+            // only UNAUTHORIZED there means the session is gone, as the settings page sees it.
+            if (r.status == 401 && state.entered.peek() &&
+                (!request.url.startsWith("/api/auth/") || apiError(r).code == "UNAUTHORIZED")
+            ) state.expired.set(true)
             r
         }
     }
@@ -84,8 +100,11 @@ class AuthApi(private val http: HttpClient) {
         status.decode(JsonParser.parse(r.body), diary.lib.json.JsonDecodeOptions.GO)
     }
 
-    fun login(password: String): Task<AuthStatus> {
-        val body = JsonWriter().beginObject().name("password").value(password).endObject().toString()
+    /** [code]: the TOTP code, when the server asks for one (ASVS 5.0 6.3.3). */
+    fun login(password: String, code: String? = null): Task<AuthStatus> {
+        val w = JsonWriter().beginObject().name("password").value(password)
+        if (code != null) w.name("code").value(code)
+        val body = w.endObject().toString()
         return http.send(HttpRequest("POST", "/api/auth/login", body, listOf("Content-Type" to "application/json"))).map { r ->
             if (r.status != 200) throw apiError(r)
             status.decode(JsonParser.parse(r.body), diary.lib.json.JsonDecodeOptions.GO)
@@ -95,19 +114,51 @@ class AuthApi(private val http: HttpClient) {
     fun logout(): Task<Unit> = http.send(HttpRequest("POST", "/api/auth/logout")).map { r ->
         if (r.status != 204 && r.status != 401) throw apiError(r)
     }
+
+    private fun json(body: JsonWriter.() -> Unit) = JsonWriter().beginObject().apply(body).endObject().toString()
+
+    /** Changes the password; the session goes on under a new ID, so the answer has a new token. */
+    fun changePassword(current: String, new: String): Task<AuthStatus> {
+        val body = json { name("current").value(current).name("new").value(new) }
+        return http.send(HttpRequest("POST", "/api/auth/password", body, listOf("Content-Type" to "application/json"))).map { r ->
+            if (r.status != 200) throw apiError(r)
+            status.decode(JsonParser.parse(r.body), diary.lib.json.JsonDecodeOptions.GO)
+        }
+    }
+
+    private val sessionList = ApiCodecs.data(ApiCodecs.SESSIONS)
+
+    fun sessions(): Task<List<diary.shared.SessionInfo>> = http.send(HttpRequest("GET", "/api/auth/sessions")).map { r ->
+        if (r.status != 200) throw apiError(r)
+        sessionList.decode(JsonParser.parse(r.body), diary.lib.json.JsonDecodeOptions.GO)
+    }
+
+    /** Ends the session named [handle], or all the others when null; returns how many ended. */
+    fun endSessions(password: String, handle: String?): Task<Long> {
+        val body = json { name("password").value(password); if (handle != null) name("handle").value(handle) }
+        return http.send(HttpRequest("POST", "/api/auth/sessions/end", body, listOf("Content-Type" to "application/json"))).map { r ->
+            if (r.status != 200) throw apiError(r)
+            (((JsonParser.parse(r.body) as diary.lib.json.JsonObject)["data"] as diary.lib.json.JsonObject)["ended"] as diary.lib.json.JsonNumber).toLongOrNull() ?: 0
+        }
+    }
 }
 
 /** The login form: on a page of its own, or in the dialog over an expired session. */
 private fun Ui.loginForm(api: AuthApi, state: AuthState) {
     val password = signal("")
+    val code = signal("")
     val error = signal<String?>(null)
     val busy = signal(false)
+    // Read when used: the state may be asked again while the form is shown (AuthState.refresh).
+    val needsCode = { state.status.peek()?.totpRequired == true }
     form({
-        if (busy.peek() || password.peek().isEmpty()) return@form
+        if (busy.peek() || password.peek().isEmpty() || (needsCode() && code.peek().isEmpty())) return@form
         busy.set(true)
         error.set(null)
-        api.login(password.peek()).onDone { r ->
+        api.login(password.peek(), if (needsCode()) code.peek().trim() else null).onDone { r ->
             busy.set(false)
+            // A code works once: a new one is needed for the next try either way.
+            code.set("")
             r.onSuccess { password.set(""); state.update(it) }
             r.onFailure { e -> error.set((e as? ApiError)?.message ?: "サーバーに接続できませんでした") }
         }
@@ -115,6 +166,12 @@ private fun Ui.loginForm(api: AuthApi, state: AuthState) {
         label(attr("for", "password"), cls("label")) { text("パスワード") }
         input(attr("id", "password"), attr("type", "password"), attr("autocomplete", "current-password"), attr("required", ""),
             cls("input"), prop("value") { password() }, on("input") { e -> password.set(e.targetValue ?: "") })
+        show({ state.status()?.totpRequired == true }) {
+            label(attr("for", "code"), cls("label")) { text("確認コード（認証アプリの6桁）") }
+            input(attr("id", "code"), attr("type", "text"), attr("inputmode", "numeric"), attr("autocomplete", "one-time-code"),
+                attr("pattern", "[0-9]{6}"), attr("maxlength", "6"), attr("required", ""),
+                cls("input"), prop("value") { code() }, on("input") { e -> code.set(e.targetValue ?: "") })
+        }
         show({ error() != null }) { p(cls("notice", "notice-error"), attr("role", "alert")) { text { error() ?: "" } } }
         el("button", attr("type", "submit"), cls("btn", "btn-primary"), prop("disabled") { busy() }) { text { if (busy()) "確認中..." else "ログイン" } }
     }
@@ -135,6 +192,7 @@ fun Ui.loginDialog(api: AuthApi, state: AuthState) {
         div(cls("dialog"), attr("role", "dialog"), attr("aria-modal", "true"), attr("aria-labelledby", "login-title")) {
             el("h2", attr("id", "login-title"), cls("dialog-title")) { text("もう一度ログインしてください") }
             p(cls("dialog-text")) { text("一定時間操作がなかったため、ログインが切れました。書きかけの内容は残っています。") }
+            state.refresh(api)
             loginForm(api, state)
         }
     }

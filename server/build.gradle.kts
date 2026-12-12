@@ -19,6 +19,8 @@ dependencies {
     implementation(project(":lib:zip"))
     implementation(project(":lib:security"))
     testImplementation(project(":lib:fuzz"))
+    // Reads back the QR codes of `diary totp` in tests (a test-only dependency, PLAN.md 0.1).
+    testImplementation("com.google.zxing:core:3.5.3")
 }
 
 nativeApp {

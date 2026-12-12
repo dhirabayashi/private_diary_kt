@@ -1,6 +1,7 @@
 package diary.server.images
 
 import diary.lib.fs.Durability
+import diary.lib.fs.OwnerOnly
 import diary.lib.image.ImageFormat
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -20,11 +21,20 @@ import java.security.SecureRandom
 class ImageStore(private val dir: Path) {
     private val random = SecureRandom()
 
+    /** The directory, only its owner may enter (the diary's photos); an older looser one is tightened. */
     private fun ensureDir() {
         if (!Files.isDirectory(dir)) {
-            Files.createDirectories(dir)
-            dir.parent?.let { Durability.syncDirectory(it) }
+            val parent = dir.toAbsolutePath().parent
+            Files.createDirectories(parent)
+            try {
+                Files.createDirectory(dir, *OwnerOnly.directoryIn(parent))
+                Durability.syncDirectory(parent)
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                // Another save made it at the same moment; a file in its place is still an error.
+                if (!Files.isDirectory(dir)) throw java.nio.file.NotDirectoryException(dir.toString())
+            }
         }
+        OwnerOnly.tighten(dir)
     }
 
     /** A version 4 UUID from [SecureRandom] (the JDK's crypto primitives are allowed, PLAN.md 5.1). */
@@ -43,7 +53,7 @@ class ImageStore(private val dir: Path) {
         val name = uuid() + extension
         val tmp = dir.resolve(".$name.tmp")
         try {
-            FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { ch ->
+            FileChannel.open(tmp, setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), *OwnerOnly.fileIn(dir)).use { ch ->
                 val buf = ByteBuffer.wrap(bytes)
                 while (buf.hasRemaining()) ch.write(buf)
                 Durability.syncFile(ch)

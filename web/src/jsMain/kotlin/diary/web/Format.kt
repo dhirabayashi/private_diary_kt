@@ -9,6 +9,12 @@ fun formatDate(date: String): String {
     return "${parts[0]}年${parts[1]}月${parts[2]}日"
 }
 
+/** `2024-03-15T10:00:00+09:00` → `2024年03月15日 10:00` (the server writes times in JST). */
+fun formatDateTime(time: String): String {
+    if (time.length < 16 || time[10] != 'T') return time
+    return formatDate(time.substring(0, 10)) + " " + time.substring(11, 16)
+}
+
 /** Today in Japan (`yyyy-MM-dd`), from epoch milliseconds. */
 fun todayJst(epochMillis: Long): String =
     CivilDate.ofEpochDay(Math.floorDiv(epochMillis / 1000 + 9 * 3600, 86_400L)).toIsoString()

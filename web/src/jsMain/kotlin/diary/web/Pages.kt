@@ -66,6 +66,7 @@ fun Ui.diaryApp(http: diary.framework.ui.HttpClient) {
                 Route("/search") { searchPage(api) },
                 Route("/import") { importPage(api) },
                 Route("/export") { exportPage() },
+                Route("/settings") { settingsPage(authApi) },
                 Route("/:date") { params -> detailPage(api, params.getValue("date")) },
                 Route("/:date/edit") { params -> editPage(api, params.getValue("date")) },
             ),

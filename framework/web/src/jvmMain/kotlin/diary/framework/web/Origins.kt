@@ -213,15 +213,24 @@ class SameOrigin(
 }
 
 /**
- * The plain-HTTP side of a TLS server (PLAN.md 2.4): every request is sent to the same path over
- * HTTPS on [httpsPort]. Only [allowedHosts] are redirected to, so this is no open redirect.
+ * The plain-HTTP side of a TLS server (PLAN.md 2.4): a request for a page is sent to the same path
+ * over HTTPS on [httpsPort]. Only [allowedHosts] are redirected to, so this is no open redirect.
+ *
+ * Only what [redirects] picks (by default GET and HEAD) is redirected; anything else is refused, so
+ * that a client sending API calls in plain text notices instead of being quietly moved to HTTPS
+ * (ASVS 5.0 4.1.2): what it sent has already crossed the network unencrypted.
  */
-class HttpsRedirect(allowedHosts: Collection<String>, private val httpsPort: Int) : diary.lib.http.HttpHandler {
+class HttpsRedirect(
+    allowedHosts: Collection<String>,
+    private val httpsPort: Int,
+    private val redirects: (diary.lib.http.HttpRequest) -> Boolean = { it.method == "GET" || it.method == "HEAD" },
+) : diary.lib.http.HttpHandler {
     private val hosts = allowedHosts.map { SameOrigin.normalizeHost(it) }.toSet()
 
     override fun handle(request: diary.lib.http.HttpRequest): HttpResponse {
         val name = request.headers["Host"]?.let { SameOrigin.hostName(it) }
         if (name == null || name !in hosts) return HttpResponse.text(400, "400 Bad Request", close = true)
+        if (!redirects(request)) return HttpResponse.text(400, "400 Bad Request: use HTTPS", close = true)
         val port = if (httpsPort == 443) "" else ":$httpsPort"
         val target = "https://$name$port" + request.path + (request.query?.let { "?$it" } ?: "")
         return HttpResponse(308, diary.lib.http.Headers.of("Location" to target), closeConnection = true)

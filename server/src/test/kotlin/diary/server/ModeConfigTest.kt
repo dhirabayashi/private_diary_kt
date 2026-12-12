@@ -37,6 +37,7 @@ class ModeConfigTest {
         config("DIARY_BIND" to "::1", "DIARY_AUTH" to "off")
         assertTrue("DIARY_TLS_CERT is not used in local mode" in errors("DIARY_TLS_CERT" to "c.pem"))
         assertTrue("DIARY_TRUSTED_PROXIES is not used" in errors("DIARY_TRUSTED_PROXIES" to "127.0.0.1"))
+        assertTrue("DIARY_HSTS_SUBDOMAINS is not used" in errors("DIARY_HSTS_SUBDOMAINS" to "true"), "no HSTS over plain HTTP")
     }
 
     @Test
@@ -78,6 +79,11 @@ class ModeConfigTest {
                 return code to (out.toString(Charsets.UTF_8) + err.toString(Charsets.UTF_8))
             }
             assertEquals(1 to "エラー: パスワードは12文字以上にしてください\n", run("short\n"))
+            // ASVS 5.0 6.2.4, 6.2.12: on the common and breached list, in any case.
+            assertEquals(1 to "エラー: よく使われるパスワード（漏えいしたパスワードの一覧にあるもの）は使えません\n", run("PasswordPassword\n"))
+            // ASVS 5.0 6.2.11: the app's own names.
+            assertEquals(1 to "エラー: パスワードに「diary」を含めないでください（このアプリの名前で、推測されやすい語です）\n", run("my Diary is private\n"))
+            assertEquals(1, run("わたしの日記のパスワード\n").first)
             assertEquals(0, run("a long enough password\r\n").first)
             val answers = ArrayDeque(listOf("another password!", "another passw0rd!"))
             assertEquals(1 to "エラー: 入力が一致しません\n", run("", { answers.removeFirst().toCharArray() }))

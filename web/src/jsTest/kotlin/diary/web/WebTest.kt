@@ -46,19 +46,51 @@ class FakeServer {
     var authRequired = false
     var loggedIn = false
     val tokensSent = ArrayList<String?>()
+    var password = "correct password"
+    var totp = false
+    val codesSent = ArrayList<String?>()
+    var token = "tok"
+    val sessions = mutableListOf(
+        diary.shared.SessionInfo("mine", "2024-03-01T09:00:00+09:00", "2024-03-01T10:00:00+09:00", "192.0.2.1", true),
+        diary.shared.SessionInfo("phone", "2024-02-28T21:00:00+09:00", "2024-02-29T08:30:00+09:00", "198.51.100.7", false),
+    )
 
     private fun status() = 200 to ApiCodecs.data(ApiCodecs.AUTH_STATUS).encodeToString(
-        diary.shared.AuthStatus(authRequired, !authRequired || loggedIn, if (authRequired && loggedIn) "tok" else null))
+        diary.shared.AuthStatus(authRequired, !authRequired || loggedIn, if (authRequired && loggedIn) token else null, totpRequired = authRequired && totp))
 
     fun handle(r: HttpRequest): Pair<Int, String> {
         val path = r.url.substringBefore('?')
         if (path == "/api/auth/session") return status()
         if (path == "/api/auth/login") {
-            if ("\"password\":\"correct password\"" !in r.body!!) return err(401, "INVALID_PASSWORD", "パスワードが正しくありません")
+            if (totp) {
+                val code = Regex("\"code\":\"([^\"]*)\"").find(r.body!!)?.groupValues?.get(1)
+                codesSent += code
+                if ("\"password\":\"$password\"" !in r.body!! || code != "123456") return err(401, "INVALID_PASSWORD", "パスワードまたは確認コードが正しくありません")
+            }
+            if ("\"password\":\"$password\"" !in r.body!!) return err(401, "INVALID_PASSWORD", "パスワードが正しくありません")
             loggedIn = true
             return status()
         }
-        if (path == "/api/auth/logout") { loggedIn = false; return 204 to "" }
+        if (path == "/api/auth/logout") { tokensSent += r.headers.firstOrNull { it.first == "X-CSRF-Token" }?.second; loggedIn = false; return 204 to "" }
+        if (path in listOf("/api/auth/password", "/api/auth/sessions", "/api/auth/sessions/end") && authRequired && !loggedIn) {
+            return err(401, "UNAUTHORIZED", "ログインしてください")
+        }
+        if (path == "/api/auth/password") {
+            tokensSent += r.headers.firstOrNull { it.first == "X-CSRF-Token" }?.second
+            if ("\"current\":\"$password\"" !in r.body!!) return err(401, "INVALID_PASSWORD", "パスワードが正しくありません")
+            password = Regex("\"new\":\"([^\"]*)\"").find(r.body!!)!!.groupValues[1]
+            token = "tok2"
+            sessions.retainAll { it.current }
+            return status()
+        }
+        if (path == "/api/auth/sessions") return 200 to ApiCodecs.data(ApiCodecs.SESSIONS).encodeToString(sessions.toList())
+        if (path == "/api/auth/sessions/end") {
+            if ("\"password\":\"$password\"" !in r.body!!) return err(401, "INVALID_PASSWORD", "パスワードが正しくありません")
+            val handle = Regex("\"handle\":\"([^\"]*)\"").find(r.body!!)?.groupValues?.get(1)
+            val before = sessions.size
+            sessions.removeAll { !it.current && (handle == null || it.handle == handle) }
+            return 200 to """{"data":{"ended":${before - sessions.size}}}"""
+        }
         if (authRequired && !loggedIn) return err(401, "UNAUTHORIZED", "ログインしてください")
         if (r.method != "GET") tokensSent += r.headers.firstOrNull { it.first == "X-CSRF-Token" }?.second
         val query = diary.framework.ui.Location.parse(r.url)
@@ -544,9 +576,151 @@ class WebTest {
     }
 
     @Test
+    fun withTotpTheLoginAsksForTheCode() {
+        server.authRequired = true
+        server.totp = true
+        server.add("2024-03-10", "秘密の日記")
+        val t = app("/2024-03-10")
+        val code = t.first("#code")
+        assertEquals("one-time-code", code.attributes["autocomplete"])
+        assertEquals("numeric", code.attributes["inputmode"])
+        t.type(t.first("#password"), "correct password")
+        t.type(code, "654321")
+        t.submit(t.first("form.login-form"))
+        assertTrue(t.text.contains("パスワードまたは確認コードが正しくありません"))
+        assertEquals("", t.first("#code").properties["value"], "a used code is cleared")
+        t.type(t.first("#code"), " 123456 ")
+        t.submit(t.first("form.login-form"))
+        assertEquals(listOf<String?>("654321", "123456"), server.codesSent)
+        assertTrue(t.text.contains("秘密の日記"))
+    }
+
+    @Test
+    fun withTotpTheCodeIsAskedAgainAfterALogout() {
+        server.authRequired = true
+        server.totp = true
+        server.loggedIn = true
+        server.add("2024-03-10", "秘密の日記")
+        val t = app("/")
+        t.click(t.byText("ログアウト", "button"))
+        assertTrue(t.find("form.login-form").isNotEmpty())
+        t.type(t.first("#password"), "correct password")
+        t.type(t.first("#code"), "123456")
+        t.submit(t.first("form.login-form"))
+        assertEquals(listOf<String?>("123456"), server.codesSent)
+        assertTrue(t.text.contains("秘密の日記"))
+    }
+
+    @Test
+    fun theExpiryDialogAsksForACodeSetUpSinceThePageWasLoaded() {
+        server.authRequired = true
+        server.loggedIn = true
+        server.add("2024-03-10", "本文")
+        val t = app("/2024-03-10/edit")
+        // `diary totp` and a restart while the page stays open: the session is gone, a code is needed.
+        server.totp = true
+        server.loggedIn = false
+        t.type(t.first("#body"), "本文と続き")
+        t.timers.advance(30_000)
+        assertTrue(t.find(".overlay").isNotEmpty())
+        t.type(t.first("#password"), "correct password")
+        t.type(t.first("#code"), "123456")
+        t.submit(t.first("form.login-form"))
+        assertTrue(t.find(".overlay").isEmpty())
+        assertEquals("本文と続き", t.first("#body").properties["value"])
+    }
+
+    @Test
+    fun withoutTotpThereIsNoCodeField() {
+        server.authRequired = true
+        val t = app("/")
+        assertTrue(t.find("#code").isEmpty())
+    }
+
+    @Test
+    fun thePasswordIsChangedWithTheCurrentOne() {
+        server.authRequired = true
+        server.loggedIn = true
+        val t = app("/settings")
+        assertTrue(t.text.contains("パスワードの変更"))
+        t.type(t.first("#current-password"), "correct password")
+        t.type(t.first("#new-password"), "a new long password")
+        t.type(t.first("#new-password-again"), "a new long passwordX")
+        t.submit(t.first("form.password-form"))
+        assertTrue(t.text.contains("新しいパスワードが一致しません"))
+        assertEquals("correct password", server.password, "nothing was sent")
+        t.type(t.first("#current-password"), "wrong")
+        t.type(t.first("#new-password-again"), "a new long password")
+        t.submit(t.first("form.password-form"))
+        assertTrue(t.text.contains("パスワードが正しくありません"))
+        t.type(t.first("#current-password"), "correct password")
+        t.submit(t.first("form.password-form"))
+        assertEquals("a new long password", server.password)
+        assertTrue(t.toasts().contains("パスワードを変更しました"))
+        assertEquals("", t.first("#current-password").properties["value"], "the fields are cleared")
+        t.click(t.byText("ログアウト", "button"))
+        assertEquals("tok2", server.tokensSent.last(), "the new session's token is used from now on")
+    }
+
+    @Test
+    fun otherSessionsAreEndedWithThePasswordAgain() {
+        server.authRequired = true
+        server.loggedIn = true
+        val t = app("/settings")
+        assertEquals(2, t.find(".session").size)
+        assertTrue(t.text.contains("198.51.100.7") && t.text.contains("この端末"))
+        assertTrue(t.text.contains("2024年02月28日 21:00"))
+        assertEquals(1, t.find(".end-session").size, "this session is ended by logging out, not here")
+        t.click(t.first(".end-session"))
+        assertTrue(t.text.contains("パスワードを入力してください"))
+        t.type(t.first("#session-password"), "wrong")
+        t.click(t.first(".end-session"))
+        assertTrue(t.text.contains("パスワードが正しくありません"))
+        assertEquals(2, server.sessions.size)
+        t.type(t.first("#session-password"), "correct password")
+        t.click(t.first(".end-session"))
+        assertEquals(1, server.sessions.size)
+        assertEquals(1, t.find(".session").size, "the list is read again")
+        assertTrue(t.toasts().contains("1件のログインを終了しました"))
+    }
+
+    @Test
+    fun anExpiredSessionOnTheSettingsPageAsksForTheLogin() {
+        server.authRequired = true
+        server.loggedIn = true
+        val t = app("/settings")
+        server.loggedIn = false // the session ran out on the server
+        t.type(t.first("#current-password"), "correct password")
+        t.type(t.first("#new-password"), "a new long password")
+        t.type(t.first("#new-password-again"), "a new long password")
+        t.submit(t.first("form.password-form"))
+        assertTrue(t.find(".overlay").isNotEmpty(), "a login dialog over the page")
+        assertEquals("correct password", server.password)
+    }
+
+    @Test
+    fun aWrongPasswordOnTheSettingsPageIsNoExpiry() {
+        server.authRequired = true
+        server.loggedIn = true
+        val t = app("/settings")
+        t.type(t.first("#session-password"), "wrong")
+        t.click(t.first(".end-session"))
+        assertTrue(t.text.contains("パスワードが正しくありません"))
+        assertTrue(t.find(".overlay").isEmpty(), "still logged in")
+    }
+
+    @Test
+    fun withoutALoginTheSettingsPageSaysThereAreNone() {
+        val t = app("/settings")
+        assertTrue(t.text.contains("ログインなしで動かしているので、設定はありません"))
+        assertTrue(t.find("form.password-form").isEmpty() && t.find(".session").isEmpty())
+    }
+
+    @Test
     fun withoutALoginThereIsNoLogoutButton() {
         val t = app("/")
         assertTrue(t.find(".logout").isEmpty())
+        assertTrue(t.find("a").none { it.text.trim() == "設定" }, "and no settings")
         assertTrue(t.find("form.login-form").isEmpty())
     }
 }
