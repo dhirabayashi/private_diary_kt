@@ -26,11 +26,11 @@ class AuthApiTest {
     private val clock = FakeClock()
     private val store = openDataStore(Database.inMemory(), clock)
     private val log = MemoryLogSink()
-    private val auth = AuthService(store, Logger("auth", log), clock, iterations = 1000).also { it.setPassword(PASSWORD.toCharArray()) }
+    private val auth = AuthService(store, clock, iterations = 1000).also { it.setPassword(PASSWORD.toCharArray()) }
 
     private fun client(https: Boolean = false, proxies: List<String>? = null, remote: String = "test"): TestClient {
         val security = Security(auth, SessionStore(clock = clock), listOf("localhost", "diary.example"), https, proxies?.map { IpRange.parse(it)!! })
-        return TestClient(testWebApp(store, clock, security = security), remoteAddress = remote)
+        return TestClient(testWebApp(store, clock, security = security, log = Logger("t", log)), remoteAddress = remote)
     }
 
     private fun TestClient.login(password: String = PASSWORD, vararg headers: Pair<String, String>) =
@@ -110,7 +110,7 @@ class AuthApiTest {
         val locked = c.login()
         assertEquals(429 to "TOO_MANY_ATTEMPTS", locked.status to locked.code(), "even the right password waits")
         assertEquals("900", locked.header("Retry-After"))
-        assertTrue(log.lines.any { "login failed" in it && "\"client\":\"test\"" in it })
+        assertTrue(log.lines.any { "\"msg\":\"auth.login_failed\"" in it && "\"client\":\"test\"" in it })
         assertFalse(log.lines.any { PASSWORD in it || "wrong" in it }, "passwords never reach the log")
         clock.now += 15.minutes
         assertEquals(200, c.login().status)
@@ -152,7 +152,7 @@ class AuthApiTest {
         assertEquals(429, proxy.login(PASSWORD, *from("198.51.100.7")).status)
         val other = proxy.login(PASSWORD, *from("203.0.113.5"), "Origin" to "https://diary.example")
         assertEquals(200, other.status, "another client behind the same proxy is not locked out")
-        assertTrue(log.lines.any { "login failed" in it && "198.51.100.7" in it })
+        assertTrue(log.lines.any { "\"msg\":\"auth.login_failed\"" in it && "198.51.100.7" in it })
     }
 
     @Test
@@ -165,11 +165,14 @@ class AuthApiTest {
 
     @Test
     fun aStrongerWorkFactorIsAppliedAtTheNextLogin() {
-        val weak = AuthService(store, Logger("auth", log), clock, iterations = 500)
+        val weak = AuthService(store, clock, iterations = 500)
         weak.setPassword(PASSWORD.toCharArray())
+        val setAt = auth.passwordSetAt()
+        clock.now += 1.minutes
         assertTrue(auth.storedHash()!!.startsWith("pbkdf2-sha256$500$"))
         assertEquals(AuthService.Result.Ok, auth.login(PASSWORD.toCharArray(), "x"))
         assertTrue(auth.storedHash()!!.startsWith("pbkdf2-sha256$1000$"))
+        assertEquals(setAt, auth.passwordSetAt(), "a new work factor is not a new password")
     }
 
     private companion object {

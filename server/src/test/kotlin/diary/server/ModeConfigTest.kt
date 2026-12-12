@@ -82,7 +82,7 @@ class ModeConfigTest {
             val answers = ArrayDeque(listOf("another password!", "another passw0rd!"))
             assertEquals(1 to "エラー: 入力が一致しません\n", run("", { answers.removeFirst().toCharArray() }))
             Database.open(db).use { d ->
-                val auth = AuthService(openDataStore(d, kotlin.time.Clock.System), diary.lib.log.Logger("t", diary.lib.log.MemoryLogSink()))
+                val auth = AuthService(openDataStore(d, kotlin.time.Clock.System))
                 val hash = auth.storedHash()!!
                 assertTrue(hash.startsWith("pbkdf2-sha256$${PasswordHash.ITERATIONS}$"))
                 assertTrue(PasswordHash.verify("a long enough password".toCharArray(), hash))

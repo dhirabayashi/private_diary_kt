@@ -5,7 +5,6 @@ import diary.framework.data.eq
 import diary.framework.data.select
 import diary.lib.security.FailureLimiter
 import diary.lib.security.PasswordHash
-import diary.lib.log.Logger
 import diary.lib.time.DateTime
 import diary.server.entries.Credentials
 import java.util.concurrent.Semaphore
@@ -40,7 +39,6 @@ object PasswordPolicy {
  */
 class AuthService(
     private val store: DataStore,
-    private val log: Logger,
     private val clock: Clock = Clock.System,
     private val iterations: Int = PasswordHash.ITERATIONS,
     perClientFailures: Int = 5,
@@ -56,8 +54,12 @@ class AuthService(
     sealed interface Result {
         data object Ok : Result
         data object Wrong : Result
-        class TooMany(val retryAfter: Duration) : Result
+        /** Locked out after too many failures, or ([busy]) too many password checks running already. */
+        class TooMany(val retryAfter: Duration, val busy: Boolean = false) : Result
     }
+
+    /** When the password was last set (RFC 3339), or null when there is none. */
+    fun passwordSetAt(): String? = store.read { first(Credentials.select(Credentials.updatedAt).where(Credentials.id eq 1L)) { it[Credentials.updatedAt] } }
 
     fun storedHash(): String? = store.read { first(Credentials.select(Credentials.passwordHash).where(Credentials.id eq 1L)) { it[Credentials.passwordHash] } }
 
@@ -72,13 +74,16 @@ class AuthService(
         }
     }
 
+    /** The same password with today's iteration count: not a change, so [passwordSetAt] stays. */
+    private fun rehash(password: CharArray) {
+        val hash = PasswordHash.hash(password, iterations)
+        store.transaction { update(Credentials, Credentials.id eq 1L) { it[Credentials.passwordHash] = hash } }
+    }
+
     fun login(password: CharArray, client: String): Result {
         val wait = listOfNotNull(perClient.retryAfter(client), global.retryAfter(GLOBAL)).maxOrNull()
-        if (wait != null) {
-            log.warn("login refused: too many failures", "client" to client)
-            return Result.TooMany(wait)
-        }
-        if (!hashing.tryAcquire(5, TimeUnit.SECONDS)) return Result.TooMany(1.seconds)
+        if (wait != null) return Result.TooMany(wait)
+        if (!hashing.tryAcquire(5, TimeUnit.SECONDS)) return Result.TooMany(1.seconds, busy = true)
         val ok = try {
             val hash = storedHash()
             hash != null && PasswordHash.verify(password, hash)
@@ -88,12 +93,10 @@ class AuthService(
         if (!ok) {
             perClient.failure(client)
             global.failure(GLOBAL)
-            log.warn("login failed", "client" to client)
             return Result.Wrong
         }
         perClient.success(client)
-        log.info("login", "client" to client)
-        storedHash()?.let { if (PasswordHash.needsRehash(it, iterations)) setPassword(password) }
+        storedHash()?.let { if (PasswordHash.needsRehash(it, iterations)) rehash(password) }
         return Result.Ok
     }
 

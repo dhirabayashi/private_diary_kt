@@ -108,9 +108,9 @@ class EntryService(private val store: DataStore, private val files: ImageStore, 
     /**
      * Deletes the entry; its image rows go with it (ON DELETE CASCADE), then their files. The original
      * removed the files first; removing the rows first means a failure or crash in between leaves only
-     * unreferenced files, never an entry whose images are gone.
+     * unreferenced files, never an entry whose images are gone. Returns how many images went with it.
      */
-    fun delete(date: String) {
+    fun delete(date: String): Int {
         val names = store.transaction {
             val e = findByDate(date) ?: throw ApiErrors.notFound()
             val names = list(Images.select(Images.filename).where(Images.entryId eq e.id)) { it[Images.filename] }
@@ -118,6 +118,7 @@ class EntryService(private val store: DataStore, private val files: ImageStore, 
             names
         }
         for (n in names) files.delete(n)
+        return names.size
     }
 
     /** Whether an entry exists for [date] (the image upload checks this first, as the original did). */

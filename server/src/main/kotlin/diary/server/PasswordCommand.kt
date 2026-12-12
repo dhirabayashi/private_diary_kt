@@ -7,8 +7,6 @@ import diary.lib.db.Database
 import diary.lib.db.DbException
 import diary.lib.db.DbLockedException
 import diary.lib.db.open
-import diary.lib.log.LogSink
-import diary.lib.log.Logger
 import diary.server.auth.AuthService
 import diary.server.auth.PasswordPolicy
 import java.io.InputStream
@@ -53,7 +51,7 @@ class PasswordCommand(
                 return 1
             }
             db.use {
-                AuthService(openDataStore(it, clock), Logger("diary", object : LogSink { override fun write(line: String) {} }), clock).setPassword(password)
+                AuthService(openDataStore(it, clock), clock).setPassword(password)
             }
             say("パスワードを設定しました（$dbPath）")
             return 0

@@ -14,6 +14,7 @@ import diary.framework.web.session
 import diary.framework.web.startSession
 import diary.framework.web.withHeaders
 import diary.lib.http.HttpResponse
+import diary.server.Audit
 import diary.shared.ApiCodecs
 import diary.shared.AuthStatus
 
@@ -50,7 +51,7 @@ private fun Call.status(required: Boolean): HttpResponse {
  * `/api/auth` (PLAN.md S1): the session's state, login and logout. Without [auth] (local mode with
  * DIARY_AUTH=off) only the state exists, and it says that no login is needed.
  */
-fun RouteBuilder.authRoutes(auth: AuthService?) {
+fun RouteBuilder.authRoutes(auth: AuthService?, audit: Audit) {
     route("/api/auth") {
         get("/session") { status(auth != null) }
         if (auth == null) return@route
@@ -64,16 +65,22 @@ fun RouteBuilder.authRoutes(auth: AuthService?) {
             when (val r = auth.login(password, clientAddress)) {
                 AuthService.Result.Ok -> {
                     startSession()
+                    audit.info(this, "auth.login")
                     status(true)
                 }
-                AuthService.Result.Wrong -> throw AuthErrors.wrongPassword()
+                AuthService.Result.Wrong -> {
+                    audit.warn(this, "auth.login_failed")
+                    throw AuthErrors.wrongPassword()
+                }
                 is AuthService.Result.TooMany -> {
+                    audit.warn(this, if (r.busy) "auth.login_busy" else "auth.login_locked", "retry_after_seconds" to r.retryAfter.inWholeSeconds)
                     val seconds = maxOf(1, r.retryAfter.inWholeSeconds + if (r.retryAfter.inWholeMilliseconds % 1000 > 0) 1 else 0)
                     AuthErrors.tooManyAttempts().toResponse().withHeaders(true, "Retry-After" to seconds.toString())
                 }
             }.also { password.fill('\u0000') }
         }
         post("/logout") {
+            if (session != null) audit.info(this, "auth.logout")
             endSession()
             noStore(Responses.noContent())
         }

@@ -66,6 +66,10 @@ fun main(args: Array<String>) {
         exitProcess(1)
     }
     log.info("login", "required" to config.auth)
+    // `diary passwd` runs with the server stopped, so a changed password shows here, as a new time.
+    val audit = container.get<Audit>()
+    audit.info("server.started", "mode" to config.mode.name.lowercase(), "login_required" to config.auth,
+        "password_set_at" to if (config.auth) container.get<AuthService>().passwordSetAt() else null)
 
     val redirect = listeners.redirect?.let { (cfg, handler) -> HttpServer(cfg, handler, log.child("redirect")) }
     val server = WebServer(
@@ -77,6 +81,7 @@ fun main(args: Array<String>) {
             redirect?.start()
         },
         onStopped = {
+            audit.info("server.stopped")
             try { redirect?.stop() } finally { listeners.watcher?.close(); container.close() }
         },
     )

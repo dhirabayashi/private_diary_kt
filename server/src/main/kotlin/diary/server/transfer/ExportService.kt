@@ -24,7 +24,7 @@ import java.nio.file.StandardOpenOption
 import kotlin.time.Clock
 
 /** A finished export: the ZIP in a temporary file (the caller sends and then deletes it) and its name. */
-class ExportFile(val path: Path, val size: Long, val filename: String)
+class ExportFile(val path: Path, val size: Long, val filename: String, val entries: Int = 0, val images: Int = 0)
 
 /**
  * Exports (PLAN.md 1.5, 2.6). The ZIP is written to a temporary file first and then sent with its
@@ -83,7 +83,7 @@ class ExportService(
                 }
                 w.finish()
             }
-            return ExportFile(path, Files.size(path), name)
+            return ExportFile(path, Files.size(path), name, rows.size, images.values.sumOf { it.size })
         } catch (e: Throwable) {
             Files.deleteIfExists(path)
             throw e

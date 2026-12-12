@@ -129,6 +129,29 @@ Unix ドメインソケットのファイルは所有者だけが使える権限
 
 ログインに 5 回失敗すると、そのアドレスからは 15 分ログインできなくなります。全体で 15 分に 50 回失敗したときも同じです（サーバーを起動し直すと解けます）。
 
+### 監査ログ
+
+ログイン・削除・インポート・エクスポートなどの記録は、通常のログと一緒に標準出力へ出ます（1 行 1 件の JSON）。`"logger":"audit"` の行が監査ログです。
+
+```sh
+diary | tee -a diary.log                   # ファイルにも残す
+jq -c 'select(.logger == "audit")' diary.log   # 監査ログだけを見る
+```
+
+記録するのは、時刻・接続元のアドレス・出来事・対象（日付、画像の ID、件数）だけです。日記の本文・パスワード・セッションの ID は記録しません。launchd で動かすときは、`StandardOutPath` を設定しないとログが残りません。
+
+| 出来事（`msg`） | 内容 |
+|---|---|
+| `server.started` / `server.stopped` | 起動と停止。起動時にはモード、ログインの有無、パスワードを設定した日時（`password_set_at`）も出る |
+| `auth.login` / `auth.login_failed` / `auth.login_locked` / `auth.login_busy` | ログインの成功・失敗・回数の制限による拒否・混雑による拒否 |
+| `auth.logout` | ログアウト |
+| `request.csrf_failed` / `request.cross_origin` | CSRF トークンの不一致、別のサイトからのリクエストの拒否（メソッドとパス） |
+| `entry.deleted` / `image.deleted` | 記事（一緒に消えた画像の数）と画像の削除 |
+| `import.text` / `import.zip` | インポート（テキストは上書きしたか、ZIP は件数） |
+| `export.zip` / `export.entry` | エクスポート（範囲と件数）と、記事 1 件のダウンロード |
+
+`diary passwd` はサーバーを止めて実行するので、それ自体は記録されません。次の起動の `password_set_at` が変わることで分かります。
+
 ### SQL シェル
 
 ```sh

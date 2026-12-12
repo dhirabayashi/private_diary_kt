@@ -16,6 +16,7 @@ import diary.lib.http.MultipartException
 import diary.lib.http.PartReceiver
 import diary.lib.json.JsonWriter
 import diary.lib.zip.FileAccess
+import diary.server.Audit
 import diary.server.entries.ApiErrors
 import diary.server.entries.Messages
 import diary.server.images.goBase
@@ -44,7 +45,7 @@ private fun tooLarge(bytes: Long) = ApiException(413, "FILE_TOO_LARGE", "ファ�
 private fun Call.overwrite(fields: Map<String, String>): Boolean = (queryParam("overwrite") ?: fields["overwrite"]) == "true"
 
 /** Import and export (PLAN.md 1.5, 2.6). */
-fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, temp: TempFiles, zipMaxBytes: Long) {
+fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, temp: TempFiles, zipMaxBytes: Long, audit: Audit) {
     // One text file: the original reads it in memory, at most 10MB (the whole request).
     post("/api/import", RouteOptions(bodyLimit = TEXT_MAX)) {
         val body = try { receiveBytes() } catch (_: BodyTooLargeException) { throw tooLarge(TEXT_MAX) }
@@ -52,6 +53,8 @@ fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, 
         val file = parts.firstOrNull { it.name == "file" && !it.filename.isNullOrEmpty() } ?: throw fileRequired()
         val fields = parts.filter { it.filename == null && it.name != null }.groupBy { it.name!! }.mapValues { it.value.first().data.decodeToString() }
         val entry = imports.importText(goBase(file.filename!!), file.data, overwrite(fields))
+        // A new entry starts at version 1; a replaced one has gone past it.
+        audit.info(this, "import.text", "date" to entry.date, "replaced" to (entry.version > 1))
         Responses.json(200, ENTRY, entry)
     }
 
@@ -86,6 +89,8 @@ fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, 
             val name = filename ?: throw fileRequired()
             if (!name.lowercase().endsWith(".zip")) throw ApiException(400, "INVALID_FILE", "zip ファイルのみ対応しています")
             val result = FileAccess(path).use { imports.importZip(it) }
+            audit.info(this, "import.zip", "imported" to result.imported, "skipped" to result.skipped.size,
+                "images_imported" to result.imagesImported, "images_skipped" to result.imagesSkipped.size)
             Responses.json(200, zipResult(result))
         } finally {
             Files.deleteIfExists(path)
@@ -93,12 +98,17 @@ fun RouteBuilder.transferRoutes(imports: ImportService, exports: ExportService, 
     }
 
     get("/api/export") {
-        val f = exports.zip(queryParam("from") ?: "", queryParam("to") ?: "")
+        val from = queryParam("from") ?: ""
+        val to = queryParam("to") ?: ""
+        val f = exports.zip(from, to)
+        audit.info(this, "export.zip", "from" to from, "to" to to, "entries" to f.entries, "images" to f.images)
         FileResponses.temporary(f.path, "application/zip", "Content-Disposition" to FileResponses.attachment(f.filename))
     }
 
     get("/api/entries/{date}/export") {
-        val (name, bytes) = exports.single(pathParam("date"))
+        val date = pathParam("date")
+        val (name, bytes) = exports.single(date)
+        audit.info(this, "export.entry", "date" to date)
         HttpResponse(200, Headers.of("Content-Type" to "text/plain; charset=utf-8", "Content-Disposition" to FileResponses.attachment(name)), BytesBody(bytes))
     }
 }

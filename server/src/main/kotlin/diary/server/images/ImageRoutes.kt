@@ -12,6 +12,7 @@ import diary.framework.web.receiveBytes
 import diary.lib.http.HttpResponse
 import diary.lib.http.Multipart
 import diary.lib.http.MultipartException
+import diary.server.Audit
 import diary.server.entries.ApiErrors
 import diary.shared.ApiCodecs
 
@@ -37,7 +38,7 @@ internal fun goParseInt(s: String): Long? {
  * The image API (PLAN.md 1.5): upload to an entry, delete by id, and the files under
  * `/data/images/` (no directory listing; the type comes from the checked format).
  */
-fun RouteBuilder.imageRoutes(images: ImageService, files: ImageStore, entryExists: (String) -> Boolean) {
+fun RouteBuilder.imageRoutes(images: ImageService, files: ImageStore, audit: Audit, entryExists: (String) -> Boolean) {
     // The request may carry one image of up to the limit plus the multipart framing.
     val uploadOptions = RouteOptions(bodyLimit = images.maxBytes + 64 * 1024)
 
@@ -63,6 +64,7 @@ fun RouteBuilder.imageRoutes(images: ImageService, files: ImageStore, entryExist
     delete("/api/images/{id}") {
         val id = goParseInt(pathParam("id")) ?: throw ApiException(400, "INVALID_ID", "invalid image ID")
         images.delete(id)
+        audit.info(this, "image.deleted", "id" to id)
         Responses.noContent()
     }
 

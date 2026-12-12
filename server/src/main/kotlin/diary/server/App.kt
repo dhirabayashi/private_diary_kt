@@ -89,7 +89,7 @@ private fun needsLogin(call: Call): Boolean {
 /** The parts of the API besides entries and images (import and export, M5). */
 class Transfer(val imports: ImportService, val exports: ExportService, val temp: TempFiles, val zipMaxBytes: Long)
 
-fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer, security: Security): WebApp = webApp(log) {
+fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer, security: Security, audit: Audit = Audit(log)): WebApp = webApp(log) {
     errors = ServerErrors()
     // chi answers HEAD on a GET route with 405 (PLAN.md 1.5).
     autoHead = false
@@ -103,7 +103,10 @@ fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files:
     install(SameOrigin(
         security.hosts,
         badHost = { AuthErrors.badHost().toResponse() },
-        crossOrigin = { AuthErrors.crossOrigin().toResponse() },
+        crossOrigin = { call ->
+            audit.warn(call, "request.cross_origin", "method" to call.method, "path" to call.path)
+            AuthErrors.crossOrigin().toResponse()
+        },
         requireHttps = security.trustedProxies != null,
         notHttps = { AuthErrors.httpsRequired().toResponse() },
         exempt = health,
@@ -113,14 +116,20 @@ fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files:
         install(Sessions(security.sessions, cookie))
         // The login itself has no token yet (a stale cookie may still name a live session); the
         // same-origin check above guards it.
-        install(CsrfToken(rejected = { AuthErrors.csrf().toResponse() }, exempt = { it.path == "/api/auth/login" }))
+        install(CsrfToken(
+            rejected = { call ->
+                audit.warn(call, "request.csrf_failed", "method" to call.method, "path" to call.path)
+                AuthErrors.csrf().toResponse()
+            },
+            exempt = { it.path == "/api/auth/login" },
+        ))
         install(RequireSession(::needsLogin) { AuthErrors.unauthorized().toResponse() })
     }
     routing {
-        authRoutes(security.auth)
-        entryRoutes(entries)
-        imageRoutes(images, files) { entries.exists(it) }
-        transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes)
+        authRoutes(security.auth, audit)
+        entryRoutes(entries, audit)
+        imageRoutes(images, files, audit) { entries.exists(it) }
+        transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes, audit)
     }
     install(StaticResources(root = "static", excludedPrefixes = listOf("/api/", "/data/")))
 }
@@ -154,7 +163,8 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
             c.zipMaxBytes,
         )
     }
-    single { AuthService(get(), log.child("auth"), clock) }
+    single { Audit(log) }
+    single { AuthService(get(), clock) }
     single {
         val c = get<AppConfig>()
         Security(
@@ -165,7 +175,7 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
             trustedProxies = if (c.mode == Mode.PROXY) c.trustedProxies else null,
         )
     }
-    single<WebApp> { buildWebApp(get(), get(), get(), get(), get(), get()) }
+    single<WebApp> { buildWebApp(get(), get(), get(), get(), get(), get(), get()) }
 }
 
 fun appContainer(config: AppConfig, log: Logger, clock: Clock = Clock.System): Container =

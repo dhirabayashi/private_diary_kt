@@ -78,6 +78,11 @@ jobs:
           cat server.log
           grep -q '"msg":"stopped"' server.log
           if grep -q 'smoke test password' server.log; then echo "a password reached the log"; exit 1; fi
+          # the audit log (PLAN.md S2): one line per event, never the diary text
+          for e in server.started auth.login_failed auth.login request.csrf_failed import.text export.zip server.stopped; do
+            grep '"logger":"audit"' server.log | grep -q "\"msg\":\"$e\"" || { echo "no audit line for $e"; exit 1; }
+          done
+          if grep '"logger":"audit"' server.log | grep -q 'imported by the smoke test'; then echo "diary text reached the audit log"; exit 1; fi
           printf "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\nINSERT INTO t (v) VALUES ('a'), ('b');\n" | "$bin" sql
           echo 'SELECT COUNT(*) FROM t; PRAGMA integrity_check;' | "$bin" sql | tee out.txt
           grep -q '^2' out.txt
