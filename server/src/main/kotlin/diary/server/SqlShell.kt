@@ -44,13 +44,14 @@ class SqlShell(
     /** Returns the process exit code. */
     fun run(args: List<String>, env: Map<String, String>): Int {
         val reader = ConfigReader(ConfigSource(env, args))
-        val dbPath = reader.string("DIARY_DB_PATH", cli = "db", default = "./diary.db")
+        val dbPath = reader.string("DIARY_DB_PATH", cli = "db", default = DataDir.DB)
         try {
             reader.finish()
         } catch (e: ConfigException) {
             error(e.message ?: "invalid arguments")
             return 2
         }
+        DataDir.prepare(dbPath)
         val db = try {
             Database.open(dbPath)
         } catch (_: DbLockedException) {

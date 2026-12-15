@@ -50,6 +50,7 @@ fun main(args: Array<String>) {
         exitProcess(1)
     }
 
+    DataDir.prepare(config.dbPath)
     val container = try {
         appContainer(config, log)
     } catch (e: DbException) {

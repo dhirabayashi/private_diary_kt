@@ -31,7 +31,7 @@ class PasswordCommand(
 
     fun run(args: List<String>, env: Map<String, String>, clock: Clock = Clock.System): Int {
         val reader = ConfigReader(ConfigSource(env, args))
-        val dbPath = reader.string("DIARY_DB_PATH", cli = "db", default = "./diary.db")
+        val dbPath = reader.string("DIARY_DB_PATH", cli = "db", default = DataDir.DB)
         try {
             reader.finish()
         } catch (e: ConfigException) {
@@ -41,6 +41,7 @@ class PasswordCommand(
         val password = read() ?: return 1
         try {
             PasswordPolicy.problem(password)?.let { error(it); return 1 }
+            DataDir.prepare(dbPath)
             val db = try {
                 Database.open(dbPath)
             } catch (_: DbLockedException) {

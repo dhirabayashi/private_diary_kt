@@ -46,7 +46,9 @@ class AppTest {
             return AppConfig(r).also { r.finish() }
         }
         val d = load(emptyMap())
-        assertEquals(8080, d.port); assertEquals("127.0.0.1", d.bind); assertEquals("./diary.db", d.dbPath); assertEquals("./data/images", d.imageDir)
+        assertEquals(8080, d.port); assertEquals("127.0.0.1", d.bind); assertEquals(DataDir.DB, d.dbPath); assertEquals(DataDir.IMAGES, d.imageDir)
+        // Under the home folder, not the current one: the same diary wherever the server starts.
+        assertEquals(java.nio.file.Path.of(System.getProperty("user.home"), ".private_diary_kt", "diary.db").toString(), d.dbPath)
         assertEquals("::1", load(mapOf("DIARY_BIND" to "::1")).bind)
         assertFailsWith<ConfigException> { load(mapOf("DIARY_BIND" to "localhost")) }
         assertFailsWith<ConfigException> { load(mapOf("DIARY_PORT" to "0")) }

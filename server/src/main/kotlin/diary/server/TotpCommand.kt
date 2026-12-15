@@ -36,13 +36,14 @@ class TotpCommand(
         // `--off` is a flag without a value; the rest are settings like the server's.
         val off = "--off" in args
         val reader = ConfigReader(ConfigSource(env, args - "--off"))
-        val dbPath = reader.string("DIARY_DB_PATH", cli = "db", default = "./diary.db")
+        val dbPath = reader.string("DIARY_DB_PATH", cli = "db", default = DataDir.DB)
         try {
             reader.finish()
         } catch (e: ConfigException) {
             error(e.message ?: "invalid arguments")
             return 2
         }
+        DataDir.prepare(dbPath)
         val db = try {
             Database.open(dbPath)
         } catch (_: DbLockedException) {

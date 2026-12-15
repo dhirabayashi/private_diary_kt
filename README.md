@@ -32,6 +32,8 @@ diary                   # http://127.0.0.1:8080 で待ち受ける。ブラウ�
 
 既定（`local` モード）では、この Mac からしか接続できないので、ログインはありません。
 
+日記と画像は `~/.private_diary_kt/` に保存します（`diary.db` と `images/`）。どのフォルダから起動しても同じ日記を使い、再起動しても消えません。`~/.private_diary_kt/` は最初の起動で、自分だけが入れる権限で作ります。場所を変えるときは `DIARY_DB_PATH` と `DIARY_IMAGE_DIR` で指定します（そのフォルダは先に作っておきます）。
+
 ### ログインを使う
 
 `tls` と `proxy` のモードでは、ログインが必須です。`local` モードでも `DIARY_AUTH=on` で使えます。既定のパスワードはないので、最初に設定します（サーバーを止めた状態で行います）。
@@ -136,8 +138,8 @@ Unix ドメインソケットのファイルは所有者だけが使える権限
 |---|---|---|
 | `DIARY_PORT` | `8080` | 待ち受けるポート |
 | `DIARY_BIND` | `127.0.0.1` | 待ち受けるアドレス（IP） |
-| `DIARY_DB_PATH` | `./diary.db` | DB のファイル |
-| `DIARY_IMAGE_DIR` | `./data/images` | 画像を置くディレクトリ |
+| `DIARY_DB_PATH` | `~/.private_diary_kt/diary.db` | DB のファイル（元は `./diary.db`） |
+| `DIARY_IMAGE_DIR` | `~/.private_diary_kt/images` | 画像を置くディレクトリ（元は `./data/images`） |
 | `DIARY_MODE` | `local` | `local` / `tls` / `proxy` |
 | `DIARY_AUTH` | `local` では `off`、ほかは `on` | `on` でログインを使う。`local` 以外では `off` にできない |
 | `DIARY_HOSTS` | `local` ではループバックの名前 | 使うホスト名（カンマ区切り、ポートなし）。ほかの名前へのリクエストは断る |
