@@ -16,7 +16,7 @@ interface RandomAccess {
 class ByteArrayAccess(private val bytes: ByteArray) : RandomAccess {
     override val size: Long get() = bytes.size.toLong()
     override fun readFully(position: Long, buf: ByteArray, off: Int, len: Int) {
-        if (position < 0 || position + len > bytes.size) throw ZipException("read past the end of the archive")
+        if (position < 0 || position > bytes.size - len) throw ZipException("read past the end of the archive")
         bytes.copyInto(buf, off, position.toInt(), position.toInt() + len)
     }
 }
@@ -77,15 +77,17 @@ class ZipReader(private val src: RandomAccess, private val limits: ZipLimits = Z
         if (locPos >= 0 && le32(bytes(locPos, 4), 0) == 0x07064b50L) {
             val loc = bytes(locPos, 20)
             val z64 = le64(loc, 8)
-            if (z64 < 0 || z64 + 56 > size) throw ZipException("bad ZIP64 locator")
+            if (z64 < 0 || z64 > size - 56) throw ZipException("bad ZIP64 locator")
             val rec = bytes(z64, 56)
             if (le32(rec, 0) != 0x06064b50L) throw ZipException("bad ZIP64 end record")
             count = le64(rec, 32)
             cdSize = le64(rec, 40)
             cdOffset = le64(rec, 48)
         }
+        // ZIP64 numbers are 64 bits: they can be negative here, and sums of them can overflow.
+        if (count < 0) throw ZipException("bad entry count")
         if (count > limits.maxEntries) throw ZipException("too many entries ($count)")
-        if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > size) throw ZipException("central directory outside the archive")
+        if (cdOffset < 0 || cdSize < 0 || cdOffset > size - cdSize) throw ZipException("central directory outside the archive")
         if (cdSize > Int.MAX_VALUE) throw ZipException("central directory too large")
         val cd = bytes(cdOffset, cdSize.toInt())
         val out = ArrayList<ZipEntry>(count.toInt())
@@ -141,7 +143,7 @@ class ZipReader(private val src: RandomAccess, private val limits: ZipLimits = Z
         val local = bytes(entry.localHeaderOffset, 30)
         if (le32(local, 0) != 0x04034b50L) throw ZipException("bad local header for ${entry.name}")
         val dataStart = entry.localHeaderOffset + 30 + le16(local, 26) + le16(local, 28)
-        if (dataStart + entry.compressedSize > src.size) throw ZipException("data of ${entry.name} outside the archive")
+        if (dataStart > src.size - entry.compressedSize) throw ZipException("data of ${entry.name} outside the archive")
         var pos = dataStart
         val end = dataStart + entry.compressedSize
         val input = ByteInput { buf, off, len ->

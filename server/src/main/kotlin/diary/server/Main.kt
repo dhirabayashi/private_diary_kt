@@ -27,6 +27,8 @@ fun main(args: Array<String>) {
     if (args.firstOrNull() == "totp") {
         exitProcess(TotpCommand(System.`in`, System.out, System.err, terminal = System.console() != null).run(args.drop(1), System.getenv()))
     }
+    if (args.firstOrNull() == "backup") exitProcess(BackupCommand(System.out, System.err).run(args.drop(1), System.getenv()))
+    if (args.firstOrNull() == "restore") exitProcess(RestoreCommand(System.out, System.err).run(args.drop(1), System.getenv()))
     if (args.firstOrNull() == "passwd") {
         val console = System.console()
         val prompt: ((String) -> CharArray?)? = if (console == null) null else { p -> console.readPassword("%s", p) }

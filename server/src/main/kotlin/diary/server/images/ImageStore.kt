@@ -67,6 +67,29 @@ class ImageStore(private val dir: Path) {
         return name
     }
 
+    /**
+     * Puts back an image from a backup under the [name] it had ([isStoredName]). [write] fills the
+     * file; nothing is left under [name] when it fails. An existing file of that name is replaced (the
+     * caller has checked that it is the same image).
+     */
+    fun restore(name: String, write: (FileChannel) -> Unit) {
+        require(isStoredName(name)) { "not a stored image name" }
+        ensureDir()
+        val tmp = dir.resolve(".$name.tmp")
+        try {
+            Files.deleteIfExists(tmp) // from an interrupted restore
+            FileChannel.open(tmp, setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), *OwnerOnly.fileIn(dir)).use { ch ->
+                write(ch)
+                Durability.syncFile(ch)
+            }
+            Files.move(tmp, dir.resolve(name), StandardCopyOption.ATOMIC_MOVE)
+            Durability.syncDirectory(dir)
+        } catch (e: Throwable) {
+            Files.deleteIfExists(tmp)
+            throw e
+        }
+    }
+
     /** Removes a stored file; a missing one is not an error (as the original's storage). */
     fun delete(name: String) {
         val p = pathOf(name) ?: return

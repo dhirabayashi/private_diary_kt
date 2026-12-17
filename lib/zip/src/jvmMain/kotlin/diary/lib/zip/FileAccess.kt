@@ -11,7 +11,7 @@ class FileAccess(path: Path) : RandomAccess, AutoCloseable {
     override val size: Long = channel.size()
 
     override fun readFully(position: Long, buf: ByteArray, off: Int, len: Int) {
-        if (position < 0 || position + len > size) throw ZipException("read past the end of the archive")
+        if (position < 0 || position > size - len) throw ZipException("read past the end of the archive")
         val bb = ByteBuffer.wrap(buf, off, len)
         var p = position
         while (bb.hasRemaining()) {

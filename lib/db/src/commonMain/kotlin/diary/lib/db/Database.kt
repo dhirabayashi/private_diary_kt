@@ -5,6 +5,7 @@ import diary.lib.db.catalog.Catalog
 import diary.lib.db.exec.Executor
 import diary.lib.db.sql.ParsedStatement
 import diary.lib.db.sql.Parser
+import diary.lib.db.storage.Codec
 import diary.lib.db.storage.Persistence
 import diary.lib.db.storage.Store
 import diary.lib.db.storage.StoreState
@@ -51,6 +52,12 @@ class Database internal constructor(internal val store: Store, val options: Data
 
     /** Runs [block] with a new connection that is closed afterwards. */
     fun <T> withConnection(block: (Connection) -> T): T = connect().use(block)
+
+    /**
+     * The DB as of the last commit, in the format of the DB file (backups). Everything is in it, also
+     * what is still only in the WAL, so the bytes saved as a file are a complete DB.
+     */
+    fun snapshotBytes(): ByteArray = Codec.encodeSnapshot(store.snapshot())
 
     /**
      * Closes the DB. Waits (up to the busy timeout) for a transaction that is writing to finish; then

@@ -88,6 +88,16 @@ jobs:
           grep -q '^2' out.txt
           grep -q '^ok' out.txt
           echo 'SELECT body FROM entries;' | "$bin" sql | grep -q '^smoke'
+          # backup and restore (PLAN.md 2.4): the same rows and image come back; a diary is never overwritten
+          mkdir backups restored
+          "$bin" backup backups
+          "$bin" restore backups/diary_backup_*.zip --db restored/diary.db --image-dir restored/images
+          q='SELECT * FROM entries; SELECT * FROM images; SELECT * FROM credentials; PRAGMA integrity_check;'
+          echo "$q" | "$bin" sql > before.txt
+          echo "$q" | "$bin" sql --db restored/diary.db > after.txt
+          cmp before.txt after.txt
+          cmp "$HOME/.private_diary_kt/images/$f" "restored/images/$f"
+          if "$bin" restore backups/diary_backup_*.zip; then echo "a restore overwrote the diary"; exit 1; fi
 
       # tls mode (PLAN.md 2.4): JSSE in the native binary, TLS 1.3 only, HSTS, and the redirect port.
       - name: Smoke test TLS

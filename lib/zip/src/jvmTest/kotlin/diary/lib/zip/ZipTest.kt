@@ -160,6 +160,20 @@ class ZipTest {
     }
 
     @Test
+    fun extremeZip64NumbersAreRefused() {
+        val good = ourZip(listOf("a" to ByteArray(20), "b" to ByteArray(20), "c" to ByteArray(20)), force64 = true)
+        val record = good.size - 22 - 20 - 56
+        // The count, the size and the offset of the central directory, and the locator's offset.
+        for (at in listOf(record + 32, record + 40, record + 48, record + 56 + 8)) {
+            for (v in listOf(-1L, Long.MIN_VALUE, Long.MAX_VALUE, Long.MAX_VALUE - 10)) {
+                val bad = good.copyOf()
+                java.nio.ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(at, v)
+                assertFailsWith<ZipException>("$v at $at") { ZipReader(ByteArrayAccess(bad)) }
+            }
+        }
+    }
+
+    @Test
     fun damagedArchivesFailWithZipException() {
         for (bad in listOf(ByteArray(0), "not a zip at all, just text".repeat(5).toByteArray(), ByteArray(22))) {
             assertFailsWith<ZipException> { readAll(bad) }
