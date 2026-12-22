@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.util.zip.ZipOutputStream
 import javax.imageio.ImageIO
 import kotlin.io.path.createTempDirectory
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -30,6 +31,10 @@ class AuditTest {
 
     private val clock = FixedClock(Instant.parse("2024-03-14T15:30:00Z"))
     private val store = openDataStore(Database.inMemory(), clock)
+
+    /** Every request must release the DB snapshots it read (storage v2 cannot checkpoint past them). */
+    @AfterTest
+    fun noSnapshotLeft() = assertEquals(0, store.database.openSnapshots(), "snapshots left acquired")
     private val sink = MemoryLogSink()
     private val boundary = "----auditBoundary"
 

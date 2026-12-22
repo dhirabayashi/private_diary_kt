@@ -14,6 +14,7 @@ import java.nio.file.Files
 import javax.imageio.ImageIO
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.readBytes
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -25,6 +26,10 @@ import kotlin.time.Clock
 class ImageApiTest {
     private val dir = Files.createTempDirectory("images")
     private val store = openDataStore(Database.inMemory(), Clock.System)
+
+    /** Every request must release the DB snapshots it read (storage v2 cannot checkpoint past them). */
+    @AfterTest
+    fun noSnapshotLeft() = assertEquals(0, store.database.openSnapshots(), "snapshots left acquired")
     private val files = ImageStore(dir)
     private val images = ImageService(store, files, maxBytes = 200_000)
     private val client = TestClient(diary.server.testWebApp(store, files = files, images = images))

@@ -314,4 +314,52 @@ class SqlTest {
         assertEquals(listOf(listOf(1L)), rows("SELECT a FROM t ORDER BY a LIMIT 1"))
         assertEquals(listOf(listOf(2L), listOf(3L)), rows("SELECT a FROM t ORDER BY a LIMIT -1 OFFSET 1"))
     }
+
+    @Test
+    fun snapshotsAreReleased() {
+        c.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")
+        c.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')")
+        assertEquals(0, db.openSnapshots())
+
+        // A result holds its snapshot until it is read to the end or closed.
+        val partial = c.query("SELECT a FROM t ORDER BY a")
+        assertTrue(partial.next())
+        assertEquals(1, db.openSnapshots())
+        partial.close()
+        assertEquals(0, db.openSnapshots())
+        val whole = c.query("SELECT a FROM t")
+        while (whole.next()) Unit
+        assertEquals(0, db.openSnapshots())
+
+        // Results that need no snapshot, failures, and statements whose rows are not asked for.
+        c.queryList("EXPLAIN SELECT a FROM t")
+        c.queryList("PRAGMA integrity_check")
+        c.queryList("INSERT INTO t VALUES (4, 'w') RETURNING a")
+        c.execute("SELECT a FROM t")
+        assertFailsWith<SqlSemanticException> { c.query("SELECT nope FROM t") }
+        assertFailsWith<ConstraintException> { c.execute("INSERT INTO t VALUES (1, 'dup')") }
+        assertEquals(0, db.openSnapshots())
+
+        // A transaction holds one snapshot; a result read in it holds its own, past the commit.
+        c.execute("BEGIN")
+        c.execute("UPDATE t SET b = 'q' WHERE a = 1")
+        val inTx = c.query("SELECT b FROM t WHERE a = 1")
+        assertEquals(2, db.openSnapshots())
+        c.execute("COMMIT")
+        assertEquals(1, db.openSnapshots())
+        assertTrue(inTx.next())
+        assertEquals("q", inTx.getString(0))
+        assertFalse(inTx.next())
+        assertEquals(0, db.openSnapshots())
+
+        c.execute("BEGIN")
+        c.execute("DELETE FROM t")
+        c.execute("ROLLBACK")
+        runCatching { c.transaction { c.execute("DELETE FROM t"); error("abort") } }
+        c.execute("BEGIN IMMEDIATE")
+        c.close()
+        assertEquals(0, db.openSnapshots())
+        assertEquals(4, db.connect().use { it.queryList("SELECT a FROM t").size })
+        assertEquals(0, db.openSnapshots())
+    }
 }

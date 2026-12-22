@@ -17,6 +17,7 @@ import diary.server.buildWebApp
 import diary.server.openDataStore
 import kotlin.io.path.createTempDirectory
 import kotlin.io.path.deleteRecursively
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -37,6 +38,10 @@ class EntryApiTest {
     // 2024-03-14T15:30:00.123456789Z = 2024-03-15 00:30 in JST: the day has just changed in Japan, not in UTC.
     private val clock = FixedClock(Instant.parse("2024-03-14T15:30:00.123456789Z"))
     private val store: DataStore = openDataStore(Database.inMemory(), clock)
+
+    /** Every request must release the DB snapshots it read (storage v2 cannot checkpoint past them). */
+    @AfterTest
+    fun noSnapshotLeft() = assertEquals(0, store.database.openSnapshots(), "snapshots left acquired")
     private val imageDir = kotlin.io.path.createTempDirectory("entry-images")
     private val files = diary.server.images.ImageStore(imageDir)
     private val client = TestClient(diary.server.testWebApp(store, clock, files))

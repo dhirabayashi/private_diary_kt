@@ -190,7 +190,7 @@ internal class FilePersistence private constructor(
         builder?.let { state = it.build(expected - 1) }
         // Damage behind a valid checksum shows here, as corruption, rather than in a later statement.
         val catalog = Catalog.load(state.tree(StoreState.SCHEMA_TREE))
-        catalog.checkTrees(state.trees.keys)
+        catalog.checkTrees(state.treeIds())
         Executor { catalog }.checkStoredSchema(catalog)
         if (walBytes.size > HEADER_SIZE && scan.validEnd < walBytes.size) {
             // A torn last commit: it was never acknowledged, so drop it.

@@ -5,8 +5,8 @@ import diary.lib.db.catalog.Catalog
 import diary.lib.db.exec.Executor
 import diary.lib.db.sql.ParsedStatement
 import diary.lib.db.sql.Parser
-import diary.lib.db.storage.Codec
 import diary.lib.db.storage.Persistence
+import diary.lib.db.storage.StorageEngine
 import diary.lib.db.storage.Store
 import diary.lib.db.storage.StoreState
 import diary.lib.db.storage.TreeSource
@@ -23,7 +23,7 @@ class DatabaseOptions(
  * → bind / execute / query. One process opens a DB once and shares it; each thread uses its own
  * [Connection]. Writers are serialised; readers see a snapshot and never wait.
  */
-class Database internal constructor(internal val store: Store, val options: DatabaseOptions) : AutoCloseable {
+class Database internal constructor(internal val store: StorageEngine, val options: DatabaseOptions) : AutoCloseable {
     private val catalogCache = AtomicRef<Pair<Any, Catalog>?>(null)
     private val parseCache = AtomicRef<Map<String, ParsedStatement>>(emptyMap())
 
@@ -31,11 +31,11 @@ class Database internal constructor(internal val store: Store, val options: Data
 
     /** The schema as of [src]; reparsed only when the schema tree changed. */
     internal fun catalog(src: TreeSource): Catalog {
-        val schema = src.tree(StoreState.SCHEMA_TREE)
+        val schema = src.tree(StorageEngine.SCHEMA_TREE)
         val cached = catalogCache.get()
-        if (cached != null && cached.first === schema.data) return cached.second
+        if (cached != null && cached.first === schema.version) return cached.second
         val c = Catalog.load(schema)
-        catalogCache.set(schema.data to c)
+        catalogCache.set(schema.version to c)
         return c
     }
 
@@ -57,7 +57,10 @@ class Database internal constructor(internal val store: Store, val options: Data
      * The DB as of the last commit, in the format of the DB file (backups). Everything is in it, also
      * what is still only in the WAL, so the bytes saved as a file are a complete DB.
      */
-    fun snapshotBytes(): ByteArray = Codec.encodeSnapshot(store.snapshot())
+    fun snapshotBytes(): ByteArray = store.snapshotBytes()
+
+    /** Snapshots acquired by transactions and results and not yet released (tests check that none leak). */
+    fun openSnapshots(): Int = store.openSnapshots()
 
     /**
      * Closes the DB. Waits (up to the busy timeout) for a transaction that is writing to finish; then

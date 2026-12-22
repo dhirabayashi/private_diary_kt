@@ -14,6 +14,7 @@ import java.util.zip.ZipOutputStream
 import javax.imageio.ImageIO
 import kotlin.io.path.createTempDirectory
 import kotlin.io.path.listDirectoryEntries
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -28,6 +29,10 @@ class TransferApiTest {
     private val imageDir = createTempDirectory("transfer-images")
     private val files = ImageStore(imageDir)
     private val store = openDataStore(Database.inMemory(), clock)
+
+    /** Every request must release the DB snapshots it read (storage v2 cannot checkpoint past them). */
+    @AfterTest
+    fun noSnapshotLeft() = assertEquals(0, store.database.openSnapshots(), "snapshots left acquired")
     private val temp = TempFiles(createTempDirectory("transfer-tmp"))
     private val client = TestClient(
         testWebApp(store, clock, files, imports = ImportService(store, files, clock, maxImageBytes = 50_000, maxTextBytes = 100_000), zipMaxBytes = 1L shl 20, temp = temp),

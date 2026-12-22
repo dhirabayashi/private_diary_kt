@@ -13,8 +13,8 @@ import diary.lib.db.sql.OnDelete
 import diary.lib.db.sql.Parser
 import diary.lib.db.sql.TableConstraint
 import diary.lib.db.storage.Row
-import diary.lib.db.storage.StoreState
-import diary.lib.db.storage.Tree
+import diary.lib.db.storage.StorageEngine
+import diary.lib.db.storage.TreeReader
 
 /** Name lookups ignore ASCII case, like SQLite. */
 internal fun norm(name: String): String = name.lowercase()
@@ -127,7 +127,7 @@ class Catalog private constructor(
             "CREATE TABLE db_schema (type TEXT NOT NULL, name TEXT NOT NULL, tbl_name TEXT NOT NULL, tree INTEGER NOT NULL, sql TEXT)",
         ).statement as CreateTable
 
-        private val schemaTable: Table = buildTable(SCHEMA_DEFINITION, StoreState.SCHEMA_TREE, system = true)
+        private val schemaTable: Table = buildTable(SCHEMA_DEFINITION, StorageEngine.SCHEMA_TREE, system = true)
 
         fun autoIndexName(table: String, n: Int) = "${RESERVED_PREFIX}autoindex_${table}_$n"
 
@@ -136,7 +136,7 @@ class Catalog private constructor(
          * any error in reading it back means the file is damaged: it is reported as such, not as an
          * SQL error the user could fix.
          */
-        fun load(schema: Tree): Catalog = try {
+        fun load(schema: TreeReader): Catalog = try {
             loadStored(schema)
         } catch (e: DbCorruptException) {
             throw e
@@ -144,12 +144,12 @@ class Catalog private constructor(
             throw DbCorruptException("bad schema in the database file: ${e.message}")
         }
 
-        private fun loadStored(schema: Tree): Catalog {
+        private fun loadStored(schema: TreeReader): Catalog {
             val tables = LinkedHashMap<String, Table>()
             val indexes = LinkedHashMap<String, Index>()
             tables[norm(SCHEMA_TABLE)] = schemaTable
             val indexRows = ArrayList<Row>()
-            for (e in schema.data) {
+            for (e in schema) {
                 val row = e.value
                 if (row.size != 5) throw DbCorruptException("bad schema row")
                 when ((row[0] as? SqlValue.Text)?.value) {

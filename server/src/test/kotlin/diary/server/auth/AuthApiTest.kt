@@ -9,6 +9,7 @@ import diary.lib.log.MemoryLogSink
 import diary.server.Security
 import diary.server.openDataStore
 import diary.server.testWebApp
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,6 +26,10 @@ class AuthApiTest {
 
     private val clock = FakeClock()
     private val store = openDataStore(Database.inMemory(), clock)
+
+    /** Every request must release the DB snapshots it read (storage v2 cannot checkpoint past them). */
+    @AfterTest
+    fun noSnapshotLeft() = assertEquals(0, store.database.openSnapshots(), "snapshots left acquired")
     private val log = MemoryLogSink()
     private val auth = AuthService(store, clock, iterations = 1000).also { it.setPassword(PASSWORD.toCharArray()) }
 

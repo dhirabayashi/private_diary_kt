@@ -30,8 +30,8 @@ import diary.lib.db.sql.DropTable
 import diary.lib.db.sql.SqlFormatter
 import diary.lib.db.storage.Key
 import diary.lib.db.storage.Row
-import diary.lib.db.storage.StoreState
-import diary.lib.db.storage.StoreWriter
+import diary.lib.db.storage.StorageEngine
+import diary.lib.db.storage.WriteTransaction
 import diary.lib.db.storage.TreeSource
 
 /** The outcome of a write: rows inserted, updated or deleted (not counting cascades), and the last new rowid. */
@@ -100,11 +100,11 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         val table = a.table
         val tableTree = src.tree(table.treeId)
         return if (a.index == null) {
-            tableTree.data.range(locate, a.reverse).asSequence().map { rowidOf(it.key) to pad(table, it.value, catalog) }
+            tableTree.range(locate, a.reverse).asSequence().map { rowidOf(it.key) to pad(table, it.value, catalog) }
         } else {
-            src.tree(a.index.treeId).data.range(locate, a.reverse).asSequence().map {
+            src.tree(a.index.treeId).range(locate, a.reverse).asSequence().map {
                 val rowid = rowidOf(it.key)
-                val row = tableTree.data[rowKey(rowid)] ?: throw diary.lib.db.DbCorruptException("index ${a.index.name} points at a missing row")
+                val row = tableTree[rowKey(rowid)] ?: throw diary.lib.db.DbCorruptException("index ${a.index.name} points at a missing row")
                 rowid to pad(table, row, catalog)
             }
         }
@@ -186,7 +186,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     /** Rowids in [idx] whose leading key values equal [values]. */
     private fun indexMatches(src: TreeSource, idx: Index, values: List<SqlValue>): Sequence<Long> {
         val dirs = idx.descending
-        return src.tree(idx.treeId).data.range({ k ->
+        return src.tree(idx.treeId).range({ k ->
             var r = 0
             for (i in values.indices) {
                 val c = k[i].compareTo(values[i])
@@ -205,7 +205,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         fail(uniqueKind(table, idx), "UNIQUE constraint failed: $names")
     }
 
-    private fun checkUnique(w: StoreWriter, table: Table, row: Row, rowid: Long) {
+    private fun checkUnique(w: WriteTransaction, table: Table, row: Row, rowid: Long) {
         for (idx in table.indexes) {
             if (!idx.unique) continue
             val values = idx.columns.map { row[it] }
@@ -221,22 +221,22 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
             ?: parent.primaryKey.ifEmpty { throw SqlSemanticException("foreign key mismatch: ${parent.name} has no primary key") }
 
     /** Rows of [table] whose [cols] equal [values]: through the rowid, an index with those leading columns, or a scan. */
-    private fun rowsWhere(w: StoreWriter, table: Table, cols: List<Int>, values: List<SqlValue>, catalog: Catalog): List<Pair<Long, Row>> {
+    private fun rowsWhere(w: WriteTransaction, table: Table, cols: List<Int>, values: List<SqlValue>, catalog: Catalog): List<Pair<Long, Row>> {
         val tree = w.tree(table.treeId)
         if (cols.size == 1 && cols[0] == table.rowidColumn) {
             val id = (values[0] as SqlValue.Int).value
-            return listOfNotNull(tree.data[rowKey(id)]?.let { id to pad(table, it, catalog) })
+            return listOfNotNull(tree[rowKey(id)]?.let { id to pad(table, it, catalog) })
         }
         val idx = table.indexes.firstOrNull { it.columns.size >= cols.size && it.columns.take(cols.size).toSet() == cols.toSet() }
         if (idx != null) {
             val ordered = idx.columns.take(cols.size).map { c -> values[cols.indexOf(c)] }
-            return indexMatches(w, idx, ordered).toList().map { id -> id to pad(table, tree.data[rowKey(id)]!!, catalog) }
+            return indexMatches(w, idx, ordered).toList().map { id -> id to pad(table, tree[rowKey(id)]!!, catalog) }
         }
-        return tree.data.asSequence().map { rowidOf(it.key) to pad(table, it.value, catalog) }
+        return tree.asSequence().map { rowidOf(it.key) to pad(table, it.value, catalog) }
             .filter { (_, r) -> cols.indices.all { i -> r[cols[i]].compareTo(values[i]) == 0 } }.toList()
     }
 
-    private fun checkParents(w: StoreWriter, table: Table, row: Row, catalog: Catalog, only: ((ForeignKey) -> Boolean)? = null) {
+    private fun checkParents(w: WriteTransaction, table: Table, row: Row, catalog: Catalog, only: ((ForeignKey) -> Boolean)? = null) {
         for (fk in table.foreignKeys) {
             if (only != null && !only(fk)) continue
             val values = fk.columns.map { row[it] }
@@ -248,21 +248,21 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         }
     }
 
-    private fun newRowid(w: StoreWriter, table: Table): Long {
+    private fun newRowid(w: WriteTransaction, table: Table): Long {
         val tree = w.tree(table.treeId)
-        val last = tree.data.lastEntryOrNull()?.let { rowidOf(it.key) } ?: 0
+        val last = tree.lastEntryOrNull()?.let { rowidOf(it.key) } ?: 0
         val base = if (table.autoincrement) maxOf(last, tree.counter) else last
         if (base == Long.MAX_VALUE) throw SqlExecutionException("no more rowids available in ${table.name}")
         return base + 1
     }
 
-    fun insertRow(w: StoreWriter, table: Table, values: MutableList<SqlValue>, catalog: Catalog, ev: Eval): Long {
+    fun insertRow(w: WriteTransaction, table: Table, values: MutableList<SqlValue>, catalog: Catalog, ev: Eval): Long {
         val rc = table.rowidColumn
         val rowid = if (rc != null && !values[rc].isNull) (values[rc] as SqlValue.Int).value else newRowid(w, table)
         if (rc != null) values[rc] = SqlValue.Int(rowid)
         checkRow(table, values, catalog, ev)
         val tree = w.tree(table.treeId)
-        if (tree.data.containsKey(rowKey(rowid))) uniqueFailure(table, null)
+        if (tree.containsKey(rowKey(rowid))) uniqueFailure(table, null)
         checkUnique(w, table, values, rowid)
         checkParents(w, table, values, catalog)
         w.put(table.treeId, rowKey(rowid), values.toList())
@@ -271,8 +271,8 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return rowid
     }
 
-    private fun deleteRow(w: StoreWriter, table: Table, rowid: Long, row: Row, catalog: Catalog) {
-        if (!w.tree(table.treeId).data.containsKey(rowKey(rowid))) return
+    private fun deleteRow(w: WriteTransaction, table: Table, rowid: Long, row: Row, catalog: Catalog) {
+        if (!w.tree(table.treeId).containsKey(rowKey(rowid))) return
         w.delete(table.treeId, rowKey(rowid))
         for (idx in table.indexes) w.delete(idx.treeId, indexKey(idx, row, rowid))
         for ((child, fk) in catalog.referencing(table)) {
@@ -285,11 +285,11 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         }
     }
 
-    private fun updateRow(w: StoreWriter, table: Table, oldId: Long, old: Row, new: MutableList<SqlValue>, catalog: Catalog, ev: Eval) {
+    private fun updateRow(w: WriteTransaction, table: Table, oldId: Long, old: Row, new: MutableList<SqlValue>, catalog: Catalog, ev: Eval) {
         val rc = table.rowidColumn
         checkRow(table, new, catalog, ev)
         val newId = if (rc != null) (new[rc] as SqlValue.Int).value else oldId
-        if (newId != oldId && w.tree(table.treeId).data.containsKey(rowKey(newId))) uniqueFailure(table, null)
+        if (newId != oldId && w.tree(table.treeId).containsKey(rowKey(newId))) uniqueFailure(table, null)
         for (idx in table.indexes) {
             if (!idx.unique || idx.columns.all { old[it].compareTo(new[it]) == 0 }) continue
             val values = idx.columns.map { new[it] }
@@ -323,7 +323,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
 
     private fun project(outputs: List<OutputColumn>?, row: Row, ev: Eval): Row? = outputs?.map { ev.eval(it.expr, row) }
 
-    fun insert(w: StoreWriter, s: BoundInsert, ev: Eval): WriteResult {
+    fun insert(w: WriteTransaction, s: BoundInsert, ev: Eval): WriteResult {
         val catalog = catalogOf(w)
         val defaults = defaults(s.table, catalog)
         var last: Long? = null
@@ -336,7 +336,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return WriteResult(s.rows.size.toLong(), last, returned)
     }
 
-    fun update(w: StoreWriter, s: BoundUpdate, ev: Eval): WriteResult {
+    fun update(w: WriteTransaction, s: BoundUpdate, ev: Eval): WriteResult {
         val catalog = catalogOf(w)
         val access = Planner.planWrite(s.table, s.filter)
         // Collect first, then change: the scan must not see the statement's own updates.
@@ -351,7 +351,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return WriteResult(targets.size.toLong(), null, returned)
     }
 
-    fun delete(w: StoreWriter, s: BoundDelete, ev: Eval): WriteResult {
+    fun delete(w: WriteTransaction, s: BoundDelete, ev: Eval): WriteResult {
         val catalog = catalogOf(w)
         val access = Planner.planWrite(s.table, s.filter)
         val targets = scan(w, access, ev, catalog).filter { (_, r) -> s.filter == null || ev.isTrue(s.filter, r) }.toList()
@@ -373,12 +373,12 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         catalog.index(name)?.let { semantic("index ${it.name} already exists") }
     }
 
-    private fun schemaRows(w: StoreWriter): List<Pair<Key, Row>> = w.tree(StoreState.SCHEMA_TREE).data.map { it.key to it.value }
+    private fun schemaRows(w: WriteTransaction): List<Pair<Key, Row>> = w.tree(StorageEngine.SCHEMA_TREE).map { it.key to it.value }
 
-    private fun addSchemaRow(w: StoreWriter, type: String, name: String, table: String, tree: Int, sql: String?) {
-        val last = w.tree(StoreState.SCHEMA_TREE).data.lastEntryOrNull()?.let { rowidOf(it.key) } ?: 0
+    private fun addSchemaRow(w: WriteTransaction, type: String, name: String, table: String, tree: Int, sql: String?) {
+        val last = w.tree(StorageEngine.SCHEMA_TREE).lastEntryOrNull()?.let { rowidOf(it.key) } ?: 0
         w.put(
-            StoreState.SCHEMA_TREE,
+            StorageEngine.SCHEMA_TREE,
             rowKey(last + 1),
             listOf(SqlValue.Text(type), SqlValue.Text(name), SqlValue.Text(table), SqlValue.Int(tree.toLong()), sql?.let { SqlValue.Text(it) } ?: SqlValue.Null),
         )
@@ -425,7 +425,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     }
 
     /** Returns false when IF NOT EXISTS skipped it. */
-    fun createTable(w: StoreWriter, def: CreateTable): Boolean {
+    fun createTable(w: WriteTransaction, def: CreateTable): Boolean {
         val catalog = catalogOf(w)
         if (def.ifNotExists && catalog.table(def.name) != null) return false
         checkNewName(catalog, def.name)
@@ -442,7 +442,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return true
     }
 
-    fun createIndex(w: StoreWriter, def: CreateIndex): Boolean {
+    fun createIndex(w: WriteTransaction, def: CreateIndex): Boolean {
         val catalog = catalogOf(w)
         if (def.ifNotExists && catalog.index(def.name) != null) return false
         checkNewName(catalog, def.name)
@@ -455,7 +455,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         w.createTree(treeId, dirs)
         val idx = Index(def.name, table.name, treeId, cols, dirs, def.unique, automatic = false)
         val tableTree = w.tree(table.treeId)
-        for (e in tableTree.data) {
+        for (e in tableTree) {
             val row = pad(table, e.value, catalog)
             val rowid = rowidOf(e.key)
             if (def.unique) {
@@ -468,7 +468,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return true
     }
 
-    fun dropTable(w: StoreWriter, def: DropTable): Boolean {
+    fun dropTable(w: WriteTransaction, def: DropTable): Boolean {
         val catalog = catalogOf(w)
         val table = catalog.table(def.name) ?: if (def.ifExists) return false else semantic("no such table: ${def.name}")
         if (table.system) semantic("table ${table.name} may not be dropped")
@@ -478,23 +478,23 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         w.dropTree(table.treeId)
         for (idx in table.indexes) w.dropTree(idx.treeId)
         for ((key, row) in schemaRows(w)) {
-            if (norm((row[2] as SqlValue.Text).value) == norm(table.name)) w.delete(StoreState.SCHEMA_TREE, key)
+            if (norm((row[2] as SqlValue.Text).value) == norm(table.name)) w.delete(StorageEngine.SCHEMA_TREE, key)
         }
         return true
     }
 
-    fun dropIndex(w: StoreWriter, def: DropIndex): Boolean {
+    fun dropIndex(w: WriteTransaction, def: DropIndex): Boolean {
         val catalog = catalogOf(w)
         val idx = catalog.index(def.name) ?: if (def.ifExists) return false else semantic("no such index: ${def.name}")
         if (idx.automatic) semantic("index ${idx.name} belongs to a PRIMARY KEY or UNIQUE constraint and cannot be dropped")
         w.dropTree(idx.treeId)
         for ((key, row) in schemaRows(w)) {
-            if (row[0] == SqlValue.Text("index") && norm((row[1] as SqlValue.Text).value) == norm(idx.name)) w.delete(StoreState.SCHEMA_TREE, key)
+            if (row[0] == SqlValue.Text("index") && norm((row[1] as SqlValue.Text).value) == norm(idx.name)) w.delete(StorageEngine.SCHEMA_TREE, key)
         }
         return true
     }
 
-    fun addColumn(w: StoreWriter, s: AddColumn) {
+    fun addColumn(w: WriteTransaction, s: AddColumn) {
         val catalog = catalogOf(w)
         val table = catalog.table(s.table) ?: semantic("no such table: ${s.table}")
         if (table.system) semantic("table ${table.name} may not be modified")
@@ -514,14 +514,14 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         if (c.checks.isNotEmpty()) {
             val binder = Binder(catalog, 0)
             val bound = c.checks.map { binder.bindCheck(it, newTable) }
-            for (e in w.tree(table.treeId).data) {
+            for (e in w.tree(table.treeId)) {
                 val row = pad(newTable, e.value, catalog)
                 if (bound.any { ev.eval(it, row) == SqlValue.FALSE }) fail(ConstraintKind.CHECK, "CHECK constraint failed: ${SqlFormatter.expr(c.checks.first())}")
             }
         }
         for ((key, row) in schemaRows(w)) {
             if (row[0] == SqlValue.Text("table") && norm((row[1] as SqlValue.Text).value) == norm(table.name)) {
-                w.put(StoreState.SCHEMA_TREE, key, row.take(4) + SqlValue.Text(SqlFormatter.createTable(newDef)))
+                w.put(StorageEngine.SCHEMA_TREE, key, row.take(4) + SqlValue.Text(SqlFormatter.createTable(newDef)))
             }
         }
     }
@@ -549,7 +549,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         val ev = Eval(emptyList())
         for (t in catalog.allTables()) {
             val tree = src.tree(t.treeId)
-            for (e in tree.data) {
+            for (e in tree) {
                 val rowid = rowidOf(e.key)
                 if (e.value.size > t.columns.size) { problems += "${t.name}: row $rowid has too many values"; continue }
                 val row = pad(t, e.value, catalog)
@@ -568,19 +568,21 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
                         if (values.any { it.isNull }) continue
                         val parent = catalog.table(fk.parentTable)
                         val found = parent != null && parent.columns.size > 0 &&
-                            src.tree(parent.treeId).data.any { pe -> parentColumns(fk, parent).withIndex().all { (k, pc) -> pad(parent, pe.value, catalog)[pc].compareTo(values[k]) == 0 } }
+                            src.tree(parent.treeId).any { pe -> parentColumns(fk, parent).withIndex().all { (k, pc) -> pad(parent, pe.value, catalog)[pc].compareTo(values[k]) == 0 } }
                         if (!found) problems += "${t.name}: row $rowid has no parent in ${fk.parentTable}"
                     }
                 }
                 for (idx in t.indexes) {
-                    if (!src.tree(idx.treeId).data.containsKey(indexKey(idx, row, rowid))) problems += "${idx.name}: missing entry for row $rowid"
+                    if (!src.tree(idx.treeId).containsKey(indexKey(idx, row, rowid))) problems += "${idx.name}: missing entry for row $rowid"
                 }
             }
             for (idx in t.indexes) {
                 val itree = src.tree(idx.treeId)
-                if (itree.data.size != tree.data.size) problems += "${idx.name}: ${itree.data.size} entries for ${tree.data.size} rows"
+                val entries = itree.count()
+                val rows = tree.count()
+                if (entries != rows) problems += "${idx.name}: $entries entries for $rows rows"
                 var prev: Key? = null
-                for (e in itree.data) {
+                for (e in itree) {
                     if (idx.unique && prev != null) {
                         val a = prev.dropLast(1)
                         val b = e.key.dropLast(1)

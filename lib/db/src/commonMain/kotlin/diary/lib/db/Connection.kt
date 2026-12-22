@@ -29,23 +29,33 @@ import diary.lib.db.sql.Select
 import diary.lib.db.sql.Statement
 import diary.lib.db.sql.Update
 import diary.lib.db.storage.Row
-import diary.lib.db.storage.StoreState
-import diary.lib.db.storage.StoreWriter
+import diary.lib.db.storage.Snapshot
 import diary.lib.db.storage.TreeSource
+import diary.lib.db.storage.WriteTransaction
 
 /** The result of a statement that does not return rows (or whose rows were not asked for). */
 class ExecResult(val rowsAffected: Long, val lastInsertRowid: Long?)
 
 /**
  * Rows of a query, read one at a time with [next]. Column indexes are 0-based. A result reads the
- * snapshot it started with, so later writes do not change it.
+ * snapshot it started with, so later writes do not change it. It holds that snapshot until it is
+ * read to the end or closed: close results that are not read to the end.
  */
-class ResultSet internal constructor(val columns: List<String>, rows: Sequence<Row>) : AutoCloseable {
+class ResultSet internal constructor(val columns: List<String>, rows: Sequence<Row>, private var onDone: (() -> Unit)? = null) : AutoCloseable {
     private val it = rows.iterator()
     private var current: Row? = null
 
+    /** True if this result holds a snapshot (released when it is done). */
+    internal val holdsSnapshot: Boolean = onDone != null
+
+    private fun done() {
+        val f = onDone ?: return
+        onDone = null
+        f()
+    }
+
     fun next(): Boolean {
-        if (!it.hasNext()) { current = null; return false }
+        if (!it.hasNext()) { current = null; done(); return false }
         current = it.next()
         return true
     }
@@ -95,6 +105,7 @@ class ResultSet internal constructor(val columns: List<String>, rows: Sequence<R
 
     override fun close() {
         current = null
+        done()
     }
 }
 
@@ -171,7 +182,7 @@ internal class Outcome(val exec: ExecResult, val rows: ResultSet?)
  * A failed statement inside a transaction is undone on its own; the transaction stays open.
  */
 class Connection internal constructor(private val db: Database) : AutoCloseable {
-    private class Tx(val snapshot: StoreState, var writer: StoreWriter?)
+    private class Tx(val snapshot: Snapshot, var writer: WriteTransaction?)
 
     private var tx: Tx? = null
     private var closed = false
@@ -250,56 +261,90 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
         if (tx != null) throw TransactionStateException("cannot start a transaction within a transaction")
         if (mode == BeginMode.IMMEDIATE) {
             acquire()
-            val s = try { db.store.snapshot() } catch (e: Throwable) { db.store.writeLock.unlock(); throw e }
-            tx = Tx(s, StoreWriter(s))
+            try {
+                val s = db.store.acquire()
+                tx = try { Tx(s, db.store.begin(s)) } catch (e: Throwable) { db.store.release(s); throw e }
+            } catch (e: Throwable) {
+                db.store.writeLock.unlock()
+                throw e
+            }
         } else {
-            tx = Tx(db.store.snapshot(), null)
+            tx = Tx(db.store.acquire(), null)
         }
     }
 
     private fun commit() {
         val t = tx ?: throw TransactionStateException("cannot commit: no transaction is active")
         tx = null
-        val w = t.writer ?: return
         try {
-            db.store.commit(w)
+            val w = t.writer ?: return
+            try {
+                db.store.commit(w)
+            } finally {
+                db.store.writeLock.unlock()
+            }
         } finally {
-            db.store.writeLock.unlock()
+            db.store.release(t.snapshot)
         }
     }
 
     private fun rollback() {
         val t = tx ?: throw TransactionStateException("cannot roll back: no transaction is active")
         tx = null
+        db.store.release(t.snapshot)
         if (t.writer != null) db.store.writeLock.unlock()
     }
 
-    /** The state reads see: this transaction's changes, its snapshot, or the latest commit. */
-    private fun readSource(): TreeSource {
-        val t = tx ?: return db.store.snapshot()
-        return t.writer?.state ?: t.snapshot
+    /**
+     * Runs [block] on the state reads see: this transaction's changes, its snapshot, or the latest
+     * commit. The snapshot is held for the result [block] returns and released when it is done; if
+     * [block] returns no result (or throws), it is released at once.
+     */
+    private fun read(block: (TreeSource, onDone: () -> Unit) -> Outcome): Outcome {
+        val t = tx
+        val snapshot = if (t == null) db.store.acquire() else t.snapshot.also { db.store.retain(it) }
+        var released = false
+        val release = { if (!released) { released = true; db.store.release(snapshot) } }
+        val source: TreeSource = t?.writer?.view() ?: snapshot
+        try {
+            val out = block(source, release)
+            if (out.rows?.holdsSnapshot != true) release()
+            return out
+        } catch (e: Throwable) {
+            release()
+            throw e
+        }
     }
 
-    private fun <T> write(block: (StoreWriter) -> T): T {
+    private fun <T> write(block: (WriteTransaction) -> T): T {
         val t = tx
         if (t == null) {
             acquire()
             try {
-                val w = StoreWriter(db.store.snapshot())
-                val r = block(w)
-                db.store.commit(w)
-                return r
+                val s = db.store.acquire()
+                try {
+                    val w = db.store.begin(s)
+                    val r = block(w)
+                    db.store.commit(w)
+                    return r
+                } finally {
+                    db.store.release(s)
+                }
             } finally {
                 db.store.writeLock.unlock()
             }
         }
         val w = t.writer ?: run {
             acquire()
-            if (db.store.snapshot() !== t.snapshot) {
+            try {
+                if (db.store.currentSeq() != t.snapshot.seq) {
+                    throw DbBusyException("the database changed since this transaction started; roll back and retry")
+                }
+                db.store.begin(t.snapshot).also { t.writer = it }
+            } catch (e: Throwable) {
                 db.store.writeLock.unlock()
-                throw DbBusyException("the database changed since this transaction started; roll back and retry")
+                throw e
             }
-            StoreWriter(t.snapshot).also { t.writer = it }
         }
         val mark = w.mark()
         try {
@@ -370,28 +415,29 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
             is Begin -> { begin(stmt.mode); noRows() }
             Commit -> { commit(); noRows() }
             Rollback -> { rollback(); noRows() }
-            is Select, is Explain -> {
-                val src = readSource()
+            is Select, is Explain -> read { src, onDone ->
                 val a = analyze(ps, db.catalog(src))
                 val ev = Eval(params(ps, a))
-                val rs = when (a) {
-                    is Analysis.Query -> ResultSet(a.plan.outputs.map { it.name }, db.executor.select(src, a.plan, ev))
-                    is Analysis.ExplainQuery -> ResultSet(listOf("plan"), a.lines.asSequence().map { listOf(SqlValue.Text(it)) })
+                when (a) {
+                    is Analysis.Query -> {
+                        val rows = db.executor.select(src, a.plan, ev)
+                        if (wantRows) Outcome(ExecResult(0, null), ResultSet(a.plan.outputs.map { it.name }, rows, onDone))
+                        else { rows.forEach { _ -> }; noRows() }
+                    }
+                    is Analysis.ExplainQuery ->
+                        if (wantRows) Outcome(ExecResult(0, null), ResultSet(listOf("plan"), a.lines.asSequence().map { listOf(SqlValue.Text(it)) })) else noRows()
                     else -> error("unexpected analysis")
                 }
-                if (wantRows) Outcome(ExecResult(0, null), rs) else { while (rs.next()) {}; noRows() }
             }
-            is Pragma -> {
-                val src = readSource()
-                val rs = when (stmt.name) {
-                    "integrity_check" -> ResultSet(listOf("integrity_check"), db.executor.integrityCheck(src).asSequence().map { listOf(SqlValue.Text(it)) })
-                    "table_info" -> ResultSet(
-                        listOf("cid", "name", "type", "notnull", "dflt_value", "pk"),
-                        db.executor.tableInfo(db.catalog(src), stmt.argument ?: throw SqlSemanticException("PRAGMA table_info needs a table name")).asSequence(),
-                    )
+            is Pragma -> read { src, _ ->
+                // Read in full here, so the result needs no snapshot.
+                val rows = when (stmt.name) {
+                    "integrity_check" -> db.executor.integrityCheck(src).map { listOf<SqlValue>(SqlValue.Text(it)) }
+                    "table_info" -> db.executor.tableInfo(db.catalog(src), stmt.argument ?: throw SqlSemanticException("PRAGMA table_info needs a table name"))
                     else -> throw SqlSemanticException("unknown pragma: ${stmt.name}")
                 }
-                if (wantRows) Outcome(ExecResult(0, null), rs) else noRows()
+                val columns = if (stmt.name == "integrity_check") listOf("integrity_check") else listOf("cid", "name", "type", "notnull", "dflt_value", "pk")
+                if (wantRows) Outcome(ExecResult(0, null), ResultSet(columns, rows.asSequence())) else noRows()
             }
             is Insert, is Update, is Delete -> write { w ->
                 val a = analyze(ps, db.catalog(w)) as Analysis.Write
