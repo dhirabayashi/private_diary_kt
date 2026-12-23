@@ -179,14 +179,31 @@ class PagedState internal constructor(
         return out
     }
 
-    private companion object {
+    internal companion object {
         /** The version of trees that did not change since the DB was opened. */
-        val UNCHANGED = Any()
+        private val UNCHANGED = Any()
+
+        /** The state in [bytes], a whole DB file as [toFileBytes] makes it. */
+        fun ofFileBytes(bytes: ByteArray): PagedState {
+            val header = FileHeader.decode(bytes)
+            val size = header.pageSize
+            if (bytes.size.toLong() != header.pageCount.toLong() * size) throw DbCorruptException("the file does not have ${header.pageCount} pages")
+            val decoded = HashMap<Int, Page>()
+            val pages = object : PageSource {
+                override val geometry = PageGeometry(size)
+                override fun page(pageNo: Int): Page = decoded.getOrPut(pageNo) {
+                    if (pageNo !in 1 until header.pageCount) throw DbCorruptException("page $pageNo does not exist")
+                    PageCodec.decode(bytes.copyOfRange(pageNo * size, (pageNo + 1) * size), pageNo)
+                }
+            }
+            return PagedState(pages, header, PersistentSortedMap.empty())
+        }
     }
 }
 
 private class PagedTree(override val id: Int, private val pages: PageSource, info: TreeInfo, override val version: Any) : TreeReader {
     private val btree = info.btree
+    override val descending: List<Boolean> = info.descending
     override val counter: Long = info.counter
 
     override fun get(key: Key): Row? = btree[pages, key]
@@ -419,7 +436,19 @@ class PagedEngine private constructor(private val pages: PageStore, initial: Pag
             PagedEngine(pages, PagedState(source, header, PersistentSortedMap.empty()))
 
         /** Makes a new DB in the empty [pages]: the directory, and the schema tree in it. */
-        fun create(pages: PageStore): PagedEngine {
+        fun create(pages: PageStore): PagedEngine = create(pages, 0) { it.createTree(StorageEngine.SCHEMA_TREE, emptyList()) }
+
+        /** Makes a DB in the empty [pages] with the trees and the commit number of [from] (the migration from v1). */
+        fun copyOf(from: Snapshot, pages: PageStore): PagedEngine = create(pages, from.seq) { w ->
+            for (id in from.treeIds().sorted()) {
+                val t = from.tree(id)
+                w.createTree(id, t.descending)
+                for (e in t) w.put(id, e.key, e.value)
+                w.setCounter(id, t.counter)
+            }
+        }
+
+        private fun create(pages: PageStore, seq: Long, fill: (PagedWriter) -> Unit): PagedEngine {
             val nothing = object : PageSource {
                 override val geometry = pages.geometry
                 override fun page(pageNo: Int): Page = throw DbCorruptException("page $pageNo does not exist")
@@ -427,8 +456,8 @@ class PagedEngine private constructor(private val pages: PageStore, initial: Pag
             val header = FileHeader(pages.geometry.pageSize, 1, 0, DIRECTORY_PAGE, 0)
             val w = PagedWriter(PagedState(nothing, header, PersistentSortedMap.empty()))
             check(BTree.create(w, DIRECTORY_ORDER).root == DIRECTORY_PAGE)
-            w.createTree(StorageEngine.SCHEMA_TREE, emptyList())
-            return PagedEngine(pages, store(pages, w, 0))
+            fill(w)
+            return PagedEngine(pages, store(pages, w, seq))
         }
 
         private fun store(pages: PageStore, w: PagedWriter, seq: Long): PagedState {

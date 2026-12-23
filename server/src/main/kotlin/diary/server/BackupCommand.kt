@@ -52,7 +52,10 @@ import kotlin.time.Clock
  * Both commands open the DB themselves, so the server must be stopped, as for `diary passwd`.
  */
 private const val FORMAT = "private_diary_kt backup"
-private const val FORMAT_VERSION = 1L
+
+/** Version 1 has a DB of storage v1, version 2 one of storage v2. Both can be restored: opening the DB moves it to v2. */
+private const val FORMAT_VERSION = 2L
+private val READABLE_VERSIONS = 1L..FORMAT_VERSION
 private const val MANIFEST = "manifest.json"
 private const val DB = "diary.db"
 private const val IMAGES = "images/"
@@ -259,7 +262,7 @@ class RestoreCommand(out: OutputStream, err: OutputStream) : BackupCommands(out,
 
     /** Removes the work folder [dir] and the files a DB makes in it, nothing else. */
     private fun removeWork(dir: Path) {
-        for (n in listOf(DB, "$DB-wal", "$DB-tmp")) Files.deleteIfExists(dir.resolve(n))
+        for (n in listOf(DB, "$DB-wal", "$DB-tmp", "$DB.v1")) Files.deleteIfExists(dir.resolve(n))
         try {
             Files.deleteIfExists(dir)
         } catch (_: DirectoryNotEmptyException) {
@@ -279,7 +282,7 @@ class RestoreCommand(out: OutputStream, err: OutputStream) : BackupCommands(out,
         }
         if ((json?.get("format") as? JsonString)?.value != FORMAT) throw BackupException(notBackup)
         val version = (json["version"] as? JsonNumber)?.toLongOrNull()
-        if (version != FORMAT_VERSION) throw BackupException("このバージョンの diary では戻せない形式です（形式 $version）。新しい diary を使ってください")
+        if (version == null || version !in READABLE_VERSIONS) throw BackupException("このバージョンの diary では戻せない形式です（形式 $version）。新しい diary を使ってください")
         val images = (json["images"] as? JsonNumber)?.toLongOrNull() ?: throw ZipException("bad manifest")
         val missing = (json["missing_images"] as? JsonArray)?.items?.map { (it as? JsonString)?.value ?: throw ZipException("bad manifest") }
         return Manifest(images, missing.orEmpty().toSet())
@@ -322,7 +325,7 @@ class RestoreCommand(out: OutputStream, err: OutputStream) : BackupCommands(out,
         }
     }
 
-    /** Opens the copy of the DB as the server would (checksum, migrations, schema); its entries and image names. */
+    /** Opens the copy of the DB as the server would (checksum, move to storage v2, migrations, schema); its entries and image names. */
     private fun inspect(copy: Path, clock: Clock): Pair<Long, List<String>> = try {
         Database.open(copy).use { db ->
             openDataStore(db, clock)

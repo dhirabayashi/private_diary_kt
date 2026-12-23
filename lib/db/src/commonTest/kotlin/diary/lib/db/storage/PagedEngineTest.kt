@@ -268,4 +268,25 @@ class PagedEngineTest {
             assertEquals(listOf(listOf<SqlValue>(text("ok"))), c.queryList("PRAGMA integrity_check"))
         }
     }
+
+    @Test
+    fun treesThatDoNotMatchTheSchemaAreFound() {
+        val table = 2
+        val index = 3
+        fun problems(change: (WriteTransaction) -> Unit): List<String> {
+            val e = PagedEngine.create(MemoryPageStore())
+            return Database(e, DatabaseOptions()).use { db ->
+                db.withConnection { c ->
+                    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                    c.execute("CREATE INDEX t_v ON t (v DESC)")
+                }
+                e.write { assertEquals(setOf(1, table, index), it.treeIds()); change(it) }
+                db.withConnection { c -> c.queryList("PRAGMA integrity_check").map { (it[0] as SqlValue.Text).value } }
+            }
+        }
+        assertEquals(listOf("ok"), problems { it.setCounter(table, 5) })
+        assertEquals(listOf("tree 4 belongs to no table or index"), problems { it.createTree(4, emptyList()) })
+        assertEquals(listOf("the data of t_v is missing from the database file"), problems { it.dropTree(index) })
+        assertEquals(listOf("t_v: its data is sorted in another direction"), problems { it.dropTree(index); it.createTree(index, listOf(false)) })
+    }
 }

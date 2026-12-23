@@ -1,5 +1,6 @@
 package diary.lib.db
 
+import diary.lib.db.storage.WalPageStore
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createTempDirectory
@@ -17,8 +18,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * Storage v1 on disk (PLAN.md 2.3): reopening, WAL replay, torn writes, checkpoints interrupted at
- * each step, the lock, and refusing files that are not ours.
+ * A DB in files (PLAN.md 2.3): reopening, WAL replay, checkpoints interrupted at each step, the lock,
+ * and refusing files that are not ours. Torn and damaged commits are in `PagedFileDatabaseTest`.
  */
 @OptIn(kotlin.io.path.ExperimentalPathApi::class)
 class FileDatabaseTest {
@@ -56,7 +57,7 @@ class FileDatabaseTest {
                 c.execute("DELETE FROM t WHERE v = 'b'")
             }
         }
-        assertEquals(8L, wal.fileSize(), "closing folds the WAL into the snapshot")
+        assertEquals(WalPageStore.WAL_HEADER.toLong(), wal.fileSize(), "closing folds the WAL into the DB file")
         Database.open(path).use { db ->
             assertEquals(1, count(db))
             db.withConnection { c ->
@@ -81,48 +82,6 @@ class FileDatabaseTest {
     }
 
     @Test
-    fun aTornLastCommitIsDroppedAtEveryCutPoint() {
-        Database.open(path, noCheckpoint).use { db ->
-            db.withConnection { c ->
-                c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
-                c.execute("CREATE INDEX t_v ON t (v)")
-                for (i in 1..5) c.execute("INSERT INTO t (v) VALUES (?)", "row $i")
-                val before = wal.fileSize()
-                c.execute("INSERT INTO t (v) VALUES ('last'), ('one')")
-                val full = wal.readBytes()
-                for (cut in before.toInt()..full.size) {
-                    val copy = crashCopy("cut$cut", full.copyOf(cut))
-                    Database.open(copy).use { d ->
-                        assertEquals(if (cut == full.size) 7 else 5, count(d), "cut at $cut")
-                        ok(d)
-                    }
-                    // The torn bytes were cut off, so the WAL is clean for the next commit.
-                    Database.open(copy).use { d -> d.withConnection { it.execute("INSERT INTO t (v) VALUES ('after')") } }
-                    Database.open(copy).use { d -> assertEquals(if (cut == full.size) 8 else 6, count(d)) }
-                }
-            }
-        }
-    }
-
-    @Test
-    fun aCorruptedLastCommitIsDropped() {
-        Database.open(path, noCheckpoint).use { db ->
-            db.withConnection { c ->
-                c.execute("CREATE TABLE t (v INTEGER)")
-                c.execute("INSERT INTO t VALUES (1)")
-                val before = wal.fileSize().toInt()
-                c.execute("INSERT INTO t VALUES (2)")
-                val bytes = wal.readBytes()
-                for (i in before until bytes.size) {
-                    val bad = bytes.copyOf()
-                    bad[i] = (bad[i].toInt() xor 0x01).toByte()
-                    Database.open(crashCopy("flip$i", bad)).use { d -> assertEquals(1, count(d), "flip at $i") }
-                }
-            }
-        }
-    }
-
-    @Test
     fun aCheckpointInterruptedAtAnyStepRecovers() {
         val walBefore: ByteArray
         Database.open(path, noCheckpoint).use { db ->
@@ -132,7 +91,7 @@ class FileDatabaseTest {
             }
             walBefore = wal.readBytes()
         }
-        // close() wrote the new snapshot and emptied the WAL. Crash between the two steps: new snapshot, old WAL.
+        // close() wrote the DB file and emptied the WAL. Crash between the two steps: new DB file, old WAL.
         Database.open(crashCopy("between", walBefore)).use { assertEquals(10, count(it)); ok(it) }
         // Crash while writing the temp file: it is ignored and removed.
         val d = crashCopy("tmp")
@@ -146,12 +105,12 @@ class FileDatabaseTest {
 
     @Test
     fun checkpointsHappenWhenTheWalGrows() {
-        Database.open(path, DatabaseOptions(checkpointWalBytes = 2_000)).use { db ->
+        Database.open(path, DatabaseOptions(checkpointWalBytes = 20_000)).use { db ->
             db.withConnection { c ->
                 c.execute("CREATE TABLE t (v TEXT)")
                 repeat(100) { c.execute("INSERT INTO t VALUES (?)", "x".repeat(50)) }
             }
-            assertTrue(wal.fileSize() < 2_000)
+            assertTrue(wal.fileSize() < 20_000)
             Database.open(crashCopy("c")).use { assertEquals(100, count(it)) }
         }
     }
@@ -251,24 +210,6 @@ class FileDatabaseTest {
     }
 
     @Test
-    fun aFailedWalResetDoesNotBreakTheNextOpen() {
-        Database.open(path, DatabaseOptions(checkpointWalBytes = 300)).use { db ->
-            db.withConnection { c ->
-                c.execute("CREATE TABLE t (v TEXT)")
-                FilePersistence.failWalHeaderWriteForTest = true
-                try {
-                    // Each checkpoint writes the snapshot, empties the WAL and then fails.
-                    repeat(30) { c.execute("INSERT INTO t VALUES (?)", "x".repeat(40)) }
-                } finally {
-                    FilePersistence.failWalHeaderWriteForTest = false
-                }
-                c.execute("INSERT INTO t VALUES ('last')")
-            }
-            Database.open(crashCopy("reset")).use { assertEquals(31, count(it)); ok(it) }
-        }
-    }
-
-    @Test
     fun anSqliteFileIsRefusedUntouched() {
         val sqlite = "SQLite format 3\u0000".encodeToByteArray() + ByteArray(100)
         path.writeBytes(sqlite)
@@ -315,7 +256,7 @@ class FileDatabaseTest {
         val rnd = Random(2026)
         val model = HashMap<Long, String>()
         var current = path
-        var db = Database.open(current, DatabaseOptions(checkpointWalBytes = 3_000))
+        var db = Database.open(current, DatabaseOptions(checkpointWalBytes = 30_000))
         db.withConnection { it.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)"); it.execute("CREATE INDEX t_v ON t (v)") }
         fun check(d: Database) {
             val rows = d.withConnection { c -> c.queryList("SELECT id, v FROM t ORDER BY id") }
@@ -355,10 +296,10 @@ class FileDatabaseTest {
                     val copy = crashCopy("step$step", from = current)
                     db.close()
                     current = copy
-                    db = Database.open(current, DatabaseOptions(checkpointWalBytes = 3_000))
+                    db = Database.open(current, DatabaseOptions(checkpointWalBytes = 30_000))
                     check(db)
                 }
-                1 -> { db.close(); db = Database.open(current, DatabaseOptions(checkpointWalBytes = 3_000)); check(db) }
+                1 -> { db.close(); db = Database.open(current, DatabaseOptions(checkpointWalBytes = 30_000)); check(db) }
             }
         }
         check(db)

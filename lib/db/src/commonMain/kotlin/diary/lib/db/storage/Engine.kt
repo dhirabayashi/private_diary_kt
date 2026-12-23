@@ -5,9 +5,9 @@ import diary.lib.db.SqlValue
 
 /*
  * The boundary between the storage engine and the layers above it (PLAN.md 2.3, "層の境界"). The
- * executor, the catalog and the connection see only these interfaces; storage v1 (Store.kt:
- * in-memory trees and a logical WAL) and storage v2 (PagedEngine.kt: B+ trees of pages) are two
- * implementations of them.
+ * executor, the catalog and the connection see only these interfaces. The engine is storage v2
+ * (PagedEngine.kt: B+ trees of pages); of storage v1 (Store.kt) only the reading side is left, for the
+ * migration of its files.
  */
 
 typealias Key = List<SqlValue>
@@ -28,6 +28,9 @@ class KeyComparator(private val descending: BooleanArray) : Comparator<Key> {
 /** One tree (a table keyed by rowid, or an index) as of one state, read-only. Iterates in key order. */
 interface TreeReader : Iterable<Map.Entry<Key, Row>> {
     val id: Int
+
+    /** Direction of each key column (missing trailing entries are ascending). */
+    val descending: List<Boolean>
 
     /** The largest rowid ever used (AUTOINCREMENT). */
     val counter: Long
@@ -63,6 +66,26 @@ interface TreeSource {
 
     /** Problems in how the trees are stored (`PRAGMA integrity_check`); empty if none. */
     fun checkStorage(): List<String>
+}
+
+/** The first difference between the trees of [a] and [b] (numbers, directions, counters, contents), or null. */
+internal fun firstDifference(a: TreeSource, b: TreeSource): String? {
+    if (a.treeIds() != b.treeIds()) return "the trees are ${a.treeIds().sorted()} and ${b.treeIds().sorted()}"
+    for (id in a.treeIds().sorted()) {
+        val s = a.tree(id)
+        val t = b.tree(id)
+        if (s.descending != t.descending) return "tree $id has other key directions"
+        if (s.counter != t.counter) return "tree $id has another counter"
+        val i = s.iterator()
+        val j = t.iterator()
+        while (i.hasNext() && j.hasNext()) {
+            val x = i.next()
+            val y = j.next()
+            if (x.key != y.key || x.value != y.value) return "tree $id differs at key ${x.key}"
+        }
+        if (i.hasNext() || j.hasNext()) return "tree $id has another number of entries"
+    }
+    return null
 }
 
 /** One committed version of the whole DB. [seq] counts commits since the DB was created. */

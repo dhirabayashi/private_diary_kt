@@ -66,6 +66,11 @@ class AppTest {
             assertFailsWith<diary.lib.db.DbLockedException> { Database.open(db) }
             container.close()
             Database.open(db).close()
+            // The old file that a move from storage v1 left is mentioned at every start.
+            val kept = java.nio.file.Files.write(dir.resolve("diary.db.v1"), byteArrayOf(1))
+            val logs = MemoryLogSink()
+            appContainer(AppConfig(r), Logger("t", logs)).close()
+            assertTrue(logs.lines.any { kept.toString() in it }, logs.lines.toString())
             // An SQLite file at the path stops startup.
             java.nio.file.Files.write(dir.resolve("old.db"), "SQLite format 3\u0000".encodeToByteArray() + ByteArray(84))
             val r2 = ConfigReader(ConfigSource(mapOf("DIARY_DB_PATH" to dir.resolve("old.db").toString()), emptyList()))

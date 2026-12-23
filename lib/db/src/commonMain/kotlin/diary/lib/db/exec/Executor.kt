@@ -546,13 +546,14 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     }
 
     /**
-     * Checks how the trees are stored, then every table against its constraints and every index
-     * against its table. Returns problems, or ["ok"]. If the storage is damaged, only that is
+     * Checks how the trees are stored and that they are those of the schema, then every table against its constraints and every index
+     * against its table. Returns problems, or ["ok"]. If the trees are damaged, only that is
      * reported: the rows cannot be trusted (or read) then.
      */
     fun integrityCheck(src: TreeSource): List<String> {
         src.checkStorage().let { if (it.isNotEmpty()) return it }
         val catalog = catalogOf(src)
+        catalog.treeProblems(src).let { if (it.isNotEmpty()) return it }
         val problems = ArrayList<String>()
         val ev = Eval(emptyList())
         for (t in catalog.allTables()) {

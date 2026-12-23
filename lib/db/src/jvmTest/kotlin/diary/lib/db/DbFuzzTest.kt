@@ -98,7 +98,7 @@ class DbFuzzTest {
     private val walMagic = Codec.WAL_MAGIC.size
 
     /** A database file and a WAL (as a crash leaves them), with the app's tables and some data. */
-    private fun files(open: (Path, DatabaseOptions) -> Database = { p, o -> Database.open(p, o) }): Pair<ByteArray, ByteArray> {
+    private fun files(open: (Path, DatabaseOptions) -> Database): Pair<ByteArray, ByteArray> {
         val d = createTempDirectory(dir, "src")
         val path = d.resolve("diary.db")
         val db = open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE))
@@ -138,13 +138,13 @@ class DbFuzzTest {
         }
     }
 
-    private fun openDamaged(snapshot: ByteArray, wal: ByteArray, open: (Path) -> Database = { Database.open(it) }): String {
+    private fun openDamaged(snapshot: ByteArray, wal: ByteArray): String {
         val d = createTempDirectory(dir, "run")
         try {
             val path = d.resolve("diary.db")
             Files.write(path, snapshot)
             Files.write(d.resolve("diary.db-wal"), wal)
-            return open(path).use { db ->
+            return Database.open(path).use { db ->
                 db.withConnection { c ->
                     val check = c.queryList("PRAGMA integrity_check")
                     // Read every row of the tables that were made (damage may have lost one).
@@ -162,10 +162,12 @@ class DbFuzzTest {
         }
     }
 
+    /** Files of storage v1, which opening moves to v2. */
     @Test
     fun damagedFiles() {
-        val (snapshot, wal) = files()
-        val rejects = { t: Throwable -> t is DbCorruptException || t is SqliteFileException }
+        val (snapshot, wal) = files { p, o -> Database.openV1(p, o) }
+        // Damage can make a key longer than v2 takes: then the DB is not moved.
+        val rejects = { t: Throwable -> t is DbCorruptException || t is SqliteFileException || t is DbException && "cannot be moved" in t.message.orEmpty() }
         Fuzz.run(Fuzz.Target("db-snapshot", listOf(snapshot), maxLength = 64 * 1024, weight = 0.3, rejects = rejects) { input ->
             fixSnapshotCrc(input)
             openDamaged(input, wal)
@@ -204,19 +206,18 @@ class DbFuzzTest {
 
     @Test
     fun damagedPagedFiles() {
-        val (db, wal) = files { p, o -> Database.openPaged(p, o) }
+        val (db, wal) = files { p, o -> Database.open(p, o) }
         val rejects = { t: Throwable -> t is DbCorruptException || t is SqliteFileException }
-        val open = { p: Path -> Database.openPaged(p) }
         // Page types and small page numbers: damage that looks like structure.
         val tokens = listOf(byteArrayOf(0, 0, 0, 1), byteArrayOf(0, 0, 0, 2), byteArrayOf(0, 0, 0, 3), byteArrayOf(1), byteArrayOf(2), byteArrayOf(3), byteArrayOf(4), byteArrayOf(5))
         val empty = ByteArray(0)
         Fuzz.run(Fuzz.Target("db-pages", listOf(db), tokens, maxLength = 512 * 1024, weight = 0.3, rejects = rejects) { input ->
             for (no in 0 until input.size / page) fixPageCrc(input, no * page, no)
-            openDamaged(input, empty, open)
+            openDamaged(input, empty)
         })
         Fuzz.run(Fuzz.Target("db-page-wal", listOf(wal), tokens, maxLength = 512 * 1024, weight = 0.3, rejects = rejects) { input ->
             fixWalFrames(input)
-            openDamaged(db, input, open)
+            openDamaged(db, input)
         })
     }
 }

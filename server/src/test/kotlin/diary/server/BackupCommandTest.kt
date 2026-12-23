@@ -102,6 +102,29 @@ class BackupCommandTest {
         }
     }
 
+    /** A backup made by the last version with storage v1 (invented entries). */
+    @Test
+    fun aBackupOfTheOldFormatIsRestored() {
+        val old = root.resolve("old.zip").also { it.writeBytes(javaClass.getResourceAsStream("/v1/backup.zip")!!.use { s -> s.readBytes() }) }
+        val to = Place("to")
+        val r = restore(to, old)
+        assertEquals(0, r.code, r.err)
+        assertTrue("日記 2 件、画像 1 枚" in r.out, r.out)
+        val (entries, images, credentials) = to.rows()
+        assertEquals("7, 2024-03-15, 架空の日記の本文, 4, 2024-03-15T01:02:03+09:00, 2024-03-16T01:02:03+09:00", entries[0].joinToString(", "))
+        assertEquals("長い本文。".repeat(2000), entries[1][2].toString())
+        assertContentEquals(byteArrayOf(1, 2, 3), to.images.resolve(images.single()[2].toString()).readBytes())
+        assertEquals(1, credentials.size)
+        // The DB in place is of the new format, and nothing else is left: the backup is the old copy.
+        assertEquals(2, to.db.readBytes()[7])
+        assertEquals(setOf("diary.db", "diary.db-wal", "images"), to.dir.listDirectoryEntries().map { it.name }.toSet())
+
+        assertEquals(0, backup(to).code)
+        val again = Place("again")
+        assertEquals(0, restore(again, made()).code)
+        assertEquals(to.rows(), again.rows())
+    }
+
     @Test
     fun anExistingDiaryIsNotOverwritten() {
         val (from, _) = diary("from")
@@ -209,8 +232,10 @@ class BackupCommandTest {
         val escape = restore(to, zip("manifest.json" to manifest, "diary.db" to "x", "images/../../evil.png" to "x"))
         assertEquals(1, escape.code)
         assertTrue("unexpected entry" in escape.err, escape.err)
-        val newer = restore(to, zip("manifest.json" to manifest.replace("\"version\":1", "\"version\":2")))
-        assertTrue("新しい diary" in newer.err, newer.err)
+        for (v in listOf("0", "3", "\"2\"")) {
+            val newer = restore(to, zip("manifest.json" to manifest.replace("\"version\":1", "\"version\":$v")))
+            assertTrue("新しい diary" in newer.err, newer.err)
+        }
         assertTrue(to.dir.listDirectoryEntries().isEmpty())
     }
 

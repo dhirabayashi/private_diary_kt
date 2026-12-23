@@ -15,6 +15,7 @@ import diary.lib.db.sql.TableConstraint
 import diary.lib.db.storage.Row
 import diary.lib.db.storage.StorageEngine
 import diary.lib.db.storage.TreeReader
+import diary.lib.db.storage.TreeSource
 
 /** Name lookups ignore ASCII case, like SQLite. */
 internal fun norm(name: String): String = name.lowercase()
@@ -112,6 +113,27 @@ class Catalog private constructor(
             if (tree !in trees) throw DbCorruptException("the data of $name is missing from the database file")
             if (!used.add(tree)) throw DbCorruptException("$name shares its data with another object in the database file")
         }
+    }
+
+    /**
+     * Where the trees of [src] and the schema disagree (`PRAGMA integrity_check`): what [checkTrees]
+     * looks for, trees that belong to nothing, and trees sorted in another direction than their index.
+     */
+    fun treeProblems(src: TreeSource): List<String> {
+        val ids = src.treeIds()
+        try {
+            checkTrees(ids)
+        } catch (e: DbCorruptException) {
+            return listOf(e.message ?: "the trees do not match the schema")
+        }
+        val want = tables.values.associate { it.treeId to (it.name to emptyList<Boolean>()) } + indexes.values.associate { it.treeId to (it.name to it.descending) }
+        val problems = ArrayList<String>()
+        for (id in ids.sorted()) {
+            val owner = want[id]
+            if (owner == null) problems += "tree $id belongs to no table or index"
+            else if (src.tree(id).descending != owner.second) problems += "${owner.first}: its data is sorted in another direction"
+        }
+        return problems
     }
 
     /** Foreign keys in other (or the same) tables that point at [parent]. */

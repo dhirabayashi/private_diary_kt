@@ -21,7 +21,7 @@ internal fun writeFully(ch: FileChannel, bytes: ByteArray, at: Long) {
 
 /**
  * The files of one DB, held by this process alone: `<path>`, `<path>-wal` (open, and locked for as long
- * as the DB is; see [Database.Companion.open]) and `<path>-tmp`. Shared by storage v1 and v2.
+ * as the DB is; see [open]) and `<path>-tmp`.
  */
 internal class LockedFiles private constructor(
     val path: Path,
@@ -36,14 +36,26 @@ internal class LockedFiles private constructor(
     val walPath: Path = walPathOf(path)
     val tmpPath: Path = tmpPathOf(path)
 
-    /** Puts [bytes] in place of `<path>`: temp file, fsync, rename, fsync the directory. */
-    fun replaceDb(bytes: ByteArray) {
+    /**
+     * Puts [bytes] in place of [target] (`<path>` or a file beside it): temp file, fsync, rename, fsync
+     * the directory. After a crash [target] is the old file or the whole new one.
+     */
+    fun replace(target: Path, bytes: ByteArray) {
         val dir = path.parent
-        FileChannel.open(tmpPath, setOf(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE), *OwnerOnly.fileIn(dir)).use { ch ->
-            writeFully(ch, bytes, 0)
-            Durability.syncFile(ch)
+        try {
+            FileChannel.open(tmpPath, setOf(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE), *OwnerOnly.fileIn(dir)).use { ch ->
+                writeFully(ch, bytes, 0)
+                Durability.syncFile(ch)
+            }
+            Files.move(tmpPath, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: IOException) {
+            try {
+                Files.deleteIfExists(tmpPath)
+            } catch (e2: IOException) {
+                e.addSuppressed(e2) // removed on the next open
+            }
+            throw e
         }
-        Files.move(tmpPath, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         Durability.syncDirectory(dir)
     }
 

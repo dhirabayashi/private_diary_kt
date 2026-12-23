@@ -21,7 +21,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/** Storage v2 on real files (PLAN.md 2.3, "M8 の設計"). Power loss at every step is in `WalPageStoreTest`. */
+/**
+ * Storage v2 on real files (PLAN.md 2.3, "M8 の設計"). Power loss at every step is in
+ * `WalPageStoreTest`; `FileDatabaseTest` has what does not depend on the format.
+ */
 @OptIn(kotlin.io.path.ExperimentalPathApi::class)
 class PagedFileDatabaseTest {
     private val dir: Path = createTempDirectory("dbtest2")
@@ -49,7 +52,7 @@ class PagedFileDatabaseTest {
     @Test
     fun dataSurvivesCloseAndReopen() {
         val long = "日記の本文。".repeat(3000)
-        Database.openPaged(path).use { db ->
+        Database.open(path).use { db ->
             db.withConnection { c ->
                 c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
                 c.execute("CREATE UNIQUE INDEX t_id ON t (id DESC)")
@@ -58,7 +61,7 @@ class PagedFileDatabaseTest {
             }
         }
         assertEquals(WalPageStore.WAL_HEADER.toLong(), wal.fileSize(), "closing folds the WAL into the DB file")
-        Database.openPaged(path, DatabaseOptions(bufferPoolPages = 1)).use { db ->
+        Database.open(path, DatabaseOptions(bufferPoolPages = 1)).use { db ->
             db.withConnection { c ->
                 assertEquals(long, (c.queryList("SELECT v FROM t").single().single() as SqlValue.Text).value)
                 assertEquals(3, c.execute("INSERT INTO t (v) VALUES ('c')").lastInsertRowid)
@@ -70,7 +73,7 @@ class PagedFileDatabaseTest {
 
     @Test
     fun aTornOrDamagedLastCommitIsDropped() {
-        Database.openPaged(path, noCheckpoint).use { db ->
+        Database.open(path, noCheckpoint).use { db ->
             db.withConnection { c ->
                 c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
                 for (i in 1..5) c.execute("INSERT INTO t (v) VALUES (?)", "row $i")
@@ -82,16 +85,16 @@ class PagedFileDatabaseTest {
                 for (cut in cuts.filter { it in before..full.size }.toSet()) {
                     val copy = crashCopy("cut$cut", full.copyOf(cut))
                     val want = if (cut == full.size) 7L else 5L
-                    Database.openPaged(copy).use { d ->
+                    Database.open(copy).use { d ->
                         assertEquals(want, count(d), "cut at $cut")
                         d.withConnection { it.execute("INSERT INTO t (v) VALUES ('after')") }
                     }
-                    Database.openPaged(copy).use { d -> assertEquals(want + 1, count(d)); ok(d) }
+                    Database.open(copy).use { d -> assertEquals(want + 1, count(d)); ok(d) }
                 }
                 val flips = (before until full.size step 131) + (before until full.size step frame).flatMap { it until it + 20 }
                 for (i in flips.toSet()) {
                     val bad = full.copyOf().also { it[i] = (it[i].toInt() xor 0x10).toByte() }
-                    Database.openPaged(crashCopy("flip$i", bad)).use { d -> assertEquals(5, count(d), "flip at $i") }
+                    Database.open(crashCopy("flip$i", bad)).use { d -> assertEquals(5, count(d), "flip at $i") }
                 }
             }
         }
@@ -99,7 +102,7 @@ class PagedFileDatabaseTest {
 
     @Test
     fun onlyChangedPagesAreWritten() {
-        Database.openPaged(path, noCheckpoint).use { db ->
+        Database.open(path, noCheckpoint).use { db ->
             db.withConnection { c ->
                 c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
                 c.transaction { repeat(3000) { c.execute("INSERT INTO t (v) VALUES (?)", "x".repeat(500)) } }
@@ -115,14 +118,14 @@ class PagedFileDatabaseTest {
     fun deletedTextIsGoneFromTheFiles() {
         val short = "秘密の短い日記"
         val long = "秘密の長い日記。"
-        Database.openPaged(path).use { db ->
+        Database.open(path).use { db ->
             db.withConnection { c ->
                 c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
                 c.execute("INSERT INTO t VALUES (1, ?), (2, ?), (3, 'kept')", short, long.repeat(2000))
             }
         }
         assertTrue(short in path.readBytes().decodeToString() && long in path.readBytes().decodeToString())
-        Database.openPaged(path).use { db -> db.withConnection { it.execute("DELETE FROM t WHERE id < 3") } }
+        Database.open(path).use { db -> db.withConnection { it.execute("DELETE FROM t WHERE id < 3") } }
         for (f in listOf(path, wal)) {
             val s = f.readBytes().decodeToString()
             assertFalse(short in s || "長い日記" in s, "$f")
@@ -133,45 +136,34 @@ class PagedFileDatabaseTest {
     @Test
     fun theDatabaseIsLockedAndForItsOwnerOnly() {
         fun perms(p: Path) = java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(p))
-        Database.openPaged(path).use {
-            assertFailsWith<DbLockedException> { Database.openPaged(path) }
+        Database.open(path).use {
             assertFailsWith<DbLockedException> { Database.open(path) }
             assertEquals("rw-------", perms(path))
             assertEquals("rw-------", perms(wal))
         }
-        Database.openPaged(path).close()
+        Database.open(path).close()
     }
 
     @Test
     fun filesOfOtherFormatsAreRefusedAndReleased() {
         path.writeBytes("SQLite format 3\u0000".encodeToByteArray() + ByteArray(100))
-        assertFailsWith<SqliteFileException> { Database.openPaged(path) }
+        assertFailsWith<SqliteFileException> { Database.open(path) }
         assertFalse(wal.exists())
         path.writeBytes("hello".encodeToByteArray())
-        repeat(2) { assertFailsWith<DbCorruptException> { Database.openPaged(path) } }
+        repeat(2) { assertFailsWith<DbCorruptException> { Database.open(path) } }
         Files.delete(path)
         Files.delete(wal)
-        // v1 until the migration exists: refused, and left as it is.
-        Database.open(path).close()
-        val v1 = path.readBytes() to wal.readBytes()
-        assertFailsWith<DbCorruptException> { Database.openPaged(path) }
-        assertTrue(v1.first.contentEquals(path.readBytes()) && v1.second.contentEquals(wal.readBytes()))
-        Database.open(path).close()
-        // And v2 files by v1.
-        Files.delete(path)
-        Files.delete(wal)
-        Database.openPaged(path, noCheckpoint).use { db ->
+        Database.open(path, noCheckpoint).use { db ->
             db.withConnection { it.execute("CREATE TABLE t (v INTEGER)") }
             val orphan = crashCopy("orphan")
-            assertFailsWith<DbCorruptException> { Database.open(orphan) }
             Files.delete(orphan)
-            assertFailsWith<DbCorruptException> { Database.openPaged(orphan) }
+            assertFailsWith<DbCorruptException> { Database.open(orphan) }
         }
     }
 
     @Test
     fun closeGivesUpOnAWriterThatDoesNotFinish() {
-        val db = Database.openPaged(path, DatabaseOptions(busyTimeoutMillis = 200))
+        val db = Database.open(path, DatabaseOptions(busyTimeoutMillis = 200))
         db.withConnection { it.execute("CREATE TABLE t (v INTEGER)"); it.execute("INSERT INTO t VALUES (1)") }
         val inside = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -188,14 +180,14 @@ class PagedFileDatabaseTest {
         release.countDown()
         writer.join()
         assertTrue(failure.get() is DbClosedException, "the late commit fails: ${failure.get()}")
-        Database.openPaged(path).use { assertEquals(1, count(it)); ok(it) }
+        Database.open(path).use { assertEquals(1, count(it)); ok(it) }
     }
 
     /** Each transaction moves an amount between rows, so every consistent state has the same sum. */
     @Test
     fun readersSeeConsistentStatesWhileCommitsAndCheckpointsRun() {
         val rows = 300
-        Database.openPaged(path, DatabaseOptions(checkpointWalBytes = 60_000, bufferPoolPages = 8)).use { db ->
+        Database.open(path, DatabaseOptions(checkpointWalBytes = 60_000, bufferPoolPages = 8)).use { db ->
             db.withConnection { c ->
                 c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad TEXT)")
                 c.transaction { for (i in 1..rows) c.execute("INSERT INTO t VALUES (?, 100, ?)", i, "p".repeat(300)) }
@@ -247,7 +239,7 @@ class PagedFileDatabaseTest {
             assertEquals(0, db.openSnapshots())
             ok(db)
         }
-        Database.openPaged(path).use { ok(it); assertEquals(rows.toLong(), count(it)) }
+        Database.open(path).use { ok(it); assertEquals(rows.toLong(), count(it)) }
     }
 
     @Test
@@ -255,9 +247,9 @@ class PagedFileDatabaseTest {
         val rnd = Random(2027)
         var at = path
         val options = DatabaseOptions(checkpointWalBytes = 100_000, bufferPoolPages = 20)
-        var db = Database.openPaged(at, options)
+        var db = Database.open(at, options)
         Files.createDirectory(dir.resolve("v1"))
-        Database.open(dir.resolve("v1/diary.db")).use { model ->
+        Database.openV1(dir.resolve("v1/diary.db")).use { model ->
             fun both(sql: String, vararg p: Any?) {
                 val a = runCatching { model.withConnection { it.execute(sql, *p).rowsAffected } }
                 val b = runCatching { db.withConnection { it.execute(sql, *p).rowsAffected } }
@@ -283,8 +275,8 @@ class PagedFileDatabaseTest {
                     else -> both("INSERT INTO kid (t) VALUES (?)", id)
                 }
                 when (rnd.nextInt(50)) {
-                    0 -> { val copy = crashCopy("s$step", from = at); db.close(); at = copy; db = Database.openPaged(at, options); compare() }
-                    1 -> { db.close(); db = Database.openPaged(at, options); compare() }
+                    0 -> { val copy = crashCopy("s$step", from = at); db.close(); at = copy; db = Database.open(at, options); compare() }
+                    1 -> { db.close(); db = Database.open(at, options); compare() }
                 }
             }
             compare()

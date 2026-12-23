@@ -28,6 +28,7 @@ import diary.framework.web.WebApp
 import diary.framework.web.WebErrors
 import diary.framework.web.webApp
 import diary.lib.db.Database
+import diary.lib.db.keptV1Files
 import diary.lib.db.open
 import diary.lib.http.HttpResponse
 import diary.lib.log.Logger
@@ -165,7 +166,13 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
     single { log }
     // Opened at startup so that a locked DB or an SQLite file at DIARY_DB_PATH stops the server at once.
     // Closed (with a final checkpoint) when the container closes on shutdown.
-    single<Database> { Database.open(get<AppConfig>().dbPath) }
+    single<Database> {
+        val path = get<AppConfig>().dbPath
+        Database.open(path).also {
+            // The move to the new file format (PLAN.md 2.3) keeps the old file, which has the whole diary up to then.
+            for (f in Database.keptV1Files(path)) log.info("the database file from before the move to the new format is still there; delete it once the diary looks right", "path" to f.toString())
+        }
+    }
     single<DataStore> { openDataStore(get(), clock) }
     single { ImageStore(java.nio.file.Path.of(get<AppConfig>().imageDir)) }
     single { ImageService(get(), get(), clock) }
