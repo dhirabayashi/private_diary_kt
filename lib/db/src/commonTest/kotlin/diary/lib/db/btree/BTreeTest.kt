@@ -77,35 +77,47 @@ class BTreeTest {
         }
     }
 
+    // One test per setup: together they come close to the time limit of a test on Node.
     @Test
-    fun matchesTheModelUnderRandomWritesAndDeletes() {
-        for ((n, s) in setups.withIndex()) {
-            val rnd = Random(1000 + n)
-            val pages = MemoryPages(s.pageSize)
-            val cmp = KeyComparator(s.descending.toBooleanArray())
-            val tree = BTree.create(pages, cmp)
-            var model = PersistentSortedMap.empty<Key, Row>(cmp)
-            for (step in 1..2500) {
-                // Grow first, then shrink, so that splits and then merges happen at every level.
-                val deleting = rnd.nextInt(100) < if (step < 1500) 25 else 75
-                if (deleting) {
-                    val k = if (model.isEmpty() || rnd.nextInt(5) == 0) s.key(rnd) else model.asSequence().drop(rnd.nextInt(model.size)).first().key
-                    assertEquals(model.containsKey(k), tree.delete(pages, k), "delete at step $step")
-                    model = model.remove(k)
-                } else {
-                    val k = s.key(rnd)
-                    val r = row(rnd)
-                    tree.put(pages, k, r)
-                    model = model.put(k, r)
-                }
-                if (step % 250 == 0) assertMatches(tree, pages, model, cmp, s.descending.firstOrNull() ?: false, rnd, s.key)
+    fun matchesTheModelWithRowidKeysOnSmallPages() = matchesTheModel(0)
+
+    @Test
+    fun matchesTheModelWithRowidKeys() = matchesTheModel(1)
+
+    @Test
+    fun matchesTheModelWithIndexKeysOnSmallPages() = matchesTheModel(2)
+
+    @Test
+    fun matchesTheModelWithIndexKeys() = matchesTheModel(3)
+
+    /** Random writes and deletes. */
+    private fun matchesTheModel(n: Int) {
+        val s = setups[n]
+        val rnd = Random(1000 + n)
+        val pages = MemoryPages(s.pageSize)
+        val cmp = KeyComparator(s.descending.toBooleanArray())
+        val tree = BTree.create(pages, cmp)
+        var model = PersistentSortedMap.empty<Key, Row>(cmp)
+        for (step in 1..2500) {
+            // Grow first, then shrink, so that splits and then merges happen at every level.
+            val deleting = rnd.nextInt(100) < if (step < 1500) 25 else 75
+            if (deleting) {
+                val k = if (model.isEmpty() || rnd.nextInt(5) == 0) s.key(rnd) else model.asSequence().drop(rnd.nextInt(model.size)).first().key
+                assertEquals(model.containsKey(k), tree.delete(pages, k), "delete at step $step")
+                model = model.remove(k)
+            } else {
+                val k = s.key(rnd)
+                val r = row(rnd)
+                tree.put(pages, k, r)
+                model = model.put(k, r)
             }
-            // Delete everything that is left: only the root remains, an empty leaf.
-            for (e in model.toList()) assertTrue(tree.delete(pages, e.key))
-            model = PersistentSortedMap.empty(cmp)
-            assertMatches(tree, pages, model, cmp, s.descending.firstOrNull() ?: false, rnd, s.key)
-            assertEquals(setOf(tree.root), pages.used)
+            if (step % 250 == 0) assertMatches(tree, pages, model, cmp, s.descending.firstOrNull() ?: false, rnd, s.key)
         }
+        // Delete everything that is left: only the root remains, an empty leaf.
+        for (e in model.toList()) assertTrue(tree.delete(pages, e.key))
+        model = PersistentSortedMap.empty(cmp)
+        assertMatches(tree, pages, model, cmp, s.descending.firstOrNull() ?: false, rnd, s.key)
+        assertEquals(setOf(tree.root), pages.used)
     }
 
     @Test

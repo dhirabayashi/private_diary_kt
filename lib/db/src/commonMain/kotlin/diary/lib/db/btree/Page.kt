@@ -18,6 +18,7 @@ import diary.lib.zip.Crc32
  *             (tag 0: the row's values; tag 1: row length varint, first overflow page u32)
  * - interior: key count u16, first child u32, then (key, child u32) per key
  * - overflow: next page u32 (0 = last), length u16, bytes
+ * - free list: next page u32 (0 = last), count u16, free page numbers u32
  * The rest of the page is zero.
  */
 
@@ -36,6 +37,9 @@ class PageGeometry(val pageSize: Int) {
     /** Bytes of row data one overflow page holds. */
     val overflowCapacity: Int = pageSize - OVERFLOW_HEADER
 
+    /** Free page numbers one page of the free list holds. */
+    val freeListCapacity: Int = (pageSize - FREE_LIST_HEADER) / 4
+
     /** A non-root page smaller than this is merged with or refilled from a sibling. */
     val underflowBytes: Int = pageSize / 3
 
@@ -44,6 +48,7 @@ class PageGeometry(val pageSize: Int) {
         const val LEAF_HEADER = 4 + 1 + 2
         const val INTERIOR_HEADER = 4 + 1 + 2 + 4
         const val OVERFLOW_HEADER = 4 + 1 + 4 + 2
+        const val FREE_LIST_HEADER = 4 + 1 + 4 + 2
     }
 }
 
@@ -85,6 +90,11 @@ class OverflowPage(val next: Int, val data: ByteArray) : Page() {
     override val encodedSize: Int get() = PageGeometry.OVERFLOW_HEADER + data.size
 }
 
+/** One page of the free list: [pages] are free, and so is this page itself once [pages] is empty. */
+class FreeListPage(val next: Int, val pages: List<Int>) : Page() {
+    override val encodedSize: Int get() = PageGeometry.FREE_LIST_HEADER + pages.size * 4
+}
+
 internal fun varintSize(v: Long): Int {
     var n = 1
     var x = v ushr 7
@@ -102,6 +112,7 @@ object PageCodec {
     private const val T_LEAF = 1
     private const val T_INTERIOR = 2
     private const val T_OVERFLOW = 3
+    private const val T_FREE_LIST = 4
     private const val P_INLINE = 0
     private const val P_OVERFLOW = 1
 
@@ -135,6 +146,12 @@ object PageCodec {
                 w.u32(page.next.toLong())
                 u16(w, page.data.size)
                 w.bytes(page.data)
+            }
+            is FreeListPage -> {
+                w.byte(T_FREE_LIST)
+                w.u32(page.next.toLong())
+                u16(w, page.pages.size)
+                for (p in page.pages) w.u32(p.toLong())
             }
         }
         check(w.size == page.encodedSize) { "encoded ${w.size} bytes, expected ${page.encodedSize}" }
@@ -195,6 +212,11 @@ object PageCodec {
                     if (len > bytes.size - PageGeometry.OVERFLOW_HEADER) bad("bad overflow length")
                     OverflowPage(if (next == 0L) 0 else pageNumber(next) ?: bad("bad next page"), r.bytes(len))
                 }
+                T_FREE_LIST -> {
+                    val next = r.u32()
+                    val n = u16(r)
+                    FreeListPage(if (next == 0L) 0 else pageNumber(next) ?: bad("bad next page"), List(n) { pageNumber(r.u32()) ?: bad("bad free page") })
+                }
                 else -> bad("unknown page type")
             }
         } catch (e: DbCorruptException) {
@@ -212,4 +234,49 @@ object PageCodec {
     }
 
     private fun u16(r: ByteReader): Int = (r.byte() shl 8) or r.byte()
+}
+
+/**
+ * Page 0 of a DB file. Layout: magic (8), CRC-32 of the rest of the page (4), page size u32, page
+ * count u32, first page of the free list u32 (0 = none), root of the tree directory u32, seq i64.
+ * The magic comes first, so that a file's format shows in its first 8 bytes in every version.
+ */
+class FileHeader(val pageSize: Int, val pageCount: Int, val freeList: Int, val directory: Int, val seq: Long) {
+    fun encode(): ByteArray {
+        val w = ByteWriter(pageSize)
+        w.bytes(MAGIC)
+        w.u32(0) // CRC, filled in below
+        w.u32(pageSize.toLong())
+        w.u32(pageCount.toLong())
+        w.u32(freeList.toLong())
+        w.u32(directory.toLong())
+        w.i64(seq)
+        while (w.size < pageSize) w.byte(0)
+        w.putU32At(MAGIC.size, w.crc(MAGIC.size + 4))
+        return w.toByteArray()
+    }
+
+    companion object {
+        val MAGIC: ByteArray = "PDKTDB\u0000\u0002".encodeToByteArray()
+
+        /** Reads the header from the start of [bytes], which may be the header page or the whole file. */
+        fun decode(bytes: ByteArray): FileHeader {
+            fun bad(why: String): Nothing = throw DbCorruptException("page 0: $why")
+            if (bytes.size < MAGIC.size + 8 || !bytes.copyOf(MAGIC.size).contentEquals(MAGIC)) throw DbCorruptException("not a database file of this format")
+            val r = ByteReader(bytes, MAGIC.size)
+            val stored = r.u32()
+            val pageSize = r.u32()
+            if (pageSize !in 512..65536 || pageSize and (pageSize - 1) != 0L || pageSize > bytes.size) bad("bad page size")
+            if (Crc32.of(bytes, MAGIC.size + 4, pageSize.toInt() - MAGIC.size - 4) != stored) bad("checksum mismatch")
+            val count = r.u32()
+            val free = r.u32()
+            val directory = r.u32()
+            val seq = r.i64()
+            if (count !in 2..Int.MAX_VALUE.toLong()) bad("bad page count")
+            if (free >= count) bad("bad free list")
+            if (directory !in 1 until count) bad("bad tree directory")
+            if (seq < 0) bad("bad commit number")
+            return FileHeader(pageSize.toInt(), count.toInt(), free.toInt(), directory.toInt(), seq)
+        }
+    }
 }

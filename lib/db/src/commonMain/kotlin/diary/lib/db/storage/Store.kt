@@ -43,6 +43,9 @@ class StoreState(val trees: Map<Int, Tree>, override val seq: Long) : Snapshot {
 
     override fun treeIds(): Set<Int> = trees.keys
 
+    /** The trees are maps in memory: there are no pages to check. */
+    override fun checkStorage(): List<String> = emptyList()
+
     companion object {
         /** Tree 1 always exists: the schema table (the catalog). */
         const val SCHEMA_TREE = StorageEngine.SCHEMA_TREE
@@ -104,7 +107,7 @@ class StateBuilder(base: StoreState) {
 }
 
 /**
- * Where committed operations go. The in-memory DB discards them; the file DB (jvmMain) appends them
+ * Where committed operations go: the file DB (jvmMain) appends them
  * to the WAL and fsyncs before returning, and sometimes writes a snapshot and empties the WAL.
  */
 interface Persistence {
@@ -117,11 +120,6 @@ interface Persistence {
      * are only released, and the next open replays the WAL.
      */
     fun close(finalState: StoreState?)
-
-    object None : Persistence {
-        override fun commit(seq: Long, ops: List<Op>, newState: StoreState) = Unit
-        override fun close(finalState: StoreState?) = Unit
-    }
 }
 
 /** The write side of one transaction (v1): builds the next state from [base] by applying operations. */
@@ -149,6 +147,8 @@ class StoreWriter(override val base: StoreState) : WriteTransaction {
     override fun tree(id: Int): Tree = builder.tree(id)
 
     override fun treeIds(): Set<Int> = builder.treeIds().toSet()
+
+    override fun checkStorage(): List<String> = emptyList()
 
     override fun hasTree(id: Int): Boolean = builder.hasTree(id)
 

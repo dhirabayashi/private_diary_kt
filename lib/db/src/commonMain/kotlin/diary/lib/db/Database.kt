@@ -5,10 +5,9 @@ import diary.lib.db.catalog.Catalog
 import diary.lib.db.exec.Executor
 import diary.lib.db.sql.ParsedStatement
 import diary.lib.db.sql.Parser
-import diary.lib.db.storage.Persistence
+import diary.lib.db.storage.MemoryPageStore
+import diary.lib.db.storage.PagedEngine
 import diary.lib.db.storage.StorageEngine
-import diary.lib.db.storage.Store
-import diary.lib.db.storage.StoreState
 import diary.lib.db.storage.TreeSource
 
 class DatabaseOptions(
@@ -72,6 +71,6 @@ class Database internal constructor(internal val store: StorageEngine, val optio
     companion object {
         /** A DB that lives only in memory (tests, and the JS target). */
         fun inMemory(options: DatabaseOptions = DatabaseOptions()): Database =
-            Database(Store(StoreState.initial(), Persistence.None), options)
+            Database(PagedEngine.create(MemoryPageStore()), options)
     }
 }

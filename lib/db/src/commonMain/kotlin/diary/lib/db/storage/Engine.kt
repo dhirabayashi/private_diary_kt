@@ -5,8 +5,9 @@ import diary.lib.db.SqlValue
 
 /*
  * The boundary between the storage engine and the layers above it (PLAN.md 2.3, "層の境界"). The
- * executor, the catalog and the connection see only these interfaces; storage v1 (in-memory trees
- * and a logical WAL) and storage v2 (on-disk B+ trees) are two implementations of them.
+ * executor, the catalog and the connection see only these interfaces; storage v1 (Store.kt:
+ * in-memory trees and a logical WAL) and storage v2 (PagedEngine.kt: B+ trees of pages) are two
+ * implementations of them.
  */
 
 typealias Key = List<SqlValue>
@@ -59,6 +60,9 @@ interface TreeSource {
     fun tree(id: Int): TreeReader
 
     fun treeIds(): Set<Int>
+
+    /** Problems in how the trees are stored (`PRAGMA integrity_check`); empty if none. */
+    fun checkStorage(): List<String>
 }
 
 /** One committed version of the whole DB. [seq] counts commits since the DB was created. */

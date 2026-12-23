@@ -269,11 +269,11 @@ class DifferentialTest {
 
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
-     * no floating point, no silent conversion on overflow, no bare columns next to an aggregate.
+     * no floating point, no silent conversion on overflow, no bare columns next to an aggregate, a limit on key sizes.
      */
     @Test
     fun intendedDifferences() {
-        script("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")
+        script("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT); CREATE TABLE k (v TEXT PRIMARY KEY)")
         for (sql in listOf(
             "SELECT a, COUNT(*) FROM t",
             "INSERT INTO t (a) VALUES ('text')",
@@ -285,6 +285,7 @@ class DifferentialTest {
             "SELECT 99999999999999999999",
             "CREATE TABLE f (x VARCHAR(10))",
             "CREATE TABLE g (x TEXT PRIMARY KEY); INSERT INTO g VALUES (NULL)",
+            "INSERT INTO k VALUES ('${"x".repeat(1000)}')",
         )) {
             assertTrue(runLite(sql.substringAfterLast("; ")).let { it.error == null } || sql.contains(";"), "SQLite rejects: $sql")
             val ours = runCatching { oc.executeScript(sql) }.exceptionOrNull()

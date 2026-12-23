@@ -542,8 +542,13 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         }
     }
 
-    /** Checks every table against its constraints and every index against its table. Returns problems, or ["ok"]. */
+    /**
+     * Checks how the trees are stored, then every table against its constraints and every index
+     * against its table. Returns problems, or ["ok"]. If the storage is damaged, only that is
+     * reported: the rows cannot be trusted (or read) then.
+     */
     fun integrityCheck(src: TreeSource): List<String> {
+        src.checkStorage().let { if (it.isNotEmpty()) return it }
         val catalog = catalogOf(src)
         val problems = ArrayList<String>()
         val ev = Eval(emptyList())

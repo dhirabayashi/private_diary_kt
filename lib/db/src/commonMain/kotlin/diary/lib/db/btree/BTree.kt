@@ -37,7 +37,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
     fun lastEntryOrNull(src: PageSource): Map.Entry<Key, Row>? {
         var p = src.page(root)
         while (p is InteriorPage) p = src.page(p.children.last())
-        val leaf = p as? LeafPage ?: corrupt(root, "tree page is not a tree page")
+        val leaf = p as? LeafPage ?: corrupt(root, "not a tree page")
         val c = leaf.cells.lastOrNull() ?: return null
         return Entry(c.key, readRow(src, c.payload))
     }
@@ -47,7 +47,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
     private fun countFrom(src: PageSource, pageNo: Int): Long = when (val p = src.page(pageNo)) {
         is LeafPage -> p.cells.size.toLong()
         is InteriorPage -> p.children.sumOf { countFrom(src, it) }
-        is OverflowPage -> corrupt(pageNo, "overflow page in a tree")
+        is OverflowPage, is FreeListPage -> corrupt(pageNo, "not a tree page")
     }
 
     /** Entries for which [locate] is 0, in key order or reversed (see [diary.lib.db.storage.TreeReader.range]). */
@@ -60,7 +60,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
             when (val p = src.page(no)) {
                 is LeafPage -> return p
                 is InteriorPage -> no = p.children[childIndex(p, key)]
-                is OverflowPage -> corrupt(no, "overflow page in a tree")
+                is OverflowPage, is FreeListPage -> corrupt(no, "not a tree page")
             }
         }
     }
@@ -109,7 +109,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                     no = p.children[j]
                     continue
                 }
-                leaf = p as? LeafPage ?: corrupt(no, "overflow page in a tree")
+                leaf = p as? LeafPage ?: corrupt(no, "not a tree page")
                 pos = if (descending) firstIndex(leaf.cells.size) { loc(leaf.cells[it].key) > 0 } - 1 else firstIndex(leaf.cells.size) { loc(leaf.cells[it].key) >= 0 }
                 break
             }
@@ -130,7 +130,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                         stack += q to c
                         no = q.children[c]
                     } else {
-                        leaf = q as? LeafPage ?: corrupt(no, "overflow page in a tree")
+                        leaf = q as? LeafPage ?: corrupt(no, "not a tree page")
                         pos = if (descending) leaf.cells.size - 1 else 0
                         return true
                     }
@@ -232,7 +232,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 writeInterior(sink, pageNo, keys, keyBytes, children)
             }
         }
-        is OverflowPage -> corrupt(pageNo, "overflow page in a tree")
+        is OverflowPage, is FreeListPage -> corrupt(pageNo, "not a tree page")
     }
 
     /** Writes [cells] to [pageNo], splitting into a new right sibling if they do not fit. */
@@ -316,7 +316,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 }
             }
         }
-        is OverflowPage -> corrupt(pageNo, "overflow page in a tree")
+        is OverflowPage, is FreeListPage -> corrupt(pageNo, "not a tree page")
     }
 
     /**
@@ -391,7 +391,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 when (val p = sink.page(no)) {
                     is LeafPage -> for (c in p.cells) freePayload(sink, c.payload)
                     is InteriorPage -> for (c in p.children) walk(c)
-                    is OverflowPage -> corrupt(no, "overflow page in a tree")
+                    is OverflowPage, is FreeListPage -> corrupt(no, "not a tree page")
                 }
                 sink.free(no)
             }
@@ -514,7 +514,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                             walk(c, depth + 1, if (i == 0) lo else p.keys[i - 1], if (i == p.keys.size) hi else p.keys[i])
                         }
                     }
-                    is OverflowPage -> problems += "page $no: overflow page in a tree"
+                    is OverflowPage, is FreeListPage -> problems += "page $no: not a tree page"
                 }
             }
             walk(root, 0, null, null)
