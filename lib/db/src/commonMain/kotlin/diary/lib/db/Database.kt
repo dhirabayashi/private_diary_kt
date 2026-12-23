@@ -15,6 +15,8 @@ class DatabaseOptions(
     val busyTimeoutMillis: Long = 5_000,
     /** The file DB writes a snapshot and empties the WAL when the WAL grows past this. */
     val checkpointWalBytes: Long = 4L * 1024 * 1024,
+    /** Storage v2 keeps up to this many pages (4 KiB each) of the files in memory. */
+    val bufferPoolPages: Int = 2_000,
 )
 
 /**

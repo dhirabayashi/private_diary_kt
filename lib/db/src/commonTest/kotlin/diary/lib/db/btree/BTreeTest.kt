@@ -211,6 +211,28 @@ class BTreeTest {
         assertFailsWith<DbCorruptException> { entries(tree.range(pages, null, false)) }
     }
 
+    /** Pages with right checksums that refer to each other in a circle: reading must fail, not go on for ever. */
+    @Test
+    fun aCircleOfPagesIsCorruption() {
+        for (last in listOf(false, true)) {
+            val pages = MemoryPages(512)
+            val cmp = KeyComparator(BooleanArray(0))
+            val tree = BTree.create(pages, cmp)
+            for (i in 1..2000L) tree.put(pages, listOf(int(i)), listOf(text("row $i")))
+            val root = pages.page(tree.root) as InteriorPage
+            val childNo = if (last) root.children.last() else root.children.first()
+            val child = pages.page(childNo) as InteriorPage
+            val children = child.children.toMutableList().also { it[if (last) it.lastIndex else 0] = tree.root }
+            pages.write(childNo, InteriorPage(child.keys, child.keyBytes, children))
+            assertFailsWith<DbCorruptException> { entries(tree.range(pages, null, false)) }
+            assertFailsWith<DbCorruptException> { entries(tree.range(pages, null, true)) }
+            assertFailsWith<DbCorruptException> { tree.count(pages) }
+            assertFailsWith<DbCorruptException> { tree[pages, listOf(int(if (last) 5000 else 0))] }
+            if (last) assertFailsWith<DbCorruptException> { tree.lastEntryOrNull(pages) }
+            assertTrue(BTree.check(pages, tree.root, cmp).problems.isNotEmpty())
+        }
+    }
+
     @Test
     fun pagesSurviveEncoding() {
         val g = PageGeometry(4096)

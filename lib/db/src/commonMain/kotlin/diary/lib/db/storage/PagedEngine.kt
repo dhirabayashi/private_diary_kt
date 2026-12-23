@@ -3,11 +3,13 @@ package diary.lib.db.storage
 import diary.lib.collections.PersistentSortedMap
 import diary.lib.concurrent.AtomicRef
 import diary.lib.concurrent.Lock
+import diary.lib.concurrent.withLock
 import diary.lib.db.DbClosedException
 import diary.lib.db.DbCorruptException
 import diary.lib.db.SqlExecutionException
 import diary.lib.db.SqlValue
 import diary.lib.db.btree.BTree
+import diary.lib.db.btree.EmptyPage
 import diary.lib.db.btree.FileHeader
 import diary.lib.db.btree.FreeListPage
 import diary.lib.db.btree.Page
@@ -33,6 +35,16 @@ interface PageStore {
      */
     fun commit(header: FileHeader, changed: PersistentSortedMap<Int, Page>): PageSource
 
+    /** True when enough was committed since the last [checkpoint] that it should run. */
+    val checkpointDue: Boolean
+
+    /**
+     * Folds the commits into the main file. Called under the write lock, and only while no source but
+     * the one the last [commit] returned (or the one opened with) is in use: that one stays valid, the
+     * older ones do not. A failure loses nothing, and a later checkpoint tries again.
+     */
+    fun checkpoint()
+
     /** Called once. [clean] is false when a writer could not be waited for: then only release resources. */
     fun close(clean: Boolean)
 }
@@ -51,6 +63,10 @@ class MemoryPageStore(pageSize: Int = PageGeometry.DEFAULT_PAGE_SIZE, private va
         pages = next
         return Source(geometry, next)
     }
+
+    override val checkpointDue: Boolean get() = false
+
+    override fun checkpoint() = Unit
 
     override fun close(clean: Boolean) = Unit
 
@@ -138,7 +154,11 @@ class PagedState internal constructor(
             if (!use(no, "the free list")) { problems += "the free list is broken at page $no"; break }
             val p = try { pages.page(no) } catch (e: DbCorruptException) { problems += e.message ?: "page $no: corrupt"; break }
             if (p !is FreeListPage) { problems += "page $no: not a page of the free list"; break }
-            for (f in p.pages) if (!use(f, "the free list")) problems += "page $f is in the free list twice or in error"
+            for (f in p.pages) {
+                if (!use(f, "the free list")) { problems += "page $f is in the free list twice or in error"; continue }
+                val e = try { pages.page(f) } catch (e: DbCorruptException) { problems += e.message ?: "page $f: corrupt"; continue }
+                if (e !== EmptyPage) problems += "page $f is free but not empty"
+            }
             no = p.next
         }
         // Lost pages only mean something if everything else could be followed.
@@ -148,24 +168,14 @@ class PagedState internal constructor(
         return problems
     }
 
-    /**
-     * This state as a DB file. Free pages are written as zeros, so that a backup does not carry
-     * deleted text along.
-     */
+    /** This state as a DB file. */
     internal fun toFileBytes(): ByteArray {
         val size = pages.geometry.pageSize
         val total = header.pageCount.toLong() * size
         if (total > Int.MAX_VALUE) throw SqlExecutionException("the database is too large to copy into memory: $total bytes")
-        val free = HashSet<Int>()
-        var no = header.freeList
-        while (no != 0) {
-            val p = pages.page(no) as? FreeListPage ?: throw DbCorruptException("page $no: not a page of the free list")
-            for (f in p.pages) if (!free.add(f)) throw DbCorruptException("page $f is in the free list twice")
-            no = p.next
-        }
         val out = ByteArray(total.toInt())
         header.encode().copyInto(out)
-        for (i in 1 until header.pageCount) if (i !in free) PageCodec.encode(pages.page(i), size).copyInto(out, i * size)
+        for (i in 1 until header.pageCount) PageCodec.encode(pages.page(i), size).copyInto(out, i * size)
         return out
     }
 
@@ -240,8 +250,8 @@ class PagedWriter internal constructor(override val base: PagedState) : WriteTra
     override fun free(pageNo: Int) {
         val head = if (freeList == 0) null else freeListPage(freeList)
         if (head != null && head.pages.size < geometry.freeListCapacity) {
-            // The page's contents no longer matter: there is nothing to commit for it.
-            own = own.remove(pageNo)
+            // Not just forgotten: the text of a deleted entry must not stay in the file.
+            write(pageNo, EmptyPage)
             write(freeList, FreeListPage(head.next, head.pages + pageNo))
         } else {
             write(pageNo, FreeListPage(freeList, emptyList()))
@@ -326,15 +336,16 @@ class PagedEngine private constructor(private val pages: PageStore, initial: Pag
     /** Set under [writeLock] (or when waiting for it timed out); read by other threads, hence atomic. */
     private val closed = AtomicRef(false)
 
-    private val acquired = AtomicRef(0)
-
     override val writeLock = Lock()
 
-    private fun adjust(delta: Int) {
-        while (true) {
-            val n = acquired.get()
-            if (acquired.compareAndSet(n, n + delta)) return
-        }
+    /** Guards [holders], and changes of [current] against new holders of the old state. Held only briefly. */
+    private val holdersLock = Lock()
+
+    /** How often each state is acquired. */
+    private val holders = HashMap<Snapshot, Int>()
+
+    private fun hold(s: Snapshot) {
+        holders[s] = (holders[s] ?: 0) + 1
     }
 
     private fun checkOpen() {
@@ -343,16 +354,19 @@ class PagedEngine private constructor(private val pages: PageStore, initial: Pag
 
     override fun acquire(): PagedState {
         checkOpen()
-        val s = current.get()
-        adjust(1)
-        return s
+        return holdersLock.withLock { current.get().also { hold(it) } }
     }
 
-    override fun retain(s: Snapshot) = adjust(1)
+    override fun retain(s: Snapshot) = holdersLock.withLock { hold(s) }
 
-    override fun release(s: Snapshot) = adjust(-1)
+    override fun release(s: Snapshot) {
+        holdersLock.withLock {
+            val n = checkNotNull(holders[s]) { "the snapshot is not acquired" }
+            if (n == 1) holders.remove(s) else holders[s] = n - 1
+        }
+    }
 
-    override fun openSnapshots(): Int = acquired.get()
+    override fun openSnapshots(): Int = holdersLock.withLock { holders.values.sum() }
 
     override fun currentSeq(): Long = current.get().seq
 
@@ -366,7 +380,14 @@ class PagedEngine private constructor(private val pages: PageStore, initial: Pag
         val writer = w as PagedWriter
         check(writer.base === current.get()) { "writer is not based on the current state" }
         if (writer.isEmpty) return
-        current.set(store(pages, writer, writer.base.seq + 1))
+        val next = store(pages, writer, writer.base.seq + 1)
+        // Older states still read may need pages a checkpoint overwrites: then a later commit does it.
+        // The committing transaction itself holds its base once more, but does not read it again.
+        val onlyLatest = holdersLock.withLock {
+            current.set(next)
+            holders.all { (s, n) -> s === next || (s === writer.base && n == 1) }
+        }
+        if (onlyLatest && pages.checkpointDue) pages.checkpoint()
     }
 
     override fun snapshotBytes(): ByteArray {
@@ -392,6 +413,10 @@ class PagedEngine private constructor(private val pages: PageStore, initial: Pag
 
     companion object {
         private const val DIRECTORY_PAGE = 1
+
+        /** The DB that [pages] already holds: [header] and [source] are its last committed state. */
+        fun open(pages: PageStore, header: FileHeader, source: PageSource): PagedEngine =
+            PagedEngine(pages, PagedState(source, header, PersistentSortedMap.empty()))
 
         /** Makes a new DB in the empty [pages]: the directory, and the schema tree in it. */
         fun create(pages: PageStore): PagedEngine {

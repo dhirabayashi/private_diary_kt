@@ -36,19 +36,17 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
 
     fun lastEntryOrNull(src: PageSource): Map.Entry<Key, Row>? {
         var p = src.page(root)
-        while (p is InteriorPage) p = src.page(p.children.last())
+        var depth = 0
+        while (p is InteriorPage) {
+            if (++depth > MAX_DEPTH) corrupt(root, "tree too deep")
+            p = src.page(p.children.last())
+        }
         val leaf = p as? LeafPage ?: corrupt(root, "not a tree page")
         val c = leaf.cells.lastOrNull() ?: return null
         return Entry(c.key, readRow(src, c.payload))
     }
 
-    fun count(src: PageSource): Long = countFrom(src, root)
-
-    private fun countFrom(src: PageSource, pageNo: Int): Long = when (val p = src.page(pageNo)) {
-        is LeafPage -> p.cells.size.toLong()
-        is InteriorPage -> p.children.sumOf { countFrom(src, it) }
-        is OverflowPage, is FreeListPage -> corrupt(pageNo, "not a tree page")
-    }
+    fun count(src: PageSource): Long = Cursor(src, null, false).countRest()
 
     /** Entries for which [locate] is 0, in key order or reversed (see [diary.lib.db.storage.TreeReader.range]). */
     fun range(src: PageSource, locate: ((Key) -> Int)?, descending: Boolean): Iterator<Map.Entry<Key, Row>> =
@@ -56,11 +54,13 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
 
     private fun leafFor(src: PageSource, key: Key): LeafPage {
         var no = root
+        var depth = 0
         while (true) {
+            if (++depth > MAX_DEPTH) corrupt(root, "tree too deep")
             when (val p = src.page(no)) {
                 is LeafPage -> return p
                 is InteriorPage -> no = p.children[childIndex(p, key)]
-                is OverflowPage, is FreeListPage -> corrupt(no, "not a tree page")
+                is OverflowPage, is FreeListPage, EmptyPage -> corrupt(no, "not a tree page")
             }
         }
     }
@@ -105,7 +105,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 if (p is InteriorPage) {
                     // Ascending: the first child that can hold a key in the range; descending: the last.
                     val j = if (descending) firstIndex(p.keys.size) { loc(p.keys[it]) > 0 } else firstIndex(p.keys.size) { loc(p.keys[it]) >= 0 }
-                    stack += p to j
+                    push(p, j)
                     no = p.children[j]
                     continue
                 }
@@ -115,22 +115,42 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
             }
         }
 
-        /** Moves to the next leaf in scan order; false at the end of the tree. */
+        private fun push(p: InteriorPage, child: Int) {
+            if (stack.size >= MAX_DEPTH) corrupt(root, "tree too deep")
+            stack += p to child
+        }
+
+        /** The entries from here on (of a scan of everything). */
+        fun countRest(): Long {
+            var n = leaf.cells.size.toLong()
+            while (nextLeaf()) n += leaf.cells.size
+            return n
+        }
+
+        /**
+         * Moves to the next leaf in scan order; false at the end of the tree. The keys must go on from
+         * leaf to leaf: in a damaged file whose pages refer to each other in a circle, a scan would
+         * otherwise never end.
+         */
         private fun nextLeaf(): Boolean {
             while (stack.isNotEmpty()) {
                 val (p, j) = stack.removeAt(stack.lastIndex)
                 val k = if (descending) j - 1 else j + 1
                 if (k < 0 || k >= p.children.size) continue
-                stack += p to k
+                push(p, k)
                 var no = p.children[k]
                 while (true) {
                     val q = src.page(no)
                     if (q is InteriorPage) {
                         val c = if (descending) q.children.size - 1 else 0
-                        stack += q to c
+                        push(q, c)
                         no = q.children[c]
                     } else {
-                        leaf = q as? LeafPage ?: corrupt(no, "not a tree page")
+                        val next = q as? LeafPage ?: corrupt(no, "not a tree page")
+                        if (next.cells.isEmpty() || leaf.cells.isEmpty()) corrupt(no, "empty leaf")
+                        val (before, after) = if (descending) next to leaf else leaf to next
+                        if (comparator.compare(before.cells.last().key, after.cells.first().key) >= 0) corrupt(no, "keys out of order")
+                        leaf = next
                         pos = if (descending) leaf.cells.size - 1 else 0
                         return true
                     }
@@ -232,7 +252,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 writeInterior(sink, pageNo, keys, keyBytes, children)
             }
         }
-        is OverflowPage, is FreeListPage -> corrupt(pageNo, "not a tree page")
+        is OverflowPage, is FreeListPage, EmptyPage -> corrupt(pageNo, "not a tree page")
     }
 
     /** Writes [cells] to [pageNo], splitting into a new right sibling if they do not fit. */
@@ -316,7 +336,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 }
             }
         }
-        is OverflowPage, is FreeListPage -> corrupt(pageNo, "not a tree page")
+        is OverflowPage, is FreeListPage, EmptyPage -> corrupt(pageNo, "not a tree page")
     }
 
     /**
@@ -378,6 +398,9 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
     }
 
     companion object {
+        /** Far deeper than any tree of 2^31 pages: more means pages that refer to each other in a circle. */
+        private const val MAX_DEPTH = 64
+
         /** Creates an empty tree in a new page. */
         fun create(sink: PageSink, comparator: Comparator<Key>): BTree {
             val root = sink.allocate()
@@ -391,7 +414,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                 when (val p = sink.page(no)) {
                     is LeafPage -> for (c in p.cells) freePayload(sink, c.payload)
                     is InteriorPage -> for (c in p.children) walk(c)
-                    is OverflowPage, is FreeListPage -> corrupt(no, "not a tree page")
+                    is OverflowPage, is FreeListPage, EmptyPage -> corrupt(no, "not a tree page")
                 }
                 sink.free(no)
             }
@@ -514,7 +537,7 @@ class BTree(val root: Int, private val comparator: Comparator<Key>) {
                             walk(c, depth + 1, if (i == 0) lo else p.keys[i - 1], if (i == p.keys.size) hi else p.keys[i])
                         }
                     }
-                    is OverflowPage, is FreeListPage -> problems += "page $no: not a tree page"
+                    is OverflowPage, is FreeListPage, EmptyPage -> problems += "page $no: not a tree page"
                 }
             }
             walk(root, 0, null, null)

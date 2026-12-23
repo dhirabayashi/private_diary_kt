@@ -39,7 +39,10 @@ class WriteResult(val rowsAffected: Long, val lastInsertRowid: Long?, val return
 
 private fun rowKey(rowid: Long): Key = listOf(SqlValue.Int(rowid))
 
-private fun rowidOf(key: Key): Long = (key.last() as SqlValue.Int).value
+// Keys come from the files, which may be damaged behind right checksums.
+private fun rowidOf(key: Key): Long = (key.lastOrNull() as? SqlValue.Int)?.value ?: throw DbCorruptException("a stored key has no rowid")
+
+private fun keyColumn(key: Key, i: Int): SqlValue = key.getOrNull(i) ?: throw DbCorruptException("a stored key has too few columns")
 
 /**
  * Runs plans against storage (PLAN.md 2.3, iterator style: rows are produced lazily, so LIMIT
@@ -82,11 +85,11 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         val locate: ((Key) -> Int)? = if (a.isFullScan) null else { k ->
             var result = 0
             for (i in eq.indices) {
-                val c = k[i].compareTo(eq[i])
+                val c = keyColumn(k, i).compareTo(eq[i])
                 if (c != 0) { result = if (dirs.getOrElse(i) { false }) -c else c; break }
             }
             if (result == 0 && hasRange) {
-                val v = k[eq.size]
+                val v = keyColumn(k, eq.size)
                 val pos = when {
                     v.isNull -> -1
                     lo != null && v.compareTo(lo).let { it < 0 || (it == 0 && !a.lower.inclusive) } -> -1
@@ -189,7 +192,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return src.tree(idx.treeId).range({ k ->
             var r = 0
             for (i in values.indices) {
-                val c = k[i].compareTo(values[i])
+                val c = keyColumn(k, i).compareTo(values[i])
                 if (c != 0) { r = if (dirs.getOrElse(i) { false }) -c else c; break }
             }
             r
@@ -230,7 +233,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         val idx = table.indexes.firstOrNull { it.columns.size >= cols.size && it.columns.take(cols.size).toSet() == cols.toSet() }
         if (idx != null) {
             val ordered = idx.columns.take(cols.size).map { c -> values[cols.indexOf(c)] }
-            return indexMatches(w, idx, ordered).toList().map { id -> id to pad(table, tree[rowKey(id)]!!, catalog) }
+            return indexMatches(w, idx, ordered).toList().map { id -> id to pad(table, tree[rowKey(id)] ?: throw DbCorruptException("index ${idx.name} points at a missing row"), catalog) }
         }
         return tree.asSequence().map { rowidOf(it.key) to pad(table, it.value, catalog) }
             .filter { (_, r) -> cols.indices.all { i -> r[cols[i]].compareTo(values[i]) == 0 } }.toList()

@@ -19,13 +19,14 @@ import diary.lib.zip.Crc32
  * - interior: key count u16, first child u32, then (key, child u32) per key
  * - overflow: next page u32 (0 = last), length u16, bytes
  * - free list: next page u32 (0 = last), count u16, free page numbers u32
+ * - empty (a free page): nothing
  * The rest of the page is zero.
  */
 
 /** Sizes that follow from the page size. Small page sizes are for tests (more splits per row). */
 class PageGeometry(val pageSize: Int) {
     init {
-        require(pageSize in 512..65536 && pageSize and (pageSize - 1) == 0) { "page size must be a power of two in 512..65536" }
+        require(pageSize in SIZES) { "page size must be a power of two in 512..$MAX_PAGE_SIZE" }
     }
 
     /** The largest key, encoded. 1,000 bytes for 4 KiB pages (PLAN.md 5 章 25). */
@@ -45,6 +46,8 @@ class PageGeometry(val pageSize: Int) {
 
     companion object {
         const val DEFAULT_PAGE_SIZE = 4096
+        const val MAX_PAGE_SIZE = 65536
+        val SIZES: List<Int> = List(8) { 512 shl it }
         const val LEAF_HEADER = 4 + 1 + 2
         const val INTERIOR_HEADER = 4 + 1 + 2 + 4
         const val OVERFLOW_HEADER = 4 + 1 + 4 + 2
@@ -95,6 +98,11 @@ class FreeListPage(val next: Int, val pages: List<Int>) : Page() {
     override val encodedSize: Int get() = PageGeometry.FREE_LIST_HEADER + pages.size * 4
 }
 
+/** A free page. Writing it over the old contents makes sure deleted text does not stay in the file. */
+object EmptyPage : Page() {
+    override val encodedSize: Int get() = 4 + 1
+}
+
 internal fun varintSize(v: Long): Int {
     var n = 1
     var x = v ushr 7
@@ -113,6 +121,7 @@ object PageCodec {
     private const val T_INTERIOR = 2
     private const val T_OVERFLOW = 3
     private const val T_FREE_LIST = 4
+    private const val T_EMPTY = 5
     private const val P_INLINE = 0
     private const val P_OVERFLOW = 1
 
@@ -153,6 +162,7 @@ object PageCodec {
                 u16(w, page.pages.size)
                 for (p in page.pages) w.u32(p.toLong())
             }
+            EmptyPage -> w.byte(T_EMPTY)
         }
         check(w.size == page.encodedSize) { "encoded ${w.size} bytes, expected ${page.encodedSize}" }
         while (w.size < pageSize) w.byte(0)
@@ -217,6 +227,7 @@ object PageCodec {
                     val n = u16(r)
                     FreeListPage(if (next == 0L) 0 else pageNumber(next) ?: bad("bad next page"), List(n) { pageNumber(r.u32()) ?: bad("bad free page") })
                 }
+                T_EMPTY -> EmptyPage
                 else -> bad("unknown page type")
             }
         } catch (e: DbCorruptException) {

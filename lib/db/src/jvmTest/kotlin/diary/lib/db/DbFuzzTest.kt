@@ -1,6 +1,8 @@
 package diary.lib.db
 
+import diary.lib.db.btree.PageGeometry
 import diary.lib.db.storage.Codec
+import diary.lib.db.storage.WalPageStore
 import diary.lib.fuzz.Fuzz
 import diary.lib.zip.Crc32
 import java.nio.file.Files
@@ -96,16 +98,16 @@ class DbFuzzTest {
     private val walMagic = Codec.WAL_MAGIC.size
 
     /** A database file and a WAL (as a crash leaves them), with the app's tables and some data. */
-    private fun files(): Pair<ByteArray, ByteArray> {
+    private fun files(open: (Path, DatabaseOptions) -> Database = { p, o -> Database.open(p, o) }): Pair<ByteArray, ByteArray> {
         val d = createTempDirectory(dir, "src")
         val path = d.resolve("diary.db")
-        val db = Database.open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE))
+        val db = open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE))
         db.withConnection { c ->
             c.executeScript(schema)
         }
         db.close() // folds the WAL into the snapshot
-        Database.open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE)).let { open ->
-            open.withConnection { c ->
+        open(path, DatabaseOptions(checkpointWalBytes = Long.MAX_VALUE)).let { opened ->
+            opened.withConnection { c ->
                 c.execute("UPDATE entries SET body = 'changed', version = 2 WHERE id = 1")
                 c.execute("DELETE FROM images WHERE id = 2")
                 c.execute("INSERT INTO entries (entry_date, body, created_at, updated_at) VALUES ('2024-03-17', 'new', 'a', 'b')")
@@ -113,7 +115,7 @@ class DbFuzzTest {
             }
             // Copied while open: what a crash would leave.
             val files = Files.readAllBytes(path) to Files.readAllBytes(d.resolve("diary.db-wal"))
-            open.close()
+            opened.close()
             return files
         }
     }
@@ -136,13 +138,13 @@ class DbFuzzTest {
         }
     }
 
-    private fun openDamaged(snapshot: ByteArray, wal: ByteArray): String {
+    private fun openDamaged(snapshot: ByteArray, wal: ByteArray, open: (Path) -> Database = { Database.open(it) }): String {
         val d = createTempDirectory(dir, "run")
         try {
             val path = d.resolve("diary.db")
             Files.write(path, snapshot)
             Files.write(d.resolve("diary.db-wal"), wal)
-            return Database.open(path).use { db ->
+            return open(path).use { db ->
                 db.withConnection { c ->
                     val check = c.queryList("PRAGMA integrity_check")
                     // Read every row of the tables that were made (damage may have lost one).
@@ -171,6 +173,50 @@ class DbFuzzTest {
         Fuzz.run(Fuzz.Target("db-wal", listOf(wal), listOf(Codec.WAL_MAGIC), maxLength = 64 * 1024, weight = 0.3, rejects = rejects) { input ->
             fixWalCrcs(input)
             openDamaged(snapshot, input)
+        })
+    }
+
+    // --- files of storage v2 ---
+
+    private val page = PageGeometry.DEFAULT_PAGE_SIZE
+
+    private fun putCrc(b: ByteArray, at: Int, crc: Long) {
+        for (k in 0 until 4) b[at + k] = (crc ushr (24 - 8 * k)).toByte()
+    }
+
+    /** Puts a right CRC on the page at [at]: the header page if [no] is 0. */
+    private fun fixPageCrc(b: ByteArray, at: Int, no: Int) {
+        val crcAt = at + if (no == 0) 8 else 0
+        putCrc(b, crcAt, Crc32.of(b, crcAt + 4, at + page - crcAt - 4))
+    }
+
+    private fun fixWalFrames(b: ByteArray) {
+        if (b.size < WalPageStore.WAL_HEADER) return
+        putCrc(b, 12, Crc32.of(b, 0, 12))
+        var at = WalPageStore.WAL_HEADER
+        while (at + WalPageStore.FRAME_HEADER + page <= b.size) {
+            val body = at + WalPageStore.FRAME_HEADER
+            fixPageCrc(b, body, if (b.copyOfRange(at, at + 4).all { it == 0.toByte() }) 0 else 1)
+            putCrc(b, at + 16, Crc32.of(b.copyOfRange(at, at + 16) + b.copyOfRange(body, body + page)))
+            at = body + page
+        }
+    }
+
+    @Test
+    fun damagedPagedFiles() {
+        val (db, wal) = files { p, o -> Database.openPaged(p, o) }
+        val rejects = { t: Throwable -> t is DbCorruptException || t is SqliteFileException }
+        val open = { p: Path -> Database.openPaged(p) }
+        // Page types and small page numbers: damage that looks like structure.
+        val tokens = listOf(byteArrayOf(0, 0, 0, 1), byteArrayOf(0, 0, 0, 2), byteArrayOf(0, 0, 0, 3), byteArrayOf(1), byteArrayOf(2), byteArrayOf(3), byteArrayOf(4), byteArrayOf(5))
+        val empty = ByteArray(0)
+        Fuzz.run(Fuzz.Target("db-pages", listOf(db), tokens, maxLength = 512 * 1024, weight = 0.3, rejects = rejects) { input ->
+            for (no in 0 until input.size / page) fixPageCrc(input, no * page, no)
+            openDamaged(input, empty, open)
+        })
+        Fuzz.run(Fuzz.Target("db-page-wal", listOf(wal), tokens, maxLength = 512 * 1024, weight = 0.3, rejects = rejects) { input ->
+            fixWalFrames(input)
+            openDamaged(db, input, open)
         })
     }
 }

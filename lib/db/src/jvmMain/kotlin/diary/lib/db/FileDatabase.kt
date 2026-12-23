@@ -9,17 +9,12 @@ import diary.lib.db.storage.StateBuilder
 import diary.lib.db.storage.Store
 import diary.lib.db.storage.StoreState
 import diary.lib.fs.Durability
-import diary.lib.fs.OwnerOnly
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.channels.FileLock
-import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 
 /**
  * Opens (or creates) a DB stored in files (PLAN.md 2.3, storage v1):
@@ -49,18 +44,16 @@ fun Database.Companion.open(path: Path, options: DatabaseOptions = DatabaseOptio
 fun Database.Companion.open(path: String, options: DatabaseOptions = DatabaseOptions()): Database = open(Path.of(path), options)
 
 internal class FilePersistence private constructor(
-    private val path: Path,
-    private val wal: FileChannel,
-    private val lock: FileLock,
+    private val files: LockedFiles,
     private val checkpointBytes: Long,
-    /** This DB's entry in the set of DBs open in the process. */
-    private val id: Path,
 ) : Persistence {
     lateinit var loadedState: StoreState
         private set
 
-    private val walPath: Path = walPathOf(path)
-    private val tmpPath: Path = tmpPathOf(path)
+    private val path: Path = files.path
+    private val wal: FileChannel = files.wal
+    private val walPath: Path = files.walPath
+    private val tmpPath: Path = files.tmpPath
     private val dir: Path = path.parent
 
     /** Set when a failed write could not be undone: the files may not match memory, so stop writing. */
@@ -69,86 +62,17 @@ internal class FilePersistence private constructor(
     companion object {
         private val HEADER_SIZE = Codec.WAL_MAGIC.size.toLong()
 
-        /** The DBs open in this process, by the real path of their directory plus file name. */
-        private val openInProcess = HashSet<Path>()
-
         /** Test hook: makes [resetWal] fail after truncating, as an I/O error there would. */
         @Volatile
         internal var failWalHeaderWriteForTest = false
 
-        private fun identity(path: Path): Path = try {
-            path.parent.toRealPath().resolve(path.fileName)
-        } catch (e: IOException) {
-            throw DbIoException("cannot resolve ${path.parent}: ${e.message}", e)
-        }
-
-        fun walPathOf(path: Path): Path = path.resolveSibling(path.fileName.toString() + "-wal")
-        fun tmpPathOf(path: Path): Path = path.resolveSibling(path.fileName.toString() + "-tmp")
-
         fun open(path: Path, checkpointBytes: Long): FilePersistence {
-            val dir = path.parent
-            if (dir == null || !Files.isDirectory(dir)) throw DbIoException("directory does not exist: $dir")
-            if (Files.isDirectory(path)) throw DbIoException("$path is a directory")
-            // Refuse an SQLite file before creating or locking anything next to it (PLAN.md 6.1).
-            val existing = Files.exists(path)
-            if (existing) checkNotSqlite(path)
-
-            val id = identity(path)
-            synchronized(openInProcess) {
-                if (!openInProcess.add(id)) throw DbLockedException("the database is already open in this process: $path")
-            }
+            val files = LockedFiles.open(path)
             try {
-                return openLocked(path, existing, id, checkpointBytes)
+                return FilePersistence(files, checkpointBytes).also { it.load(files.existing, files.walExisted) }
             } catch (e: Throwable) {
-                synchronized(openInProcess) { openInProcess.remove(id) }
+                files.release()
                 throw e
-            }
-        }
-
-        private fun openLocked(path: Path, existing: Boolean, id: Path, checkpointBytes: Long): FilePersistence {
-            val walPath = walPathOf(path)
-            val walExisted = Files.exists(walPath)
-            val wal = try {
-                // Owner-only (the DB holds the diary and the login secrets); an older looser file is tightened.
-                FileChannel.open(walPath, setOf(StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE), *OwnerOnly.fileIn(walPath.parent))
-                    .also { OwnerOnly.tighten(walPath); if (Files.exists(path)) OwnerOnly.tighten(path) }
-            } catch (e: IOException) {
-                throw DbIoException("cannot open $walPath: ${e.message}", e)
-            }
-            val lock = try {
-                wal.tryLock()
-            } catch (_: OverlappingFileLockException) {
-                null
-            } catch (e: IOException) {
-                wal.close()
-                throw DbIoException("cannot lock $walPath: ${e.message}", e)
-            }
-            if (lock == null) {
-                wal.close()
-                throw DbLockedException("the database is in use by another process (or already open in this one): $path")
-            }
-            val p = FilePersistence(path, wal, lock, checkpointBytes, id)
-            try {
-                p.load(existing, walExisted)
-            } catch (e: Throwable) {
-                p.closeFiles()
-                throw e
-            }
-            return p
-        }
-
-        private fun checkNotSqlite(path: Path) {
-            val head = ByteArray(Codec.SQLITE_MAGIC.size)
-            val n = try {
-                Files.newInputStream(path).use { it.readNBytes(head, 0, head.size) }
-            } catch (e: IOException) {
-                throw DbIoException("cannot read $path: ${e.message}", e)
-            }
-            if (n == head.size && head.contentEquals(Codec.SQLITE_MAGIC)) {
-                throw SqliteFileException(
-                    "$path is an SQLite database (probably from the original Go version); it is not opened. " +
-                        "Move it away or choose another path, and bring the data over with the ZIP export and import.",
-                )
             }
         }
     }
@@ -221,21 +145,10 @@ internal class FilePersistence private constructor(
         throw DbIoException("cannot read $p: ${e.message}", e)
     }
 
-    private fun writeFully(ch: FileChannel, bytes: ByteArray, at: Long) {
-        val buf = ByteBuffer.wrap(bytes)
-        var pos = at
-        while (buf.hasRemaining()) pos += ch.write(buf, pos)
-    }
-
     /** Writes [state] as the new snapshot: temp file, fsync, rename, fsync the directory. */
     private fun writeSnapshot(state: StoreState) {
         val bytes = Codec.encodeSnapshot(state)
-        FileChannel.open(tmpPath, setOf(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE), *OwnerOnly.fileIn(dir)).use { ch ->
-            writeFully(ch, bytes, 0)
-            Durability.syncFile(ch)
-        }
-        Files.move(tmpPath, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        Durability.syncDirectory(dir)
+        files.replaceDb(bytes)
     }
 
     /** Empties the WAL down to its header. The directory is fsynced too, for a newly created WAL. */
@@ -306,19 +219,5 @@ internal class FilePersistence private constructor(
     }
 
     /** Releases the lock and the files without writing anything (also when opening fails). */
-    fun release() {
-        try {
-            closeFiles()
-        } finally {
-            synchronized(openInProcess) { openInProcess.remove(id) }
-        }
-    }
-
-    private fun closeFiles() {
-        try {
-            if (lock.isValid) lock.release()
-        } finally {
-            wal.close()
-        }
-    }
+    fun release() = files.release()
 }
