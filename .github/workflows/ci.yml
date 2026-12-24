@@ -98,6 +98,21 @@ jobs:
           cmp before.txt after.txt
           cmp "$HOME/.private_diary_kt/images/$f" "restored/images/$f"
           if "$bin" restore backups/diary_backup_*.zip; then echo "a restore overwrote the diary"; exit 1; fi
+          # files of storage v1 (PLAN.md 2.3): a DB with commits in its WAL is moved to v2, an old backup restored
+          mkdir v1 v1-restored
+          cp ../lib/db/src/jvmTest/resources/v1/diary.db* v1/
+          q='SELECT body FROM entries WHERE id = 7; SELECT COUNT(*) FROM entries; PRAGMA integrity_check;'
+          for i in 1 2; do
+            echo "$q" | "$bin" sql --db v1/diary.db > v1.txt
+            grep -q '^WAL にだけある本文' v1.txt
+            grep -q '^2' v1.txt
+            grep -q '^ok' v1.txt
+          done
+          test -f v1/diary.db.v1
+          "$bin" restore ../server/src/test/resources/v1/backup.zip --db v1-restored/diary.db --image-dir v1-restored/images
+          echo "$q" | "$bin" sql --db v1-restored/diary.db > v1.txt
+          grep -q '^架空の日記の本文' v1.txt
+          grep -q '^ok' v1.txt
 
       # tls mode (PLAN.md 2.4): JSSE in the native binary, TLS 1.3 only, HSTS, and the redirect port.
       - name: Smoke test TLS

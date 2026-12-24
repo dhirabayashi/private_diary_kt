@@ -9,6 +9,7 @@ import diary.lib.db.SqlExecutionException
 import diary.lib.db.SqlValue
 import diary.lib.db.btree.FileHeader
 import diary.lib.db.btree.FreeListPage
+import diary.lib.db.btree.OverflowPage
 import diary.lib.db.btree.Page
 import diary.lib.db.btree.PageCodec
 import diary.lib.db.btree.PageGeometry
@@ -288,5 +289,31 @@ class PagedEngineTest {
         assertEquals(listOf("tree 4 belongs to no table or index"), problems { it.createTree(4, emptyList()) })
         assertEquals(listOf("the data of t_v is missing from the database file"), problems { it.dropTree(index) })
         assertEquals(listOf("t_v: its data is sorted in another direction"), problems { it.dropTree(index); it.createTree(index, listOf(false)) })
+    }
+
+    @Test
+    fun countingRowsDoesNotReadTheLongOnes() {
+        val memory = MemoryPageStore()
+        var overflowReads = 0
+        fun counting(s: PageSource) = object : PageSource {
+            override val geometry get() = s.geometry
+            override fun page(pageNo: Int): Page = s.page(pageNo).also { if (it is OverflowPage) overflowReads++ }
+        }
+        val pages = object : PageStore by memory {
+            override fun commit(header: FileHeader, changed: PersistentSortedMap<Int, Page>): PageSource = counting(memory.commit(header, changed))
+        }
+        Database(PagedEngine.create(pages), DatabaseOptions()).use { db ->
+            db.withConnection { c ->
+                c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+                repeat(300) { c.execute("INSERT INTO t (body) VALUES (?)", "本文".repeat(3000)) }
+                fun count(sql: String) = (c.queryList(sql).single().single() as SqlValue.Int).value
+                overflowReads = 0
+                assertEquals(300, count("SELECT COUNT(*) FROM t"))
+                assertEquals(0, overflowReads)
+                assertEquals(299, count("SELECT COUNT(*) FROM t WHERE id > 1"))
+                assertEquals(0, count("SELECT COUNT(*) FROM t WHERE body = 'x'"))
+                assertTrue(overflowReads > 300)
+            }
+        }
     }
 }

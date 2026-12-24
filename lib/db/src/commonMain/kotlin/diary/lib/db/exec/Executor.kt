@@ -118,7 +118,9 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         var rows: Sequence<Row> = plan.access?.let { a -> scan(src, a, ev, catalog).map { it.second } } ?: sequenceOf(emptyList())
         plan.filter?.let { f -> rows = rows.filter { ev.isTrue(f, it) } }
         if (plan.aggregate) {
-            val n = rows.count().toLong()
+            // A plain COUNT(*) does not need the rows, which may be long and on pages of their own.
+            val a = plan.access
+            val n = if (a != null && a.isFullScan && plan.filter == null) src.tree(a.table.treeId).count() else rows.count().toLong()
             val e2 = ev.withCount(n)
             rows = sequenceOf(plan.outputs.map { e2.eval(it.expr, null) })
             return limit(rows, plan, ev)
