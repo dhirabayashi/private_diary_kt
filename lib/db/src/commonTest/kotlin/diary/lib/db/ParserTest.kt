@@ -38,6 +38,9 @@ class ParserTest {
         assertEquals("'it''s'", roundTripExpr("'it''s'"))
         assertEquals("X'00FF'", roundTripExpr("x'00ff'"))
         assertEquals("COALESCE(a, 1)", roundTripExpr("coalesce(a, 1)"))
+        assertEquals("(a + 1) NOT IN (1, b || 'x')", roundTripExpr("a + 1 not in (1, b || 'x')"))
+        assertEquals("a IN ()", roundTripExpr("a IN ()"))
+        assertEquals("COUNT(DISTINCT a) + COUNT(*)", roundTripExpr("count(distinct a) + count(*)"))
     }
 
     @Test

@@ -61,6 +61,10 @@ class BLike(val operand: BExpr, val pattern: BExpr, val escape: BExpr?, val nega
     override val type get() = SqlType.BOOLEAN
 }
 
+class BIn(val operand: BExpr, val items: List<BExpr>, val negated: Boolean) : BExpr() {
+    override val type get() = SqlType.BOOLEAN
+}
+
 enum class ArithOp(val sql: String) { ADD("+"), SUB("-"), MUL("*"), DIV("/"), MOD("%") }
 
 class BArith(val op: ArithOp, val left: BExpr, val right: BExpr) : BExpr() {
@@ -75,14 +79,27 @@ enum class Fn { COALESCE, LENGTH, LOWER, UPPER, SUBSTR }
 
 class BFunc(val fn: Fn, val args: List<BExpr>, override val type: SqlType?) : BExpr()
 
-/** COUNT(*): only in an aggregate query, where it reads the row count. */
-class BCountStar : BExpr() {
-    override val type get() = SqlType.INTEGER
-}
+enum class AggregateFn { COUNT, SUM, MIN, MAX }
+
+/**
+ * An aggregate over the rows of a group; [arg] is null for COUNT(*). The binder moves these into
+ * [Grouping], so an expression that is evaluated has a [BSlot] in its place.
+ */
+class BAggregate(val fn: AggregateFn, val arg: BExpr?, val distinct: Boolean, override val type: SqlType?) : BExpr()
+
+/** A value of a group's row: a key of GROUP BY, then the aggregates (see [Grouping]). [source] is what it stands for. */
+class BSlot(val index: Int, override val type: SqlType?, val source: BExpr) : BExpr()
 
 class OutputColumn(val name: String, val expr: BExpr)
 
 class SortKey(val expr: BExpr, val descending: Boolean)
+
+/**
+ * Turns rows into groups: one per distinct value of [keys] (NULLs count as equal), or a single one
+ * for all rows, even none, without keys. A group's row is its keys, then its [aggregates]; [having]
+ * and the query's outputs and sort keys read that row.
+ */
+class Grouping(val keys: List<BExpr>, val aggregates: List<BAggregate>, val having: BExpr?)
 
 /** Statements after semantic analysis. */
 sealed class BoundStatement
@@ -94,8 +111,10 @@ class BoundSelect(
     val orderBy: List<SortKey>,
     val limit: BExpr?,
     val offset: BExpr?,
-    /** True when the outputs use COUNT(*): the query yields exactly one row. */
-    val aggregate: Boolean,
+    /** Null for a query without GROUP BY and aggregates. */
+    val group: Grouping?,
+    /** Removes equal output rows. ORDER BY then only uses outputs, so equal rows are equal in its order too. */
+    val distinct: Boolean,
 ) : BoundStatement()
 
 class BoundInsert(

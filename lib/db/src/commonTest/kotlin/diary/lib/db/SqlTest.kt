@@ -362,4 +362,115 @@ class SqlTest {
         assertEquals(4, db.connect().use { it.queryList("SELECT a FROM t").size })
         assertEquals(0, db.openSnapshots())
     }
+
+    // --- aggregates, DISTINCT, IN (compared with SQLite in DifferentialTest) ---
+
+    private fun yearly() {
+        diarySchema()
+        for ((d, b) in listOf("2024-01-01" to "aa", "2025-02-02" to "b", "2024-05-05" to "日記", "2026-01-01" to "", "2025-03-03" to "b")) addEntry(d, b)
+    }
+
+    @Test
+    fun groupsAndAggregates() {
+        yearly()
+        assertEquals(
+            listOf(listOf("2024", 2L, 4L), listOf("2025", 2L, 2L)),
+            rows("SELECT SUBSTR(entry_date, 1, 4) AS y, COUNT(*), SUM(LENGTH(body)) FROM entries GROUP BY y HAVING COUNT(*) >= ? ORDER BY y", 2),
+        )
+        assertEquals(listOf("y", "COUNT(*)", "n"), c.prepare("SELECT version AS y, COUNT(*), COUNT(DISTINCT body) AS n FROM entries GROUP BY y").query().use { it.columns })
+        assertEquals(listOf(listOf(4L, 5L)), rows("SELECT COUNT(DISTINCT body), COUNT(body) FROM entries"))
+        assertEquals(listOf(listOf(null, null, 0L)), rows("SELECT SUM(id), MIN(body), COUNT(id) FROM entries WHERE id > 9"))
+        assertEquals(listOf(listOf("b"), listOf("aa"), listOf("日記"), listOf("")).sortedBy { it[0] }, rows("SELECT DISTINCT body FROM entries ORDER BY body"))
+        // A named parameter is the same expression each time; two ? are not.
+        val byPrefix = "SELECT SUBSTR(entry_date, 1, %s), COUNT(*) FROM entries GROUP BY SUBSTR(entry_date, 1, %s)"
+        assertEquals(3, rows(byPrefix.replace("%s", ":n"), 4).size)
+        assertFailsWith<SqlSemanticException> { rows(byPrefix.replace("%s", "?"), 4, 4) }
+        c.execute("CREATE TABLE b (v BLOB)")
+        c.execute("INSERT INTO b VALUES (X'01'), (X'01'), (X'02'), (NULL), (NULL)")
+        assertEquals(listOf(listOf(null, 2L), listOf(listOf<Byte>(1), 2L), listOf(listOf<Byte>(2), 1L)), rows("SELECT v, COUNT(*) FROM b GROUP BY v ORDER BY v"))
+    }
+
+    @Test
+    fun inTakesParameters() {
+        yearly()
+        assertEquals(listOf(listOf(1L), listOf(3L)), rows("SELECT id FROM entries WHERE id IN (?, ?, ?) ORDER BY id", 3, 1, null))
+        assertEquals(listOf(listOf(4L)), rows("SELECT id FROM entries WHERE ? IN (body)", ""))
+        assertEquals(emptyList(), rows("SELECT id FROM entries WHERE body IN ()"))
+        assertFailsWith<SqlExecutionException> { rows("SELECT id FROM entries WHERE id IN (?)", "x") }
+        assertFailsWith<SqlSemanticException> { rows("SELECT ? IN (?)", 1, 1) }
+    }
+
+    /** The type of a placeholder does not depend on where a NULL stands. */
+    @Test
+    fun placeholdersNextToNullGetTheirType() {
+        yearly()
+        fun ids(where: String, vararg params: Any?) = rows("SELECT id FROM entries WHERE $where ORDER BY id", *params).map { it[0] }
+        assertEquals(listOf<Any?>(2L), ids("? IN (NULL, id)", 2))
+        assertEquals(listOf<Any?>(2L), ids("? IN (id, NULL)", 2))
+        assertEquals(emptyList(), ids("NULL IN (?, 1)", 1))
+        assertEquals(emptyList(), ids("NULL IN (1, ?)", 1))
+        assertEquals(listOf<Any?>(3L, 4L, 5L), ids("(? BETWEEN NULL AND id) IS NULL", 3))
+        assertEquals(emptyList(), ids("NULL BETWEEN ? AND 1", 1))
+        assertEquals(listOf<Any?>(4L), ids("COALESCE(NULL, ?, id) = id", 4))
+        assertEquals(listOf<Any?>(1L, 2L, 3L, 4L, 5L), ids("COALESCE(NULL, ?, id) = id", null))
+        // The type reaches a placeholder inside an operand, too.
+        assertEquals(listOf<Any?>(5L), ids("id IN (COALESCE(?, ?))", null, 5))
+        assertEquals(listOf<Any?>(5L), ids("id BETWEEN COALESCE(?, ?) AND 9", null, 5))
+        assertEquals(listOf<Any?>(3L), ids("id = COALESCE(?, NULL, ?)", null, 3))
+        for (sql in listOf("? IN (NULL)", "? IN (?)", "NULL BETWEEN ? AND ?", "COALESCE(NULL, ?) IS NULL")) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { ids(sql, *arrayOfNulls(sql.count { it == '?' })) }
+            assertTrue("could not determine the type of parameter" in e.message!!, "$sql: ${e.message}")
+        }
+    }
+
+    /** Binding an operand twice would take 2^200 steps here. */
+    @Test
+    fun deepNestingIsBoundOnce() {
+        yearly()
+        val n = 200
+        assertEquals(listOf(listOf<Any?>(true)), rows("SELECT id IN (1)" + " IN (TRUE)".repeat(n) + " FROM entries WHERE id = 1"))
+        assertEquals(listOf(listOf<Any?>(true)), rows("SELECT id BETWEEN 1 AND 2" + " BETWEEN TRUE AND TRUE".repeat(n) + " FROM entries WHERE id = 1"))
+        assertEquals(listOf(listOf<Any?>(1L)), rows("SELECT " + "COALESCE(".repeat(n) + "id" + ", 9)".repeat(n) + " FROM entries WHERE id = 1"))
+    }
+
+    @Test
+    fun aggregateErrorsSayWhatIsWrong() {
+        diarySchema()
+        for ((sql, part) in listOf(
+            "SELECT body, COUNT(*) FROM entries" to "column body must be in GROUP BY or inside an aggregate",
+            "SELECT id FROM entries GROUP BY body" to "column id must be in GROUP BY",
+            "SELECT body FROM entries GROUP BY body ORDER BY id" to "column id must be in GROUP BY",
+            "SELECT id FROM entries WHERE COUNT(*) > 1" to "COUNT() is not allowed here",
+            "SELECT MAX(COUNT(*)) FROM entries" to "COUNT() is not allowed here",
+            "SELECT COUNT(*) AS n FROM entries GROUP BY n" to "aggregates are not allowed in GROUP BY",
+            "SELECT body FROM entries HAVING body = 'x'" to "HAVING needs GROUP BY or an aggregate",
+            "SELECT DISTINCT body FROM entries ORDER BY id" to "ORDER BY can only use the selected expressions",
+            "SELECT AVG(id) FROM entries" to "SUM(x) / COUNT(x)",
+            "SELECT LENGTH(DISTINCT body) FROM entries" to "DISTINCT is only for aggregates",
+            "SELECT MIN(id, 1) FROM entries" to "wrong number of arguments",
+            "SELECT id IN (1, 'x') FROM entries" to "IN operands must have the same type",
+            "UPDATE entries SET version = MAX(version)" to "MAX() is not allowed here",
+            "DELETE FROM entries RETURNING COUNT(*)" to "COUNT() is not allowed here",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { c.executeScript(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        assertFailsWith<SqlSyntaxException> { rows("SELECT id FROM entries WHERE id IN (SELECT 1)") }
+    }
+
+    @Test
+    fun explainShowsGroups() {
+        diarySchema()
+        fun plan(sql: String) = c.queryList("EXPLAIN $sql").map { (it[0] as SqlValue.Text).value.trim() }
+        assertEquals(
+            listOf("PROJECT LENGTH(body), COUNT(*)", "LIMIT 3", "SORT COUNT(*) DESC", "HAVING COUNT(*) > 1", "GROUP BY LENGTH(body) AGGREGATE COUNT(*)", "FILTER id IN (1, 2)", "SCAN entries"),
+            plan("SELECT LENGTH(body), COUNT(*) FROM entries WHERE id IN (1, 2) GROUP BY 1 HAVING COUNT(*) > 1 ORDER BY 2 DESC LIMIT 3"),
+        )
+        assertEquals(listOf("PROJECT body", "DISTINCT", "SCAN entries"), plan("SELECT DISTINCT body FROM entries"))
+        // The lowest and highest value of an index are at its ends.
+        assertEquals(listOf("PROJECT MIN(entry_date)", "AGGREGATE MIN(entry_date) (FIRST VALUE)", "SCAN entries USING INDEX db_autoindex_entries_1"), plan("SELECT MIN(entry_date) FROM entries"))
+        assertEquals(listOf("PROJECT MAX(id)", "AGGREGATE MAX(id) (FIRST VALUE)", "SCAN entries REVERSE"), plan("SELECT MAX(id) FROM entries"))
+        assertEquals("SCAN entries", plan("SELECT MIN(entry_date), MAX(entry_date) FROM entries").last())
+        assertEquals("AGGREGATE MAX(body)", plan("SELECT MAX(body) FROM entries")[1])
+    }
 }

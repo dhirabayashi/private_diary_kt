@@ -29,7 +29,8 @@ object SqlFormatter {
         is Between -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}BETWEEN ${sub(e.low)} AND ${sub(e.high)}"
         is Like -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}LIKE ${sub(e.pattern)}" +
             (e.escape?.let { " ESCAPE ${sub(it)}" } ?: "")
-        is FunctionCall -> e.name.uppercase() + "(" + (if (e.star) "*" else e.args.joinToString(", ") { expr(it) }) + ")"
+        is InList -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${e.items.joinToString(", ") { expr(it) }})"
+        is FunctionCall -> e.name.uppercase() + "(" + (if (e.distinct) "DISTINCT " else "") + (if (e.star) "*" else e.args.joinToString(", ") { expr(it) }) + ")"
     }
 
     private fun sub(e: Expr): String = when (e) {

@@ -208,3 +208,9 @@ jq -c 'select(.logger == "audit")' diary.log   # 監査ログだけを見る
 ```sh
 diary sql [--db パス]   # サーバーを止めた状態で使う
 ```
+
+たとえば、年ごとの件数と文字数は次のように調べられます（`GROUP BY`・`HAVING`・`DISTINCT`・`IN` と、`COUNT`・`SUM`・`MIN`・`MAX` が使えます。結合と副問い合わせはまだありません）。
+
+```sql
+SELECT SUBSTR(entry_date, 1, 4) AS year, COUNT(*), SUM(LENGTH(body)) FROM entries GROUP BY year ORDER BY year;
+```

@@ -45,7 +45,10 @@ class QueryPlan(
     val limit: BExpr?,
     val offset: BExpr?,
     val outputs: List<OutputColumn>,
-    val aggregate: Boolean,
+    val group: Grouping?,
+    /** The only aggregate is a MIN or MAX and the rows come in its order: the first value that is not NULL is the result. */
+    val firstValueOnly: Boolean,
+    val distinct: Boolean,
 )
 
 /**
@@ -58,9 +61,21 @@ object Planner {
     private class Condition(val column: Int, val op: CompareOp, val value: BExpr)
 
     fun planSelect(s: BoundSelect): QueryPlan {
-        val table = s.table ?: return QueryPlan(null, s.filter, s.orderBy.ifEmpty { null }, s.limit, s.offset, s.outputs, s.aggregate)
-        val (access, sorted) = chooseAccess(table, s.filter, if (s.aggregate) emptyList() else s.orderBy, hasLimit = s.limit != null)
-        return QueryPlan(access, s.filter, if (sorted || s.orderBy.isEmpty()) null else s.orderBy, s.limit, s.offset, s.outputs, s.aggregate)
+        fun plan(access: Access?, sorted: Boolean, firstValueOnly: Boolean = false) = QueryPlan(
+            access, s.filter, if (sorted || s.orderBy.isEmpty()) null else s.orderBy, s.limit, s.offset, s.outputs, s.group, firstValueOnly, s.distinct,
+        )
+        val table = s.table ?: return plan(null, sorted = false)
+        if (s.group == null) {
+            val (access, sorted) = chooseAccess(table, s.filter, s.orderBy, hasLimit = s.limit != null)
+            return plan(access, sorted)
+        }
+        // ORDER BY is about the groups, so the rows need no order, except for a lone MIN or MAX.
+        val extreme = s.group.aggregates.singleOrNull()?.takeIf { s.group.keys.isEmpty() && it.arg is BColumn && (it.fn == AggregateFn.MIN || it.fn == AggregateFn.MAX) }
+        if (extreme != null) {
+            val (access, sorted) = chooseAccess(table, s.filter, listOf(SortKey(extreme.arg!!, extreme.fn == AggregateFn.MAX)), hasLimit = true)
+            if (sorted) return plan(access, sorted = false, firstValueOnly = true)
+        }
+        return plan(chooseAccess(table, s.filter, emptyList(), hasLimit = false).first, sorted = false)
     }
 
     /** The rows an UPDATE or DELETE touches. */
@@ -77,7 +92,7 @@ object Planner {
 
     /** True if [e] does not depend on the row (so it can be evaluated once to find a key). */
     private fun isRowIndependent(e: BExpr): Boolean = when (e) {
-        is BColumn, is BCountStar -> false
+        is BColumn, is BSlot, is BAggregate -> false
         else -> Binder.children(e).all { isRowIndependent(it) }
     }
 
@@ -207,11 +222,14 @@ object Explainer {
         is BArith -> "${sub(e.left)} ${e.op.sql} ${sub(e.right)}"
         is BConcat -> "${sub(e.left)} || ${sub(e.right)}"
         is BFunc -> "${e.fn.name}(${e.args.joinToString(", ") { expr(it) }})"
-        is BCountStar -> "COUNT(*)"
+        is BIn -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${e.items.joinToString(", ") { expr(it) }})"
+        is BAggregate -> "${e.fn.name}(${if (e.distinct) "DISTINCT " else ""}${e.arg?.let { expr(it) } ?: "*"})"
+        is BSlot -> expr(e.source)
     }
 
     private fun sub(e: BExpr): String = when (e) {
-        is BConst, is BColumn, is BParam, is BFunc, is BCountStar -> expr(e)
+        is BConst, is BColumn, is BParam, is BFunc, is BAggregate -> expr(e)
+        is BSlot -> sub(e.source)
         else -> "(${expr(e)})"
     }
 
@@ -235,11 +253,20 @@ object Explainer {
 
     fun select(p: QueryPlan): List<String> {
         val lines = ArrayList<String>()
-        lines += (if (p.aggregate) "AGGREGATE " else "PROJECT ") + p.outputs.joinToString(", ") { expr(it.expr) }
+        lines += "PROJECT " + p.outputs.joinToString(", ") { expr(it.expr) }
         if (p.limit != null || p.offset != null) {
             lines += "LIMIT " + (p.limit?.let { expr(it) } ?: "ALL") + (p.offset?.let { " OFFSET " + expr(it) } ?: "")
         }
+        if (p.distinct) lines += "DISTINCT"
         p.sort?.let { keys -> lines += "SORT " + keys.joinToString(", ") { expr(it.expr) + if (it.descending) " DESC" else "" } }
+        p.group?.let { g ->
+            g.having?.let { lines += "HAVING " + expr(it) }
+            val aggregates = g.aggregates.joinToString(", ") { expr(it) }
+            lines += when {
+                g.keys.isEmpty() -> "AGGREGATE $aggregates" + if (p.firstValueOnly) " (FIRST VALUE)" else ""
+                else -> "GROUP BY " + g.keys.joinToString(", ") { expr(it) } + if (aggregates.isEmpty()) "" else " AGGREGATE $aggregates"
+            }
+        }
         p.filter?.let { lines += "FILTER " + expr(it) }
         lines += p.access?.let { access(it) } ?: "ONE ROW"
         return lines.mapIndexed { i, s -> "  ".repeat(i) + s }

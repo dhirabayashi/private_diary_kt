@@ -13,6 +13,7 @@ import diary.lib.db.sql.ColumnRef
 import diary.lib.db.sql.Delete
 import diary.lib.db.sql.Expr
 import diary.lib.db.sql.FunctionCall
+import diary.lib.db.sql.InList
 import diary.lib.db.sql.Insert
 import diary.lib.db.sql.IsNull
 import diary.lib.db.sql.Like
@@ -57,31 +58,65 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val table = s.from?.let { table(it) }
         val scope = table?.let { Scope(it, s.from.alias) }
         val outputs = outputs(s.items, scope, allowAggregate = true)
-        val aggregate = outputs.any { containsCountStar(it.expr) }
-        if (aggregate) {
-            for (o in outputs) if (usesColumns(o.expr)) fail("a query with COUNT(*) can only return aggregates (GROUP BY is not supported yet)")
-            if (s.orderBy.isNotEmpty()) fail("ORDER BY is not supported in a query with COUNT(*)")
-        }
         val filter = s.where?.let { condition(it, scope, "WHERE") }
         val order = s.orderBy.map { item ->
             val e = item.expr
-            val byAlias = (e as? ColumnRef)?.takeIf { it.table == null }?.let { ref ->
-                s.items.filterIsInstance<SelectItem.Expression>().firstOrNull { it.alias != null && norm(it.alias) == norm(ref.column) }
-            }
-            val bound = when {
-                byAlias != null -> outputs[s.items.indexOf(byAlias).let { idx -> outputIndex(s.items, idx, scope) }].expr
-                e is Literal && e.value is SqlValue.Int -> {
-                    val k = e.value.value
-                    if (k < 1 || k > outputs.size) fail("ORDER BY term out of range: $k (1..${outputs.size})")
-                    outputs[(k - 1).toInt()].expr
-                }
-                else -> bind(e, scope, null, Flags())
-            }
-            SortKey(bound, item.descending)
+            SortKey(byAlias(e, s.items, outputs, scope) ?: byPosition(e, outputs, "ORDER BY") ?: bind(e, scope, null, Flags(aggregate = true)), item.descending)
         }
+        val keys = s.groupBy.map { e ->
+            // Unlike in ORDER BY, a column of the table comes before an alias of the same name (as in SQLite).
+            val isColumn = e is ColumnRef && scope?.table?.column(e.column) != null
+            val b = (if (isColumn) null else byAlias(e, s.items, outputs, scope)) ?: byPosition(e, outputs, "GROUP BY") ?: bind(e, scope, null, Flags())
+            if (containsAggregate(b)) fail("aggregates are not allowed in GROUP BY")
+            b
+        }
+        val having = s.having?.let { condition(it, scope, "HAVING", Flags(aggregate = true)) }
         val limit = s.limit?.let { integer(it, "LIMIT") }
         val offset = s.offset?.let { integer(it, "OFFSET") }
-        return BoundSelect(table, filter, outputs, order, limit, offset, aggregate)
+        val aggregated = keys.isNotEmpty() || (outputs.map { it.expr } + listOfNotNull(having)).any { containsAggregate(it) }
+        if (!aggregated && order.any { containsAggregate(it.expr) }) fail("an aggregate in ORDER BY needs GROUP BY or a selected aggregate")
+        if (having != null && !aggregated) fail("HAVING needs GROUP BY or an aggregate")
+        val query = if (!aggregated) BoundSelect(table, filter, outputs, order, limit, offset, null, s.distinct) else {
+            val aggregates = ArrayList<BAggregate>()
+            fun ofGroup(b: BExpr) = groupValue(b, keys, aggregates)
+            val out = outputs.map { OutputColumn(it.name, ofGroup(it.expr)) }
+            val sort = order.map { SortKey(ofGroup(it.expr), it.descending) }
+            val cond = having?.let { ofGroup(it) }
+            BoundSelect(table, filter, out, sort, limit, offset, Grouping(keys, aggregates, cond), s.distinct)
+        }
+        if (s.distinct) for (k in query.orderBy) {
+            if (query.outputs.none { same(it.expr, k.expr) }) fail("with SELECT DISTINCT, ORDER BY can only use the selected expressions")
+        }
+        return query
+    }
+
+    /** The output that [e] names by its alias, or null. */
+    private fun byAlias(e: Expr, items: List<SelectItem>, outputs: List<OutputColumn>, scope: Scope?): BExpr? {
+        val name = (e as? ColumnRef)?.takeIf { it.table == null }?.column ?: return null
+        val at = items.indexOfFirst { it is SelectItem.Expression && it.alias != null && norm(it.alias) == norm(name) }
+        return if (at < 0) null else outputs[outputIndex(items, at, scope)].expr
+    }
+
+    /** The output that [e] names by its number, or null. */
+    private fun byPosition(e: Expr, outputs: List<OutputColumn>, what: String): BExpr? {
+        val k = ((e as? Literal)?.value as? SqlValue.Int)?.value ?: return null
+        if (k < 1 || k > outputs.size) fail("$what term out of range: $k (1..${outputs.size})")
+        return outputs[(k - 1).toInt()].expr
+    }
+
+    /** [b] as computed from a group's row: keys and aggregates become slots, and no column may be left. */
+    private fun groupValue(b: BExpr, keys: List<BExpr>, aggregates: MutableList<BAggregate>): BExpr {
+        val key = keys.indexOfFirst { same(it, b) }
+        return when {
+            key >= 0 -> BSlot(key, b.type, b)
+            b is BAggregate -> {
+                val known = aggregates.indexOfFirst { same(it, b) }
+                if (known < 0) aggregates += b
+                BSlot(keys.size + (if (known < 0) aggregates.size - 1 else known), b.type, b)
+            }
+            b is BColumn -> fail("column ${b.name} must be in GROUP BY or inside an aggregate")
+            else -> mapChildren(b) { groupValue(it, keys, aggregates) }
+        }
     }
 
     /** Position in the expanded output list of the select item at [itemIndex] (a `*` expands to all columns). */
@@ -183,8 +218,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         return out
     }
 
-    private fun condition(e: Expr, scope: Scope?, what: String): BExpr {
-        val b = bind(e, scope, SqlType.BOOLEAN, Flags())
+    private fun condition(e: Expr, scope: Scope?, what: String, f: Flags = Flags()): BExpr {
+        val b = bind(e, scope, SqlType.BOOLEAN, f)
         requireType(b, SqlType.BOOLEAN, what)
         return b
     }
@@ -194,15 +229,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         if (actual != t) fail("$what must be $t, not $actual")
     }
 
-    private fun containsCountStar(b: BExpr): Boolean = when (b) {
-        is BCountStar -> true
-        else -> children(b).any { containsCountStar(it) }
-    }
-
-    private fun usesColumns(b: BExpr): Boolean = when (b) {
-        is BColumn -> true
-        else -> children(b).any { usesColumns(it) }
-    }
+    private fun containsAggregate(b: BExpr): Boolean = b is BAggregate || children(b).any { containsAggregate(it) }
 
     // --- expressions ---
 
@@ -240,13 +267,12 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             BIsNull(b, e.negated)
         }
         is Between -> {
-            val all = listOf(e.operand, e.low, e.high)
-            val first = all.firstOrNull { !isUntyped(it) } ?: fail("could not determine the types in BETWEEN")
-            val t = bind(first, scope, null, f).type
-            val b = all.map { bind(it, scope, t, f) }
-            val common = b.firstNotNullOfOrNull { it.type }
-            for (x in b) if (x.type != null && x.type != common) fail("BETWEEN operands must have the same type, not ${b.mapNotNull { it.type }.distinct().joinToString(" and ")}")
+            val b = sameType(listOf(e.operand, e.low, e.high), scope, null, f, "BETWEEN operands")
             BBetween(b[0], b[1], b[2], e.negated)
+        }
+        is InList -> {
+            val b = sameType(listOf(e.operand) + e.items, scope, null, f, "IN operands")
+            BIn(b[0], b.drop(1), e.negated)
         }
         is Like -> BLike(
             typed(e.operand, scope, SqlType.TEXT, f, "left operand of LIKE"),
@@ -261,6 +287,26 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val b = bind(e, scope, t, f)
         requireType(b, t, what)
         return b
+    }
+
+    /**
+     * Binds expressions that must have the same type; NULL goes with any. Each is bound once (twice
+     * would double the work at every level of nesting), with the type known so far, which a
+     * placeholder inside it may need. Bare placeholders without a type wait for the others.
+     */
+    private fun sameType(es: List<Expr>, scope: Scope?, expected: SqlType?, f: Flags, what: String): List<BExpr> {
+        val bound = arrayOfNulls<BExpr>(es.size)
+        var type: SqlType? = null
+        for ((i, e) in es.withIndex()) {
+            if (isUntyped(e)) continue
+            val b = bind(e, scope, type ?: expected, f)
+            bound[i] = b
+            if (type == null) type = b.type
+        }
+        val all = es.mapIndexed { i, e -> bound[i] ?: bind(e, scope, type ?: expected, f) }
+        val types = all.mapNotNull { it.type }.distinct()
+        if (types.size > 1) fail("$what must have the same type, not ${types.joinToString(" and ")}")
+        return all
     }
 
     /** Binds two operands that must have the same type, inferring a placeholder's type from the other side. */
@@ -311,20 +357,27 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             }
         }
         if (e.star && name != "count") fail("${name.uppercase()}(*) is not a function")
-        return when (name) {
-            "count" -> {
-                if (!e.star) fail("COUNT(expression) is not supported yet; use COUNT(*)")
-                if (!f.aggregate) fail("COUNT(*) is not allowed here")
-                BCountStar()
+        val aggregate = AggregateFn.entries.firstOrNull { it.name.lowercase() == name }
+        if (e.distinct && aggregate == null) fail("DISTINCT is only for aggregates, not ${name.uppercase()}()")
+        if (aggregate != null) {
+            if (!f.aggregate) fail("${name.uppercase()}() is not allowed here")
+            if (e.star) return BAggregate(aggregate, null, false, SqlType.INTEGER)
+            arity(1..1)
+            // The argument is about the rows of the group: no aggregate inside an aggregate.
+            val inner = Flags(f.params, aggregate = false, f.columns)
+            val arg = when (aggregate) {
+                AggregateFn.SUM -> typed(e.args[0], scope, SqlType.INTEGER, inner, "argument of SUM")
+                AggregateFn.COUNT -> bind(e.args[0], scope, null, inner)
+                AggregateFn.MIN, AggregateFn.MAX -> bind(e.args[0], scope, expected, inner)
             }
+            val type = if (aggregate == AggregateFn.COUNT || aggregate == AggregateFn.SUM) SqlType.INTEGER else arg.type
+            return BAggregate(aggregate, arg, e.distinct, type)
+        }
+        return when (name) {
             "coalesce" -> {
                 arity(2..Int.MAX_VALUE)
-                val first = e.args.firstOrNull { !isUntyped(it) }
-                val t = first?.let { bind(it, scope, expected, f).type } ?: expected
-                val args = e.args.map { bind(it, scope, t, f) }
-                val common = args.firstNotNullOfOrNull { it.type }
-                for (a in args) if (a.type != null && a.type != common) fail("arguments of COALESCE must have the same type")
-                BFunc(Fn.COALESCE, args, common)
+                val args = sameType(e.args, scope, expected, f, "arguments of COALESCE")
+                BFunc(Fn.COALESCE, args, args.firstNotNullOfOrNull { it.type })
             }
             "length" -> {
                 arity(1..1)
@@ -346,14 +399,17 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
                 val rest = e.args.drop(1).mapIndexed { i, a -> typed(a, scope, SqlType.INTEGER, f, "argument ${i + 2} of SUBSTR") }
                 BFunc(Fn.SUBSTR, listOf(s) + rest, s.type)
             }
-            "min", "max", "sum", "avg", "total", "group_concat" -> fail("${name.uppercase()}() is not supported yet")
+            "avg", "total" -> fail("${name.uppercase()}() is not supported: there are no floating point numbers; use SUM(x) / COUNT(x)")
+            "group_concat" -> fail("GROUP_CONCAT() is not supported yet")
             else -> fail("no such function: ${e.name}")
         }
     }
 
     companion object {
         fun children(b: BExpr): List<BExpr> = when (b) {
-            is BConst, is BColumn, is BParam, is BCountStar -> emptyList()
+            is BConst, is BColumn, is BParam, is BSlot -> emptyList()
+            is BAggregate -> listOfNotNull(b.arg)
+            is BIn -> listOf(b.operand) + b.items
             is BNot -> listOf(b.operand)
             is BNeg -> listOf(b.operand)
             is BAnd -> listOf(b.left, b.right)
@@ -366,6 +422,53 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             is BArith -> listOf(b.left, b.right)
             is BConcat -> listOf(b.left, b.right)
             is BFunc -> b.args
+        }
+
+        /** [b] with [f] applied to its operands. */
+        private fun mapChildren(b: BExpr, f: (BExpr) -> BExpr): BExpr = when (b) {
+            is BConst, is BColumn, is BParam, is BSlot -> b
+            is BAggregate -> BAggregate(b.fn, b.arg?.let(f), b.distinct, b.type)
+            is BNot -> BNot(f(b.operand))
+            is BNeg -> BNeg(f(b.operand))
+            is BAnd -> BAnd(f(b.left), f(b.right))
+            is BOr -> BOr(f(b.left), f(b.right))
+            is BCompare -> BCompare(b.op, f(b.left), f(b.right))
+            is BIs -> BIs(f(b.left), f(b.right), b.negated)
+            is BIsNull -> BIsNull(f(b.operand), b.negated)
+            is BBetween -> BBetween(f(b.operand), f(b.low), f(b.high), b.negated)
+            is BIn -> BIn(f(b.operand), b.items.map(f), b.negated)
+            is BLike -> BLike(f(b.operand), f(b.pattern), b.escape?.let(f), b.negated)
+            is BArith -> BArith(b.op, f(b.left), f(b.right))
+            is BConcat -> BConcat(f(b.left), f(b.right))
+            is BFunc -> BFunc(b.fn, b.args.map(f), b.type)
+        }
+
+        /** Whether [a] and [b] are the same expression, node for node. */
+        fun same(a: BExpr, b: BExpr): Boolean {
+            val alike = when (a) {
+                is BConst -> b is BConst && a.value == b.value
+                is BColumn -> b is BColumn && a.index == b.index
+                is BParam -> b is BParam && a.index == b.index
+                is BSlot -> b is BSlot && a.index == b.index
+                is BAggregate -> b is BAggregate && a.fn == b.fn && a.distinct == b.distinct
+                is BNot -> b is BNot
+                is BNeg -> b is BNeg
+                is BAnd -> b is BAnd
+                is BOr -> b is BOr
+                is BCompare -> b is BCompare && a.op == b.op
+                is BIs -> b is BIs && a.negated == b.negated
+                is BIsNull -> b is BIsNull && a.negated == b.negated
+                is BBetween -> b is BBetween && a.negated == b.negated
+                is BIn -> b is BIn && a.negated == b.negated
+                is BLike -> b is BLike && a.negated == b.negated
+                is BArith -> b is BArith && a.op == b.op
+                is BConcat -> b is BConcat
+                is BFunc -> b is BFunc && a.fn == b.fn
+            }
+            if (!alike) return false
+            val x = children(a)
+            val y = children(b)
+            return x.size == y.size && x.indices.all { same(x[it], y[it]) }
         }
     }
 }

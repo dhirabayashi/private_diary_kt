@@ -89,6 +89,7 @@ jobs:
           grep -q '^2' out.txt
           grep -q '^ok' out.txt
           echo 'SELECT body FROM entries;' | "$bin" sql | grep -q '^smoke'
+          echo "SELECT 'groups=' || 'ok' FROM t WHERE v IN ('a', 'b') GROUP BY 1 HAVING COUNT(DISTINCT v) = 2;" | "$bin" sql | grep -q '^groups=ok'
           # backup and restore (PLAN.md 2.4): the same rows and image come back; a diary is never overwritten
           mkdir backups restored
           "$bin" backup backups

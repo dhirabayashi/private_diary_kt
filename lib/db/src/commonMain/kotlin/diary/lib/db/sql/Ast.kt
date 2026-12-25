@@ -41,8 +41,17 @@ data class Between(val operand: Expr, val low: Expr, val high: Expr, val negated
 
 data class Like(val operand: Expr, val pattern: Expr, val escape: Expr?, val negated: Boolean, override val pos: Int = -1) : Expr()
 
-/** A function call. `COUNT(*)` has [star] set and no arguments. */
-data class FunctionCall(val name: String, val args: List<Expr>, val star: Boolean = false, override val pos: Int = -1) : Expr()
+/** `operand IN (item, …)`; the list may be empty, as in SQLite. */
+data class InList(val operand: Expr, val items: List<Expr>, val negated: Boolean, override val pos: Int = -1) : Expr()
+
+/** A function call. `COUNT(*)` has [star] set and no arguments; [distinct] is `COUNT(DISTINCT x)`. */
+data class FunctionCall(
+    val name: String,
+    val args: List<Expr>,
+    val star: Boolean = false,
+    override val pos: Int = -1,
+    val distinct: Boolean = false,
+) : Expr()
 
 // --- queries and DML ---
 
@@ -62,6 +71,9 @@ data class Select(
     val orderBy: List<OrderItem> = emptyList(),
     val limit: Expr? = null,
     val offset: Expr? = null,
+    val distinct: Boolean = false,
+    val groupBy: List<Expr> = emptyList(),
+    val having: Expr? = null,
 ) : Statement()
 
 data class Insert(

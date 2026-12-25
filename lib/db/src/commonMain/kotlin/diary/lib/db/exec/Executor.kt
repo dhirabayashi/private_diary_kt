@@ -14,11 +14,14 @@ import diary.lib.db.catalog.Index
 import diary.lib.db.catalog.Table
 import diary.lib.db.catalog.norm
 import diary.lib.db.plan.Access
+import diary.lib.db.plan.AggregateFn
+import diary.lib.db.plan.BAggregate
 import diary.lib.db.plan.BExpr
 import diary.lib.db.plan.Binder
 import diary.lib.db.plan.BoundDelete
 import diary.lib.db.plan.BoundInsert
 import diary.lib.db.plan.BoundUpdate
+import diary.lib.db.plan.Grouping
 import diary.lib.db.plan.OutputColumn
 import diary.lib.db.plan.Planner
 import diary.lib.db.plan.QueryPlan
@@ -117,13 +120,15 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         val catalog = catalogOf(src)
         var rows: Sequence<Row> = plan.access?.let { a -> scan(src, a, ev, catalog).map { it.second } } ?: sequenceOf(emptyList())
         plan.filter?.let { f -> rows = rows.filter { ev.isTrue(f, it) } }
-        if (plan.aggregate) {
-            // A plain COUNT(*) does not need the rows, which may be long and on pages of their own.
+        plan.group?.let { g ->
+            // COUNT(*) alone does not need the rows, which may be long and on pages of their own.
             val a = plan.access
-            val n = if (a != null && a.isFullScan && plan.filter == null) src.tree(a.table.treeId).count() else rows.count().toLong()
-            val e2 = ev.withCount(n)
-            rows = sequenceOf(plan.outputs.map { e2.eval(it.expr, null) })
-            return limit(rows, plan, ev)
+            val countOnly = a != null && a.isFullScan && plan.filter == null && g.keys.isEmpty() && g.aggregates.all { it.fn == AggregateFn.COUNT && it.arg == null }
+            val groups = when {
+                countOnly -> SqlValue.Int(src.tree(a.table.treeId).count()).let { n -> listOf(g.aggregates.map { n }) }
+                else -> groups(rows, g, plan.firstValueOnly, ev)
+            }
+            rows = groups.asSequence().let { all -> if (g.having == null) all else all.filter { ev.isTrue(g.having, it) } }
         }
         plan.sort?.let { keys ->
             val all = rows.map { r -> r to keys.map { k -> ev.eval(k.expr, r) } }.toMutableList()
@@ -138,7 +143,49 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
             }
             rows = all.asSequence().map { it.first }
         }
-        return limit(rows, plan, ev).map { r -> plan.outputs.map { ev.eval(it.expr, r) } }
+        fun output(r: Row): Row = plan.outputs.map { ev.eval(it.expr, r) }
+        // LIMIT counts the rows that are left after DISTINCT.
+        return if (plan.distinct) limit(rows.map(::output).distinct(), plan, ev) else limit(rows, plan, ev).map(::output)
+    }
+
+    /** One aggregate of one group, as the rows come in. NULLs are left out, except by COUNT(*). */
+    private class Accumulator(private val a: BAggregate, private val ev: Eval) {
+        private var count = 0L
+        private var value: SqlValue = SqlValue.Null
+        private val seen = if (a.distinct) HashSet<SqlValue>() else null
+        val hasValue get() = !value.isNull
+
+        fun add(row: Row) {
+            if (a.arg == null) { count++; return }
+            val v = ev.eval(a.arg, row)
+            if (v.isNull || seen?.add(v) == false) return
+            when (a.fn) {
+                AggregateFn.COUNT -> count++
+                AggregateFn.SUM -> value = if (value.isNull) v else SqlValue.Int(ev.add((value as SqlValue.Int).value, (v as SqlValue.Int).value))
+                AggregateFn.MIN -> if (value.isNull || v < value) value = v
+                AggregateFn.MAX -> if (value.isNull || v > value) value = v
+            }
+        }
+
+        fun result(): SqlValue = if (a.fn == AggregateFn.COUNT) SqlValue.Int(count) else value
+    }
+
+    /** The rows of the groups of [g], in the order of their keys. Only the keys and the running results are kept in memory. */
+    private fun groups(rows: Sequence<Row>, g: Grouping, firstValueOnly: Boolean, ev: Eval): List<Row> {
+        fun start() = g.aggregates.map { Accumulator(it, ev) }
+        if (g.keys.isEmpty()) {
+            val all = start()
+            for (r in rows) {
+                for (a in all) a.add(r)
+                if (firstValueOnly && all[0].hasValue) break
+            }
+            return listOf(all.map { it.result() })
+        }
+        val byKey = LinkedHashMap<Row, List<Accumulator>>()
+        for (r in rows) for (a in byKey.getOrPut(g.keys.map { ev.eval(it, r) }, ::start)) a.add(r)
+        return byKey.entries.sortedWith { a, b ->
+            g.keys.indices.firstNotNullOfOrNull { i -> a.key[i].compareTo(b.key[i]).takeIf { it != 0 } } ?: 0
+        }.map { (key, results) -> key + results.map { it.result() } }
     }
 
     private fun limit(rows: Sequence<Row>, plan: QueryPlan, ev: Eval): Sequence<Row> {

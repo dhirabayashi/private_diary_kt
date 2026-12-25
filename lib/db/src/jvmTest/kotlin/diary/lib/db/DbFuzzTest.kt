@@ -60,10 +60,12 @@ class DbFuzzTest {
             "EXPLAIN SELECT * FROM images WHERE entry_id = 1 ORDER BY sort_order",
             "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT UNIQUE, c REAL CHECK (c > 0)); INSERT INTO t VALUES (1, 'x', 1.5); SELECT a, -b, c * 2 FROM t",
             "SELECT CASE WHEN id IN (1, 2) THEN 'a' ELSE NULL END, length(body), substr(body, 2, 3), coalesce(NULL, 1) FROM entries",
+            "SELECT substr(entry_date, 1, 4) AS y, COUNT(*), SUM(length(body)), MIN(id) FROM entries WHERE id IN (1, 2, ?) GROUP BY y HAVING COUNT(DISTINCT body) >= 1 ORDER BY y DESC, MAX(id) LIMIT 5",
+            "SELECT DISTINCT entry_id, sort_order + 1 FROM images WHERE filename NOT IN ('a', 'b') ORDER BY 2, 1; SELECT MAX(entry_date) FROM entries",
             "PRAGMA table_info(entries); DROP INDEX images_entry; CREATE UNIQUE INDEX u ON images (filename)",
         ).map { it.encodeToByteArray() }
         val tokens = listOf(
-            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC",
+            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC",
             "LIMIT ", "OFFSET ", "INSERT INTO ", "VALUES (", "UPDATE ", "SET ", "DELETE ", "CREATE TABLE ", "CREATE INDEX ", "DROP TABLE ",
             "PRIMARY KEY", "UNIQUE", "REFERENCES entries(id)", "ON DELETE CASCADE", "DEFAULT ", "CHECK (", "BEGIN", "COMMIT", "ROLLBACK",
             "(", ")", "((((((((", ",", ";", "'", "''", "\"", "?", "?1", "*", "/", "%", "||", "-", "--", "/*", "*/", "=", "<>", ">=",

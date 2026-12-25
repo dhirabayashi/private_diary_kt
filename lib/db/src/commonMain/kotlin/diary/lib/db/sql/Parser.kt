@@ -164,7 +164,8 @@ class Parser private constructor(private val sql: String) {
 
     private fun select(): Select {
         expect("select")
-        if (isWord("distinct") || isWord("all")) fail("${peek.text.uppercase()} is not supported yet")
+        val distinct = accept("distinct")
+        if (!distinct) accept("all")
         val items = commaList { selectItem() }
         val from = if (accept("from")) {
             val ref = tableRef()
@@ -172,7 +173,8 @@ class Parser private constructor(private val sql: String) {
             ref
         } else null
         val where = if (accept("where")) expr() else null
-        if (isWord("group")) fail("GROUP BY is not supported yet")
+        val groupBy = if (accept("group")) { expect("by"); commaList { expr() } } else emptyList()
+        val having = if (accept("having")) expr() else null
         val order = if (accept("order")) {
             expect("by")
             commaList {
@@ -194,7 +196,7 @@ class Parser private constructor(private val sql: String) {
             if (accept("offset")) offset = expr()
         }
         if (isWord("union") || isWord("intersect") || isWord("except")) fail("compound queries are not supported yet")
-        return Select(items, from, where, order, limit, offset)
+        return Select(items, from, where, order, limit, offset, distinct, groupBy, having)
     }
 
     private fun selectItem(): SelectItem {
@@ -500,7 +502,7 @@ class Parser private constructor(private val sql: String) {
                 isWord("isnull") -> { p++; IsNull(l, false, t.pos) }
                 isWord("like") -> { p++; like(l, false, t) }
                 isWord("between") -> { p++; between(l, false, t) }
-                isWord("in") -> fail("IN is not supported yet")
+                isWord("in") -> { p++; inList(l, false, t) }
                 isWord("glob") || isWord("regexp") || isWord("match") -> fail("${t.text.uppercase()} is not supported")
                 isWord("not") -> {
                     val next = tokens[p + 1]
@@ -508,7 +510,7 @@ class Parser private constructor(private val sql: String) {
                         isWord("like", next) -> { p += 2; like(l, true, t) }
                         isWord("between", next) -> { p += 2; between(l, true, t) }
                         isWord("null", next) -> { p += 2; IsNull(l, true, t.pos) }
-                        isWord("in", next) -> fail("IN is not supported yet")
+                        isWord("in", next) -> { p += 2; inList(l, true, t) }
                         else -> return l
                     }
                 }
@@ -528,6 +530,14 @@ class Parser private constructor(private val sql: String) {
         expect("and")
         val hi = comparison()
         return Between(l, lo, hi, negated, t.pos)
+    }
+
+    private fun inList(l: Expr, negated: Boolean, t: Token): Expr {
+        expect("(")
+        if (isWord("select")) fail("subqueries are not supported yet")
+        val items = if (isSymbol(")")) emptyList() else commaList { expr() }
+        expect(")")
+        return InList(l, items, negated, t.pos)
     }
 
     private fun comparison(): Expr {
@@ -674,7 +684,8 @@ class Parser private constructor(private val sql: String) {
         val t = peek
         val name = t.text
         p += 2 // name and "("
-        if (isWord("distinct")) fail("DISTINCT in function arguments is not supported")
+        val distinct = accept("distinct")
+        if (distinct && isSymbol("*")) fail("DISTINCT needs an expression, not *")
         if (accept("*")) {
             expect(")")
             return FunctionCall(name, emptyList(), star = true, pos = t.pos)
@@ -682,6 +693,6 @@ class Parser private constructor(private val sql: String) {
         val args = if (isSymbol(")")) emptyList() else commaList { expr() }
         expect(")")
         if (isWord("over") || isWord("filter")) fail("window functions are not supported")
-        return FunctionCall(name, args, pos = t.pos)
+        return FunctionCall(name, args, pos = t.pos, distinct = distinct)
     }
 }

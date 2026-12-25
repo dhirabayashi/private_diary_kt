@@ -5,6 +5,7 @@ import diary.lib.db.SqlValue
 import diary.lib.db.codePointCount
 import diary.lib.db.offsetOfCodePoint
 import diary.lib.db.plan.ArithOp
+import diary.lib.db.plan.BAggregate
 import diary.lib.db.plan.BAnd
 import diary.lib.db.plan.BArith
 import diary.lib.db.plan.BBetween
@@ -12,9 +13,9 @@ import diary.lib.db.plan.BColumn
 import diary.lib.db.plan.BCompare
 import diary.lib.db.plan.BConcat
 import diary.lib.db.plan.BConst
-import diary.lib.db.plan.BCountStar
 import diary.lib.db.plan.BExpr
 import diary.lib.db.plan.BFunc
+import diary.lib.db.plan.BIn
 import diary.lib.db.plan.BIs
 import diary.lib.db.plan.BIsNull
 import diary.lib.db.plan.BLike
@@ -22,6 +23,7 @@ import diary.lib.db.plan.BNeg
 import diary.lib.db.plan.BNot
 import diary.lib.db.plan.BOr
 import diary.lib.db.plan.BParam
+import diary.lib.db.plan.BSlot
 import diary.lib.db.plan.CompareOp
 import diary.lib.db.plan.Fn
 import diary.lib.db.storage.Row
@@ -31,15 +33,14 @@ import diary.lib.db.storage.Row
  * AND / OR follow the truth tables (FALSE AND NULL is FALSE, TRUE OR NULL is TRUE). Results
  * match SQLite where the types allow it; see PLAN.md 2.3 for where they differ.
  */
-class Eval(private val params: List<SqlValue>, private val countStar: Long = 0) {
-
-    fun withCount(n: Long) = Eval(params, n)
+class Eval(private val params: List<SqlValue>) {
 
     fun eval(e: BExpr, row: Row?): SqlValue = when (e) {
         is BConst -> e.value
         is BColumn -> row!![e.index]
         is BParam -> params[e.index - 1]
-        is BCountStar -> SqlValue.Int(countStar)
+        is BSlot -> row!![e.index]
+        is BAggregate -> throw IllegalStateException("an aggregate outside a group")
         is BNot -> when (val v = eval(e.operand, row)) {
             SqlValue.Null -> SqlValue.Null
             else -> SqlValue.of(!(v as SqlValue.Bool).value)
@@ -101,6 +102,18 @@ class Eval(private val params: List<SqlValue>, private val countStar: Long = 0) 
             }
             if (e.negated && !r.isNull) SqlValue.of(r == SqlValue.FALSE) else r
         }
+        is BIn -> {
+            val x = eval(e.operand, row)
+            // Nothing is in an empty list, not even NULL. Otherwise a NULL on either side leaves "not found" unknown.
+            var found = false
+            var unknown = x.isNull && e.items.isNotEmpty()
+            if (!x.isNull) for (item in e.items) {
+                val v = eval(item, row)
+                if (v.isNull) unknown = true
+                else if (v == x) { found = true; break }
+            }
+            if (!found && unknown) SqlValue.Null else SqlValue.of(found != e.negated)
+        }
         is BLike -> {
             val x = eval(e.operand, row)
             val p = eval(e.pattern, row)
@@ -140,6 +153,9 @@ class Eval(private val params: List<SqlValue>, private val countStar: Long = 0) 
     }
 
     private fun overflow(): Nothing = throw SqlExecutionException("integer overflow")
+
+    /** [a] + [b], or an error when it does not fit. */
+    fun add(a: Long, b: Long): Long = (arith(ArithOp.ADD, a, b) as SqlValue.Int).value
 
     private fun arith(op: ArithOp, a: Long, b: Long): SqlValue = when (op) {
         ArithOp.ADD -> {

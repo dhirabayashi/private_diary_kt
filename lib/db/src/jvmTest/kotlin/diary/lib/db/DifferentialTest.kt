@@ -145,6 +145,75 @@ class DifferentialTest {
         )
     }
 
+    @Test
+    fun aggregatesAndInLists() {
+        script(
+            """
+            CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c BOOLEAN);
+            SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(b), COUNT(DISTINCT b), SUM(DISTINCT a) FROM t;
+            SELECT a, COUNT(*) FROM t GROUP BY a;
+            SELECT COUNT(*) FROM t HAVING COUNT(*) > 0;
+            SELECT DISTINCT a FROM t;
+            INSERT INTO t (a, b, c) VALUES (1, 'x', TRUE), (NULL, 'x', FALSE), (3, NULL, NULL), (1, 'y', TRUE), (NULL, NULL, FALSE), (3, 'x', TRUE), (-3, 'X', NULL);
+            SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a), MIN(b), MAX(b), MIN(c), MAX(c) FROM t;
+            SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(DISTINCT a), MIN(DISTINCT a), COUNT(NULL) FROM t;
+            SELECT COUNT(*) + 1, SUM(a) * 2, COALESCE(SUM(a), 0) - MIN(a), LENGTH(MAX(b)) FROM t;
+            SELECT SUM(a), MIN(b) FROM t WHERE id > 100;
+            SELECT SUM(a), COUNT(*) FROM t WHERE a IS NULL;
+            SELECT a, COUNT(*), COUNT(b), SUM(id) FROM t GROUP BY a ORDER BY a;
+            SELECT b, a, COUNT(*) FROM t GROUP BY a, b ORDER BY b, a;
+            SELECT a + 1, COUNT(*) FROM t GROUP BY a + 1 ORDER BY 1;
+            SELECT (a + 1) * 2, COUNT(*) FROM t GROUP BY a + 1 ORDER BY a + 1 DESC;
+            SELECT UPPER(b) AS u, COUNT(*) FROM t GROUP BY u ORDER BY u;
+            SELECT UPPER(b) AS b, COUNT(*) FROM t GROUP BY b ORDER BY MIN(id);
+            SELECT UPPER(b), COUNT(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1;
+            SELECT COUNT(*) FROM t GROUP BY a ORDER BY a;
+            SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, a;
+            SELECT a, COUNT(*) FROM t GROUP BY a HAVING COUNT(*) > 1 ORDER BY a;
+            SELECT a FROM t GROUP BY a HAVING a > 0 AND MAX(b) = 'y' ORDER BY a;
+            SELECT a FROM t GROUP BY a HAVING NULL;
+            SELECT COUNT(*) FROM t HAVING COUNT(*) > 100;
+            SELECT a, COUNT(*) FROM t WHERE c GROUP BY a ORDER BY a LIMIT 1 OFFSET 1;
+            SELECT 1 FROM t ORDER BY COUNT(*);
+            SELECT COUNT(*), MAX(3), SUM(2);
+            SELECT DISTINCT a FROM t ORDER BY a;
+            SELECT DISTINCT a, b FROM t ORDER BY b DESC, a LIMIT 3 OFFSET 1;
+            SELECT ALL a FROM t ORDER BY id;
+            SELECT DISTINCT COUNT(*) FROM t GROUP BY a ORDER BY 1;
+            SELECT DISTINCT a + 0 AS k FROM t ORDER BY k DESC;
+            SELECT id FROM t WHERE a IN (1, 3) ORDER BY id;
+            SELECT id FROM t WHERE a NOT IN (1, 3) ORDER BY id;
+            SELECT id FROM t WHERE a IN (1, NULL) ORDER BY id;
+            SELECT id FROM t WHERE a NOT IN (1, NULL) ORDER BY id;
+            SELECT a IN (1, NULL), a NOT IN (1, NULL), a IN (), a NOT IN (), NULL IN (), NULL IN (1) FROM t ORDER BY id;
+            SELECT b IN ('x', 'z'), a + 2 IN (id, 3), NOT a IN (1) FROM t ORDER BY id;
+            SELECT COUNT(*) FROM t GROUP BY a IN (1, 3) ORDER BY 1;
+            SELECT COUNT(*) FROM t WHERE COUNT(*) > 1;
+            SELECT SUM(COUNT(*)) FROM t;
+            SELECT a FROM t GROUP BY COUNT(*);
+            SELECT a FROM t GROUP BY 2;
+            SELECT a FROM t HAVING a > 1;
+            SELECT COUNT(DISTINCT *) FROM t;
+            CREATE INDEX t_a ON t (a);
+            CREATE INDEX t_b ON t (b DESC);
+            SELECT MIN(a) FROM t;
+            SELECT MAX(a) FROM t;
+            SELECT MIN(b) FROM t;
+            SELECT MAX(b) FROM t;
+            SELECT MIN(a) FROM t WHERE b = 'x';
+            SELECT MAX(a) FROM t WHERE a < 3;
+            SELECT MIN(a) FROM t WHERE a IS NULL;
+            SELECT MAX(id) FROM t;
+            CREATE TABLE ck (v INTEGER CHECK (v IN (1, 2)));
+            INSERT INTO ck VALUES (2), (NULL);
+            INSERT INTO ck VALUES (3);
+            INSERT INTO t (a) VALUES (9223372036854775807);
+            SELECT SUM(a) FROM t WHERE a > 0;
+            SELECT * FROM ck
+            """,
+        )
+    }
+
     /** Text ordering is by code point (UTF-8 byte order), not by UTF-16 unit. */
     @Test
     fun textOrderingIsByCodePoint() {
@@ -191,7 +260,7 @@ class DifferentialTest {
             else -> "COALESCE(${text(depth - 1)}, ${lit(rnd.text(2))})"
         }
 
-        fun bool(depth: Int): String = when (if (depth <= 0) rnd.nextInt(4) else rnd.nextInt(14)) {
+        fun bool(depth: Int): String = when (if (depth <= 0) rnd.nextInt(4) else rnd.nextInt(16)) {
             0 -> "c"
             1 -> "(a ${cmp()} ${rnd.nextInt(-6, 7)})"
             2 -> "(b ${cmp()} ${lit(rnd.text(2))})"
@@ -204,7 +273,45 @@ class DifferentialTest {
             10 -> "(${int(depth - 1)} ${if (rnd.nextBoolean()) "NOT " else ""}BETWEEN ${int(depth - 1)} AND ${int(depth - 1)})"
             11 -> "(${text(depth - 1)} ${if (rnd.nextBoolean()) "NOT " else ""}LIKE ${lit(rnd.text(4))}${if (rnd.nextInt(3) == 0) " ESCAPE '!'" else ""})"
             12 -> "(${int(depth - 1)} IS ${if (rnd.nextBoolean()) "NOT " else ""}${int(depth - 1)})"
+            13 -> "(${int(depth - 1)} ${if (rnd.nextBoolean()) "NOT " else ""}IN (${List(rnd.nextInt(0, 4)) { int(depth - 1) }.joinToString(", ")}))"
+            14 -> "(b ${if (rnd.nextBoolean()) "NOT " else ""}IN (${List(rnd.nextInt(1, 4)) { lit(rnd.text(1)) }.joinToString(", ")}))"
             else -> "(c ${if (rnd.nextBoolean()) "=" else "<>"} ${if (rnd.nextBoolean()) "TRUE" else "FALSE"})"
+        }
+
+        private fun aggregate(depth: Int): String {
+            val distinct = if (rnd.nextInt(4) == 0) "DISTINCT " else ""
+            return when (rnd.nextInt(7)) {
+                0 -> "COUNT(*)"
+                1 -> "COUNT($distinct${text(depth)})"
+                2 -> "COUNT($distinct${int(depth)})"
+                3 -> "SUM($distinct${int(depth)})"
+                4 -> "MIN($distinct${if (rnd.nextBoolean()) int(depth) else "a"})"
+                5 -> "MAX($distinct${int(depth)})"
+                else -> "(COUNT(*) + COALESCE(MAX(d), 0))"
+            }
+        }
+
+        /** Groups by up to two aliased keys (or none), ordered by all the keys, or by all the outputs under DISTINCT. */
+        fun grouped(table: String, where: String): String {
+            val keys = List(rnd.nextInt(0, 3)) { listOf("a", "b", "c", "d", int(2), text(1), bool(1)).random(rnd) }
+            val results = List(rnd.nextInt(1, 4)) { aggregate(1) }
+            val distinct = rnd.nextInt(4) == 0
+            val outputs = keys.mapIndexed { i, k -> "$k AS k$i" } + results
+            val group = if (keys.isEmpty()) "" else " GROUP BY " + keys.indices.joinToString(", ") { "k$it" }
+            val having = when (rnd.nextInt(4)) {
+                0 -> " HAVING COUNT(*) ${cmp()} ${rnd.nextInt(1, 6)}"
+                1 -> " HAVING COALESCE(SUM(a), 0) ${cmp()} MIN(d)"
+                else -> ""
+            }
+            val order = (if (distinct) outputs.indices.toList() else keys.indices.toList()).shuffled(rnd).joinToString(", ") { "${it + 1}${if (rnd.nextBoolean()) " DESC" else ""}" }
+            val limit = if (order.isNotEmpty() && rnd.nextInt(3) == 0) " LIMIT ${rnd.nextInt(1, 5)} OFFSET ${rnd.nextInt(0, 3)}" else ""
+            return "SELECT ${if (distinct) "DISTINCT " else ""}${outputs.joinToString(", ")} FROM $table$where$group$having${if (order.isEmpty()) "" else " ORDER BY $order"}$limit"
+        }
+
+        fun distinct(table: String, where: String): String {
+            val outputs = List(rnd.nextInt(1, 4)) { listOf("a", "b", "c", "d", int(1), text(1)).random(rnd) }
+            val limit = if (rnd.nextBoolean()) " LIMIT ${rnd.nextInt(1, 8)}" else ""
+            return "SELECT DISTINCT ${outputs.joinToString(", ")} FROM $table$where ORDER BY ${outputs.indices.shuffled(rnd).joinToString(", ") { "${it + 1}" }}$limit"
         }
 
         fun cmp() = listOf("=", "<>", "<", "<=", ">", ">=")[rnd.nextInt(6)]
@@ -242,6 +349,9 @@ class DifferentialTest {
                 }
             }
             both(sql)
+            both(gen.grouped(table, where))
+            both(gen.distinct(table, where))
+            both("SELECT ${if (rnd.nextBoolean()) "MIN" else "MAX"}(${cols.filter { it != "c" }.random(rnd)}) FROM $table$where")
             // Range and equality queries that the indexes can serve.
             val k = rnd.nextInt(-5, 6)
             val s = lit(rnd.text(2))
@@ -276,6 +386,13 @@ class DifferentialTest {
         script("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT); CREATE TABLE k (v TEXT PRIMARY KEY)")
         for (sql in listOf(
             "SELECT a, COUNT(*) FROM t",
+            "SELECT a, b FROM t GROUP BY a",
+            "SELECT * FROM t GROUP BY id",
+            "SELECT DISTINCT a FROM t ORDER BY b",
+            "SELECT AVG(a) FROM t",
+            "SELECT SUM(b) FROM t",
+            "SELECT a FROM t WHERE a IN (1, 'x')",
+            "SELECT a AS n FROM t GROUP BY a HAVING n > 1",
             "INSERT INTO t (a) VALUES ('text')",
             "SELECT * FROM t WHERE a = '1'",
             "SELECT * FROM t WHERE a",
