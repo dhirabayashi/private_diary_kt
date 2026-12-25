@@ -10,6 +10,7 @@ import diary.shared.ApiCodecs
 
 private val ENTRY = ApiCodecs.data(ApiCodecs.ENTRY)
 private val PAGE = ApiCodecs.data(ApiCodecs.PAGE)
+private val ENTRIES = ApiCodecs.data(ApiCodecs.ENTRIES)
 
 /** Reads a request body as the original's handler did; Go's error text becomes INVALID_REQUEST. */
 private fun Call.decode(s: GoStruct): GoStruct.Values = try {
@@ -40,6 +41,8 @@ fun RouteBuilder.entryRoutes(service: EntryService, audit: Audit) {
         post(handler = create)
         post("/", handler = create)
         get("/{date}") { Responses.json(200, ENTRY, service.get(pathParam("date"))) }
+        // New in this version (PLAN.md 2.7).
+        get("/{date}/past") { Responses.json(200, ENTRIES, service.past(pathParam("date"))) }
         put("/{date}") {
             val req = decode(GoStruct.UPDATE)
             Responses.json(200, ENTRY, service.update(pathParam("date"), req.string("body"), req.long("version")))

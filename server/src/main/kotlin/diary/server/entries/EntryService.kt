@@ -88,6 +88,30 @@ class EntryService(private val store: DataStore, private val files: ImageStore, 
     }
 
     /**
+     * The entries of the same month and day in the years before [date], newest first (PLAN.md 2.7).
+     * [date] itself needs no entry. Each step finds the newest entry up to the wanted day by the date
+     * index and skips the years without entries, so the other entries are not read.
+     */
+    fun past(date: String): List<EntryDto> {
+        if (!EntryDate.isValid(date)) throw ApiErrors.invalidDate()
+        val monthDay = date.substring(4)
+        return store.read {
+            val found = ArrayList<EntryDto>()
+            var year = date.substring(0, 4).toInt() - 1
+            while (year >= 0) {
+                val wanted = year.toString().padStart(4, '0') + monthDay
+                val nearest = first(Entries.select(Entries.date).where(Entries.date lessEq wanted).orderBy(Entries.date.desc()).limit(1)) { it[Entries.date] } ?: break
+                if (nearest == wanted) findByDate(wanted)?.let { found += it.toListDto(this) }
+                year = minOf(year - 1, nearest.substring(0, 4).toInt())
+            }
+            found
+        }
+    }
+
+    /** As lists show an entry: with its preview. */
+    private fun EntryRow.toListDto(session: Session) = toDto(preview = Preview.of(body), images = session.images(id))
+
+    /**
      * Optimistic locking (PLAN.md 1.5): writes only if the stored version is [expectedVersion]. When
      * it is not, the entry is read again to tell a conflict (with the current version) from a delete.
      */
@@ -144,7 +168,7 @@ class EntryService(private val store: DataStore, private val files: ImageStore, 
         return store.read {
             val total = count(Entries, where)
             val rows = list(entryColumns.where(where).orderBy(Entries.date.desc()).limit(size, offset), ::entry)
-            EntryPage(rows.map { it.toDto(preview = Preview.of(it.body), images = images(it.id)) }, p, size, total)
+            EntryPage(rows.map { it.toListDto(this) }, p, size, total)
         }
     }
 }

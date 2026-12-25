@@ -64,6 +64,7 @@ jobs:
           test "$($c -o /dev/null -w '%{http_code}' -X POST -d '{"date":"2024-03-15","body":"smoke"}' http://127.0.0.1:18080/api/entries)" = 201
           $c http://127.0.0.1:18080/api/entries/2024-03-15 | grep -q '"body":"smoke"'
           $c 'http://127.0.0.1:18080/api/entries?q=smo' | grep -q '"total":1'
+          $c http://127.0.0.1:18080/api/entries/2025-03-15/past | grep -q '"entry_date":"2024-03-15"'
           echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png
           f=$($c -F "image=@dot.png" http://127.0.0.1:18080/api/entries/2024-03-15/images | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["filename"])')
           test "$($c -o /dev/null -w '%{http_code} %{content_type}' http://127.0.0.1:18080/data/images/$f)" = "200 image/png"

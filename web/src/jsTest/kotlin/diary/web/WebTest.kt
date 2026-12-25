@@ -26,6 +26,7 @@ class FakeServer {
     val entries = LinkedHashMap<String, EntryDto>()
     private var nextId = 1L
     private var nextImage = 1L
+    var pastFails = false
 
     fun add(date: String, body: String, version: Long = 1): EntryDto {
         val e = EntryDto(nextId++, date, body, version, "", emptyList(), "2024-03-01T00:00:00+09:00", "2024-03-01T00:00:00+09:00")
@@ -105,6 +106,12 @@ class FakeServer {
                 val slice = all.drop((page - 1) * size).take(size).map { EntryDto(it.id, it.date, it.body, it.version, Preview.of(it.body), it.images, it.createdAt, it.updatedAt) }
                 200 to ApiCodecs.data(ApiCodecs.PAGE).encodeToString(EntryPage(slice, page.toLong(), size.toLong(), all.size.toLong()))
             }
+            r.method == "GET" && path.startsWith("/api/entries/") && path.endsWith("/past") -> {
+                if (pastFails) return err(500, "INTERNAL_ERROR", "内部エラーが発生しました")
+                val d = path.removePrefix("/api/entries/").removeSuffix("/past")
+                val same = entries.values.filter { it.date < d && it.date.substring(4) == d.substring(4) }.sortedByDescending { it.date }
+                200 to ApiCodecs.data(ApiCodecs.ENTRIES).encodeToString(same)
+            }
             r.method == "POST" && path == "/api/entries" -> {
                 val d = str("date")
                 if (d in entries) err(409, "DUPLICATE_DATE", "その日付にはすでに日記が存在します") else ok(201, add(d, str("body")))
@@ -159,10 +166,10 @@ class FakeServer {
 class WebTest {
     private val server = FakeServer()
 
-    /** The app at [start]; requests are answered by [server] unless [manual]. */
+    /** The app at [start]; requests are answered by [server] unless [manual] (then only those for past years are). */
     private fun app(start: String, manual: Boolean = false): TestApp {
         val t = TestApp(start)
-        if (!manual) t.http.auto = { server.handle(it) }
+        t.http.auto = { if (!manual || it.url.endsWith("/past")) server.handle(it) else null }
         t.render { diaryApp(t.http) }
         // The app first asks whether a login is needed; manual tests start after that.
         if (manual) t.http.open.single().also { assertEquals("/api/auth/session", it.request.url) }.answer(server)
@@ -206,6 +213,66 @@ class WebTest {
         assertEquals("_blank", links[0].attributes["target"])
         assertTrue(t.first(".entry-body").text.contains("<b>太字</b>"), "markup stays text")
         assertTrue(t.find("b").isEmpty())
+    }
+
+    // --- the same day in past years (today is 2024-03-15) ---
+
+    private fun TestApp.pastYears() = find(".past-years").map { it.text }
+    private fun TestApp.pastDates() = find(".past").flatMap { it.find(".card-date") }.map { it.text }
+
+    @Test
+    fun theFirstPageShowsTodayInPastYears() {
+        for (d in 1..12) server.add("2024-02-%02d".format2(d), "本文 $d")
+        server.add("2023-03-15", "去年"); server.add("2020-03-15", "四年前"); server.add("2023-03-14", "別の日")
+        val t = app("/")
+        assertTrue(t.text.contains("過去の今日"))
+        assertEquals(listOf("1年前", "4年前"), t.pastYears())
+        assertEquals(listOf("2023年03月15日", "2020年03月15日"), t.pastDates())
+        t.click(t.byText("次へ", "button"))
+        assertEquals("/?page=2", t.navigation.location)
+        assertFalse(t.text.contains("過去の今日"), "only on the first page")
+    }
+
+    @Test
+    fun theDetailPageShowsTheSameDayInEarlierYears() {
+        server.add("2022-07-01", "二年前"); server.add("2023-07-01", "去年の本文"); server.add("2024-07-01", "後の年")
+        val t = app("/2023-07-01")
+        assertTrue(t.text.contains("過去の同じ日"))
+        assertEquals(listOf("1年前"), t.pastYears())
+        assertEquals(listOf("2022年07月01日"), t.pastDates())
+        t.click(t.find(".past").single().find(".card").single())
+        assertEquals("/2022-07-01", t.navigation.location)
+        assertTrue(t.first(".entry-body").text.contains("二年前"))
+        assertFalse(t.text.contains("過去の同じ日"), "nothing earlier: no section at all")
+    }
+
+    @Test
+    fun aFailureToLoadPastEntriesLeavesThePageAlone() {
+        server.add("2023-03-15", "去年"); server.add("2024-03-15", "今日の本文")
+        server.pastFails = true
+        for (path in listOf("/", "/2024-03-15")) {
+            val t = app(path)
+            assertTrue(t.text.contains("今日の本文"))
+            assertTrue(t.find(".past").isEmpty() && t.find(".notice-error").isEmpty() && t.toasts().isEmpty(), path)
+        }
+    }
+
+    @Test
+    fun pastEntriesFollowChanges() {
+        server.add("2023-03-15", "去年の本文")
+        val t = app("/")
+        assertEquals(listOf("2023年03月15日"), t.pastDates())
+        t.click(t.find(".past").single().find(".card").single())
+        t.click(t.byText("編集", "a"))
+        t.type(t.first("#body"), "書き直した")
+        t.submit(t.first("form.entry-form"))
+        t.click(t.byText("一覧", "a"))
+        assertTrue(t.first(".past").text.contains("書き直した"), "an edit shows")
+        t.click(t.find(".past").single().find(".card").single())
+        t.dialogs.answers += true
+        t.click(t.byText("削除", "button"))
+        assertEquals("/", t.navigation.location)
+        assertTrue(t.find(".past").isEmpty(), "a deleted entry is gone")
     }
 
     @Test
@@ -313,7 +380,7 @@ class WebTest {
         assertTrue(follow.request.body!!.contains("一二三") && follow.request.body!!.contains("\"version\":4"), follow.request.body)
         follow.answer(server)
         assertEquals("一二三", server.entries.getValue("2024-03-10").body)
-        assertEquals(4, t.http.requests.size, "the login state, get, first save, one follow-up")
+        assertEquals(4, t.http.requests.count { !it.request.url.endsWith("/past") }, "the login state, get, first save, one follow-up")
         assertEquals("/2024-03-10", t.navigation.location, "the submit resolved with its round")
     }
 

@@ -92,15 +92,39 @@ private fun Ui.entryList(data: () -> EntryPage?, page: () -> Int, empty: String,
     }
 }
 
+/**
+ * The entries of the same day in the years before [date] (PLAN.md 2.7). An extra: with none, while
+ * loading and after a failure there is nothing here, so the page itself is not disturbed. The key
+ * starts with "entries", so whatever refreshes the lists refreshes this too.
+ */
+private fun Ui.pastEntries(api: EntriesApi, date: String, title: String) {
+    val q = queryClient().query({ listOf("entries", "past", date) }) { api.past(date) }
+    show({ !q.data().isNullOrEmpty() }) {
+        el("section", cls("past")) {
+            h2(cls("section-title")) { text(title) }
+            div(cls("cards")) {
+                each({ q.data() ?: emptyList() }, key = { it.id }) { e ->
+                    div {
+                        el("h3", cls("past-years")) { text { yearsBefore(e().date, date) } }
+                        entryCard(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun withPage(path: String, query: List<Pair<String, String>>, page: Int) =
     Location.build(path, query.filter { it.first != "page" } + if (page == 1) emptyList() else listOf("page" to page.toString()))
 
 fun Ui.topPage(api: EntriesApi) {
     val r = router()
     val page = memo { pageParam(r.query("page")) }
+    val today = todayJst(platform().clock())
     val q = queryClient().query({ listOf("entries", "list", page()) }) { api.list(page(), PAGE_SIZE) }
     page(null) {
         div(cls("page-head")) { h1(cls("page-title")) { text("日記一覧") } }
+        show({ page() == 1 }) { pastEntries(api, today, "過去の今日") }
         show({ q.loading() }) { spinner() }
         show({ q.error() != null && q.data() == null }) { notice("読み込みに失敗しました。", error = true) }
         entryList({ q.data() }, { page() }, "まだ日記がありません。") { n -> r.navigate(withPage("/", r.location.peek().query, n)) }
@@ -193,6 +217,7 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
                             h2(cls("section-title")) { text("画像を追加") }
                             imageUploader(api, e.date)
                         }
+                        pastEntries(api, e.date, "過去の同じ日")
                     }
                 }
             }

@@ -86,6 +86,7 @@ class AppFuzzTest {
         seed("POST /api/import/zip", body = multipart("file", "backup.zip", zip)),
         seed("GET /api/export?from=2024-01-01"),
         seed("GET /api/entries/2024-03-15/export"),
+        seed("GET /api/entries/2025-03-15/past"),
         seed("GET /api/auth/session"),
         seed("POST /api/auth/login", body = """{"password":"correct horse battery"}""".encodeToByteArray()),
         seed("POST /api/auth/logout"),

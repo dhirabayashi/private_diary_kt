@@ -95,6 +95,68 @@ class EntryApiTest {
         assertFalse(text.contains("preview"), "an empty preview is left out like Go's omitempty: $text")
     }
 
+    private fun addEntries(vararg dates: String) = store.transaction {
+        for (d in dates) insert(Entries) {
+            it[Entries.date] = d
+            it[Entries.body] = "body of $d"
+            it[Entries.version] = 1
+            it[Entries.createdAt] = "2024-03-15T00:30:00+09:00"
+            it[Entries.updatedAt] = "2024-03-15T00:30:00+09:00"
+        }
+    }
+
+    private fun past(date: String): List<String> {
+        val r = client.get("/api/entries/$date/past")
+        assertEquals(200, r.status, r.text)
+        return Regex("\"entry_date\":\"([^\"]*)\"").findAll(r.text).map { it.groupValues[1] }.toList()
+    }
+
+    @Test
+    fun pastListsTheSameDayOfEarlierYearsNewestFirst() {
+        addEntries(
+            "2024-03-15", "2023-03-15", "2020-03-15", "1999-03-15", "0000-03-15", // the day itself, and gaps between the years
+            "2023-03-14", "2023-03-16", "2022-03-14", "2021-12-31", "2019-01-01", "2018-03-16", // neighbours and years without the day
+        )
+        assertEquals(listOf("2023-03-15", "2020-03-15", "1999-03-15", "0000-03-15"), past("2024-03-15"))
+        assertEquals(listOf("2020-03-15", "1999-03-15", "0000-03-15"), past("2023-03-15"), "no later years")
+        assertEquals(listOf("2023-03-16", "2018-03-16"), past("2024-03-16"), "the day itself needs no entry")
+        assertEquals(emptyList(), past("0000-03-15"))
+        assertEquals("""{"data":[]}""", client.get("/api/entries/2024-07-01/past").text.trim())
+    }
+
+    @Test
+    fun pastOfALeapDayIsOnlyLeapDays() {
+        addEntries("2020-02-29", "2023-02-28", "2023-03-01", "2022-02-28", "2016-02-29")
+        assertEquals(listOf("2020-02-29", "2016-02-29"), past("2024-02-29"))
+        assertEquals(listOf("2023-02-28", "2022-02-28"), past("2024-02-28"))
+    }
+
+    @Test
+    fun pastEntriesLookLikeThoseOfTheList() {
+        addEntries("2023-03-15")
+        store.transaction {
+            insert(Images) {
+                it[Images.entryId] = 1
+                it[Images.filename] = "f.png"
+                it[Images.originalName] = "a.png"
+                it[Images.sortOrder] = 0
+                it[Images.createdAt] = "2024-03-15T00:30:00+09:00"
+            }
+        }
+        val listed = client.get("/api/entries").text.substringAfter("[").substringBeforeLast("]")
+        assertTrue(listed.contains("\"preview\":\"body of 2023-03-15\"") && listed.contains("f.png"), listed)
+        assertEquals("""{"data":[$listed]}""", client.get("/api/entries/2024-03-15/past").text.trim())
+    }
+
+    @Test
+    fun pastRejectsABadDate() {
+        for (d in listOf("2023-02-29", "20240315", "x")) {
+            val r = client.get("/api/entries/$d/past")
+            assertEquals(400, r.status, d)
+            assertEquals("""{"error":{"code":"INVALID_DATE","message":"日付の形式が正しくありません"}}""", r.text.trim())
+        }
+    }
+
     @Test
     fun requestBodiesHaveALimit() {
         val r = client.post("/api/entries", """{"date":"2024-03-15","body":"${"x".repeat(1_100_000)}"}""")

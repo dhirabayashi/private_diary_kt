@@ -22,6 +22,7 @@ class ApiError(val code: String, override val message: String, val status: Int, 
 class EntriesApi(private val http: HttpClient) {
     private val entry = ApiCodecs.data(ApiCodecs.ENTRY)
     private val page = ApiCodecs.data(ApiCodecs.PAGE)
+    private val entries = ApiCodecs.data(ApiCodecs.ENTRIES)
 
     fun list(page: Int, pageSize: Int, q: String = "", from: String = "", to: String = ""): Task<EntryPage> {
         val query = listOf("page" to page.toString(), "page_size" to pageSize.toString(), "q" to q, "from" to from, "to" to to)
@@ -29,6 +30,9 @@ class EntriesApi(private val http: HttpClient) {
     }
 
     fun get(date: String): Task<EntryDto> = send(HttpRequest("GET", "/api/entries/" + encode(date)), entry)
+
+    /** The same day in the years before [date], newest first (PLAN.md 2.7). */
+    fun past(date: String): Task<List<EntryDto>> = send(HttpRequest("GET", "/api/entries/" + encode(date) + "/past"), entries)
 
     fun create(date: String, body: String): Task<EntryDto> =
         send(HttpRequest("POST", "/api/entries", json { name("date").value(date).name("body").value(body) }), entry)

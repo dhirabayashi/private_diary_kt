@@ -73,9 +73,11 @@ object ApiCodecs {
         }
     }
 
+    val ENTRIES: JsonCodec<List<EntryDto>> = JsonCodecs.list(ENTRY)
+
     /** `{"entries":[…],"page":…,"page_size":…,"total":…}`: Go writes this map with sorted keys. */
     val PAGE: JsonCodec<EntryPage> = JsonCodecs.obj {
-        val entries = field("entries", JsonCodecs.list(ENTRY)) { it.entries }
+        val entries = field("entries", ENTRIES) { it.entries }
         val page = field("page", JsonCodecs.LONG) { it.page }
         val pageSize = field("page_size", JsonCodecs.LONG) { it.pageSize }
         val total = field("total", JsonCodecs.LONG) { it.total }
