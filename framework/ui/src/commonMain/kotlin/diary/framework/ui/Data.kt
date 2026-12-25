@@ -93,6 +93,11 @@ class QueryClient(private val now: () -> Long, private val freshMillis: Long = 3
         }
     }
 
+    /** Forgets [key] (e.g. a deleted entry): the next component that needs it fetches from nothing. */
+    fun remove(key: List<Any?>) {
+        entries.remove(key)
+    }
+
     /** Puts known data into the cache (e.g. the entry a save returned). */
     fun <T> set(key: List<Any?>, value: T) {
         val e = entries[key] ?: return

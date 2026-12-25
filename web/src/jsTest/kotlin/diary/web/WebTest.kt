@@ -438,6 +438,76 @@ class WebTest {
         assertEquals("別のタブ＋追記", server.entries.getValue("2024-03-10").body)
     }
 
+    private fun otherTabSaves(date: String, body: String) {
+        server.entries[date] = server.entries.getValue(date).let { EntryDto(it.id, it.date, body, it.version + 1, "", it.images, it.createdAt, it.updatedAt) }
+    }
+
+    @Test
+    fun aConflictFailsTheWaitingSaveWithoutSendingIt() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        otherTabSaves("2024-03-10", "別のタブ")
+        t.type(t.first("#body"), "自分の")
+        t.timers.advance(30_000)
+        t.submit(t.first("form.entry-form")) // waits for the autosave
+        t.http.open.single().answer(server)
+        assertTrue(t.http.open.isEmpty(), "nothing more is sent until the conflict is resolved")
+        assertEquals(listOf("他の変更と競合しました。最新の内容を確認してください"), t.toasts(), "the submit learns that it failed")
+        assertFalse(t.text.contains("送信中..."))
+        t.dialogs.answers += true
+        t.click(t.first("button.force"))
+        t.http.open.single().answer(server)
+        assertEquals("自分の", server.entries.getValue("2024-03-10").body, "saving works again")
+    }
+
+    @Test
+    fun reloadedTextIsShownByTheOtherPages() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10")
+        t.click(t.byText("編集", "a"))
+        otherTabSaves("2024-03-10", "別のタブ")
+        t.type(t.first("#body"), "自分の")
+        t.submit(t.first("form.entry-form"))
+        t.click(t.first("button.reload"))
+        t.click(t.byText("← 戻る", "button"))
+        assertEquals("/2024-03-10", t.navigation.location)
+        assertTrue(t.first(".entry-body").text.contains("別のタブ"))
+        t.click(t.byText("編集", "a"))
+        assertEquals("別のタブ", t.first("#body").properties["value"])
+        t.type(t.first("#body"), "続き")
+        t.submit(t.first("form.entry-form"))
+        assertEquals("続き", server.entries.getValue("2024-03-10").body, "no second conflict")
+    }
+
+    @Test
+    fun theDateIsFixedWhileTheEntryIsBeingCreated() {
+        val t = app("/new", manual = true)
+        t.http.open.single().answer(server) // nothing for today yet
+        assertEquals(false, t.first("#date").properties["readOnly"])
+        t.type(t.first("#body"), "本文")
+        t.timers.advance(30_000)
+        assertEquals(true, t.first("#date").properties["readOnly"], "the request already carries the date")
+        t.http.open.single().failNetwork()
+        assertEquals(false, t.first("#date").properties["readOnly"], "not created: the date can change again")
+        t.timers.advance(30_000)
+        t.http.open.single().answer(server)
+        assertEquals(true, t.first("#date").properties["readOnly"])
+    }
+
+    @Test
+    fun aDeletedEntryCanBeWrittenAgain() {
+        server.add("2024-03-15", "消した本文")
+        val t = app("/2024-03-15")
+        t.dialogs.answers += true
+        t.click(t.byText("削除", "button"))
+        t.click(t.find("a").first { it.attributes["href"] == "/new" })
+        assertEquals("/new", t.navigation.location, "the deleted entry does not open the editor")
+        t.type(t.first("#body"), "書き直し")
+        t.submit(t.first("form.entry-form"))
+        assertEquals("書き直し", server.entries.getValue("2024-03-15").body)
+    }
+
     @Test
     fun leavingWithUnsavedTextAsksAndCancelsTheRequestInFlight() {
         server.add("2024-03-10", "元")

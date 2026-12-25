@@ -35,10 +35,14 @@ class AutoSave(
 
     private val state = signal(Status.IDLE)
     private val created = signal(false)
+    private val creatingNow = signal(false)
     private val savedBody = signal(initialBody)
 
     val status: ReadSignal<Status> get() = state
     val autoCreated: ReadSignal<Boolean> get() = created
+
+    /** True while the request that creates the entry is in flight: its date is already decided. */
+    val creating: ReadSignal<Boolean> get() = creatingNow
 
     /** The date of the entry on the server (null until the first save of a new entry). */
     var createdDate: String? = existingDate
@@ -84,6 +88,10 @@ class AutoSave(
         val next = nextRound
         if (next != null) {
             nextRound = null
+            if (state.peek() == Status.CONFLICT) {
+                next.complete(result) // the same old version would only be refused again
+                return
+            }
             active = next
             run(next)
         }
@@ -98,10 +106,12 @@ class AutoSave(
             return
         }
         state.set(Status.SAVING)
+        creatingNow.set(target == null)
         val request = if (target == null) api.create(currentDate, currentBody) else api.update(target, currentBody, version!!)
         inFlight = request
         request.onDone { r ->
             inFlight = null
+            creatingNow.set(false)
             r.onSuccess { entry ->
                 version = entry.version
                 if (target == null) {
@@ -138,6 +148,8 @@ class AutoSave(
         return api.get(d).map { entry ->
             version = entry.version
             savedBody.set(entry.body)
+            queries.invalidate(listOf("entries"))
+            queries.set(listOf("entry", entry.date), entry)
             conflictVersion = null
             state.set(Status.IDLE)
             entry.body

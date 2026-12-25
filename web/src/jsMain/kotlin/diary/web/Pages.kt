@@ -202,6 +202,7 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
                                     if (dialogs.confirm("この日記を削除しますか？")) {
                                         api.delete(e.date)
                                             .onSuccess {
+                                                queries.remove(listOf("entry", e.date))
                                                 queries.invalidate(listOf("entries"))
                                                 toast.show("日記を削除しました")
                                                 r.navigate("/")

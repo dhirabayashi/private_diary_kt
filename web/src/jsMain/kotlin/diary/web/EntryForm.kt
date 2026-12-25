@@ -100,7 +100,7 @@ fun Ui.entryForm(api: EntriesApi, o: EntryFormOptions): AutoSave {
     form({ submit() }, cls("entry-form")) {
         div(cls("field")) {
             label(attr("for", "date"), cls("label")) { text("日付"); span(cls("required")) { text("*") } }
-            val readOnly = { o.dateReadOnly || auto.autoCreated() }
+            val readOnly = { o.dateReadOnly || auto.creating() || auto.autoCreated() }
             input(
                 attr("id", "date"), attr("type", "date"), attr("max") { today() }, cls("input"), classIf("readonly") { readOnly() },
                 prop("readOnly") { readOnly() },
