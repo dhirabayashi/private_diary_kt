@@ -46,8 +46,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     /**
      * The tables whose columns can be used, in the order of the row. In a subquery, names that are not
      * found go to [parent], the scope around it, and become [captures] (one list for the whole query).
+     * They may not be one of [aliases], the names of the query's own outputs, which SQLite takes first.
      */
-    private class Scope(val tables: List<BoundTable>, val parent: Scope? = null, val captures: MutableList<BExpr> = ArrayList()) {
+    private class Scope(
+        val tables: List<BoundTable>,
+        val parent: Scope? = null,
+        val captures: MutableList<BExpr> = ArrayList(),
+        val aliases: Set<String> = emptySet(),
+    ) {
         constructor(table: Table, alias: String?) : this(listOf(BoundTable(table, alias ?: table.name, 0, false, null)))
 
         /** The column [e] as seen from this query, and the name of its table; null if there is none. */
@@ -58,6 +64,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             if (found.size > 1) throw SqlSemanticException("ambiguous column name: " + (if (e.table != null) "${e.table}." else "") + e.column)
             found.firstOrNull()?.let { return it }
             val (outer, label) = parent?.find(e) ?: return null
+            if (e.table == null && norm(e.column) in aliases) {
+                throw SqlSemanticException("${e.column} is both an alias in the subquery and a column of $label outside it: write $label.${e.column}, or the expression the alias stands for")
+            }
             var at = captures.indexOfFirst { same(it, outer) }
             if (at < 0) { at = captures.size; captures += outer }
             val name = if (outer is BColumn) outer.name else (outer as BCapture).name
@@ -83,6 +92,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
     // --- statements ---
 
+    private fun aliases(s: Select): Set<String> = s.items.mapNotNullTo(HashSet()) { i -> (i as? SelectItem.Expression)?.alias?.let { norm(it) } }
+
     /** The tables of FROM. An ON condition sees the tables up to its own. */
     private fun tables(s: Select, parent: Scope?, captures: MutableList<BExpr>): List<BoundTable> {
         val first = s.from ?: return emptyList()
@@ -93,7 +104,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val label = ref.alias ?: t.name
             if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
             val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
-            out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain, parent, captures), "ON"))
+            out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain, parent, captures, aliases(s)), "ON"))
         }
         add(first, false, null)
         for (j in s.joins) add(j.table, j.kind == JoinKind.LEFT, j.on)
@@ -105,8 +116,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     /** [expected] are the types that placeholders among the outputs get. */
     private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
         val tables = tables(s, parent, captures)
-        val scope = if (tables.isEmpty() && parent == null) null else Scope(tables, parent, captures)
-        val outputs = outputs(s.items, scope, Flags(aggregate = true), expected)
+        val noTables = tables.isEmpty() && parent == null
+        val outputs = outputs(s.items, if (noTables) null else Scope(tables, parent, captures), Flags(aggregate = true), expected)
+        val scope = if (noTables) null else Scope(tables, parent, captures, aliases(s))
         val filter = s.where?.let { condition(it, scope, "WHERE") }
         val order = s.orderBy.map { item ->
             val e = item.expr
@@ -142,10 +154,15 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     private fun subquery(kind: SubqueryKind, s: Select, operand: BExpr?, negated: Boolean, scope: Scope?, expected: SqlType?, f: Flags): BSubquery {
         if (!f.subqueries) fail("subqueries are not allowed here")
         val captures = ArrayList<BExpr>()
-        val q = bindSelect(s, scope, captures, listOf(expected))
+        val all = bindSelect(s, scope, captures, listOf(expected))
+        val q = if (kind == SubqueryKind.EXISTS) anyRow(all) else all
         if (kind != SubqueryKind.EXISTS && q.outputs.size != 1) fail("a subquery used as a value must have one column, not ${q.outputs.size}")
         return BSubquery(kind, operand, negated, q, captures, if (kind == SubqueryKind.VALUE) q.outputs[0].expr.type else SqlType.BOOLEAN)
     }
+
+    /** [q] for EXISTS, without what cannot change whether there is a row but would have to be computed for all of them. */
+    private fun anyRow(q: BoundSelect) =
+        BoundSelect(q.tables, q.filter, q.outputs, emptyList(), q.limit, q.offset, q.group, q.distinct && q.offset != null)
 
     /** The output that [e] names by its alias, or null. */
     private fun byAlias(e: Expr, items: List<SelectItem>, outputs: List<OutputColumn>, scope: Scope?): BExpr? {

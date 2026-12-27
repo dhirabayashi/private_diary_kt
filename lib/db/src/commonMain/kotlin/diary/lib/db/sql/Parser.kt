@@ -8,7 +8,7 @@ import diary.lib.db.SqlValue
 class ParsedStatement(val statement: Statement, val parameterCount: Int, val parameterNames: Map<String, Int>)
 
 /**
- * Recursive-descent SQL parser (PLAN.md 2.3, the single-table range of M2a). Operator precedence
+ * Recursive-descent SQL parser (PLAN.md 2.3 lists what it accepts). Operator precedence
  * follows SQLite, lowest first: OR, AND, NOT, equality (= <> IS LIKE BETWEEN), comparison (< <= > >=),
  * + -, * / %, ||, unary - +.
  */

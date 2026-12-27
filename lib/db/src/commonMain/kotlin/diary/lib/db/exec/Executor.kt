@@ -26,6 +26,7 @@ import diary.lib.db.plan.OutputColumn
 import diary.lib.db.plan.Planner
 import diary.lib.db.plan.QueryPlan
 import diary.lib.db.plan.Step
+import diary.lib.db.plan.WritePlan
 import diary.lib.db.sql.AddColumn
 import diary.lib.db.sql.CreateIndex
 import diary.lib.db.sql.CreateTable
@@ -124,7 +125,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     private fun join(src: TreeSource, s: Step, outer: Row, ev: Eval, catalog: Catalog): Sequence<Row> {
         var rows = scan(src, s.access, ev, catalog, outer).map { (_, r) -> if (outer.isEmpty()) r else outer + r }
         if (s.leftJoin) {
-            rows = rows.filter { s.on == null || ev.isTrue(s.on, it) }
+            rows = rows.filter { r -> s.on.all { ev.isTrue(it, r) } }
                 .ifEmpty { sequenceOf(outer + List(s.access.table.columns.size) { SqlValue.Null }) }
         }
         return if (s.filters.isEmpty()) rows else rows.filter { r -> s.filters.all { ev.isTrue(it, r) } }
@@ -413,10 +414,13 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         return WriteResult(count, last, returned)
     }
 
+    /** All of them, before the first is written. */
+    private fun targets(w: WriteTransaction, p: WritePlan, ev: Eval, catalog: Catalog): List<Pair<Long, Row>> =
+        scan(w, p.access, ev, catalog).filter { (_, r) -> p.filters.all { ev.isTrue(it, r) } }.toList()
+
     fun update(w: WriteTransaction, s: BoundUpdate, ev: Eval): WriteResult {
         val catalog = catalogOf(w)
-        val access = Planner.planWrite(s.table, s.filter)
-        val targets = scan(w, access, ev, catalog).filter { (_, r) -> s.filter == null || ev.isTrue(s.filter, r) }.toList()
+        val targets = targets(w, Planner.planWrite(s.table, s.filter), ev, catalog)
         val returned = if (s.returning != null) ArrayList<Row>() else null
         val each = targets.asSequence().map { (_, old) -> old.toMutableList().also { for ((col, e) in s.assignments) it[col] = ev.eval(e, old) } }
         val rows = if (s.assignments.values.any { Binder.containsSubquery(it) }) each.toList().asSequence() else each
@@ -430,8 +434,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
 
     fun delete(w: WriteTransaction, s: BoundDelete, ev: Eval): WriteResult {
         val catalog = catalogOf(w)
-        val access = Planner.planWrite(s.table, s.filter)
-        val targets = scan(w, access, ev, catalog).filter { (_, r) -> s.filter == null || ev.isTrue(s.filter, r) }.toList()
+        val targets = targets(w, Planner.planWrite(s.table, s.filter), ev, catalog)
         val returned = if (s.returning != null) ArrayList<Row>() else null
         for ((id, row) in targets) {
             deleteRow(w, s.table, id, row, catalog)

@@ -599,6 +599,54 @@ class SqlTest {
         assertEquals(0, db.openSnapshots())
     }
 
+    /** SQLite takes the alias, standard SQL the outer column: neither, so that nobody is surprised. */
+    @Test
+    fun aliasesInSubqueriesDoNotHideOuterColumns() {
+        c.executeScript("CREATE TABLE a (id INTEGER PRIMARY KEY, y INTEGER); CREATE TABLE b (x INTEGER); INSERT INTO a VALUES (1, 5), (2, 6); INSERT INTO b VALUES (5), (7)")
+        for (sql in listOf(
+            "SELECT id, (SELECT b.x AS y FROM b WHERE y = 5) FROM a",
+            "SELECT id, (SELECT b.x AS Y FROM b JOIN b AS c ON y = c.x) FROM a",
+            "SELECT id, (SELECT b.x AS y FROM b GROUP BY b.x HAVING y = 5) FROM a",
+            "SELECT id, (SELECT b.x AS y FROM b GROUP BY y + 0) FROM a",
+            "SELECT id, (SELECT b.x AS y FROM b ORDER BY -y LIMIT 1) FROM a",
+            "SELECT id, (SELECT b.x AS y FROM b WHERE EXISTS (SELECT 1 WHERE y = 5)) FROM a",
+            "DELETE FROM a WHERE EXISTS (SELECT b.x AS y FROM b WHERE y = 5)",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { c.execute(sql) }
+            assertTrue("write a.y" in e.message!!, "$sql: ${e.message}")
+        }
+        assertEquals(listOf(listOf(1L, 5L), listOf(2L, null)), rows("SELECT id, (SELECT b.x AS y FROM b WHERE b.x = a.y) FROM a ORDER BY id"))
+        assertEquals(listOf(listOf(1L, 7L), listOf(2L, 7L)), rows("SELECT id, (SELECT b.x AS y FROM b ORDER BY y DESC LIMIT 1) FROM a ORDER BY id"))
+        assertEquals(listOf(listOf(6L), listOf(7L)), rows("SELECT (SELECT y + 1 AS y) FROM a ORDER BY id"))
+        // Its own column of that name comes first, as in SQLite.
+        assertEquals(listOf(listOf(1L, 7L), listOf(2L, 7L)), rows("SELECT id, (SELECT -x AS x FROM b WHERE x = 7) + 14 FROM a ORDER BY id"))
+    }
+
+    /** A subquery that would fail if it ran shows whether the other conditions come first. */
+    @Test
+    fun subqueriesRunOnlyForRowsThatPassTheRest() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2)")
+        val fails = "(SELECT x FROM a) = 1"
+        assertFailsWith<SqlExecutionException> { rows("SELECT x FROM a WHERE $fails") }
+        assertEquals(0, rows("SELECT x FROM a WHERE $fails AND x + 0 > 99").size)
+        assertEquals(listOf(listOf(1L, null), listOf(2L, null)), rows("SELECT a.x, b.x FROM a LEFT JOIN a AS b ON $fails AND b.x + 0 > 99 ORDER BY a.x"))
+        assertEquals(0, c.execute("UPDATE a SET x = 9 WHERE $fails AND x + 0 > 99").rowsAffected)
+        assertEquals(0, c.execute("DELETE FROM a WHERE $fails AND x + 0 > 99").rowsAffected)
+        assertEquals(1, c.execute("DELETE FROM a WHERE (SELECT COUNT(*) FROM a) = 2 AND x + 0 > 1").rowsAffected)
+    }
+
+    @Test
+    fun existsComputesNoOutputs() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2)")
+        val overflow = "9223372036854775807 + x"
+        for (q in listOf("SELECT $overflow FROM a", "SELECT DISTINCT $overflow FROM a", "SELECT x FROM a ORDER BY $overflow", "SELECT x FROM a ORDER BY $overflow LIMIT 1 OFFSET 1")) {
+            assertEquals(listOf(listOf(true)), rows("SELECT EXISTS ($q)"), q)
+        }
+        // With OFFSET, DISTINCT decides whether a row is left.
+        assertEquals(listOf(listOf(true, false)), rows("SELECT EXISTS (SELECT 1 FROM a LIMIT 1 OFFSET 1), EXISTS (SELECT DISTINCT 1 FROM a LIMIT 1 OFFSET 1)"))
+        assertEquals(listOf(listOf(false, false)), rows("SELECT EXISTS (SELECT DISTINCT x FROM a LIMIT 0), EXISTS (SELECT x FROM a ORDER BY x LIMIT 0)"))
+    }
+
     /** What a subquery without outer columns returned must not outlive the run of the statement. */
     @Test
     fun preparedSubqueriesSeeLaterWrites() {

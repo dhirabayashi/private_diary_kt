@@ -40,11 +40,15 @@ class Access(
 /**
  * One level of the nested loops: for each row so far, the rows of [access], whose conditions may use
  * the columns of the tables before it. A [leftJoin] looks for partners with [on] and, if there are
- * none, goes on with NULLs in their place; [filters] are checked after that.
+ * none, goes on with NULLs in their place; [filters] are checked after that. All of [on] and of
+ * [filters] must be true.
  */
-class Step(val table: BoundTable, val access: Access, val on: BExpr?, val filters: List<BExpr>) {
+class Step(val table: BoundTable, val access: Access, val on: List<BExpr>, val filters: List<BExpr>) {
     val leftJoin get() = table.leftJoin
 }
+
+/** The rows an UPDATE or DELETE touches: those of [access] for which all of [filters] are true. */
+class WritePlan(val access: Access, val filters: List<BExpr>)
 
 class QueryPlan(
     /** Outermost first; empty for a query without FROM. */
@@ -105,19 +109,23 @@ object Planner {
         val byTable = parts.groupBy { part -> Binder.lastColumn(part).let { last -> s.tables.indexOfFirst { last < it.end } } }
         var sorted = false
         val steps = s.tables.mapIndexed { i, t ->
-            // Subqueries are the most work: only for the rows that pass the rest.
-            val filters = byTable[i].orEmpty().sortedBy { Binder.containsSubquery(it) }
-            val conditions = conditions(if (t.leftJoin) conjuncts(t.on) else filters, t.offset, t.end)
+            val filters = subqueriesLast(byTable[i].orEmpty())
+            val on = if (t.leftJoin) subqueriesLast(conjuncts(t.on)) else emptyList()
+            val conditions = conditions(if (t.leftJoin) on else filters, t.offset, t.end)
             val (access, inOrder) = chooseAccess(t.table, conditions, if (i == 0) orderBy else emptyList(), hasLimit && i == 0)
             if (i == 0) sorted = inOrder
-            Step(t, access, if (t.leftJoin) t.on else null, filters)
+            Step(t, access, on, filters)
         }
         return steps to sorted
     }
 
-    /** The rows an UPDATE or DELETE touches. */
-    fun planWrite(table: Table, filter: BExpr?): Access =
-        chooseAccess(table, conditions(conjuncts(filter), 0, table.columns.size), emptyList(), hasLimit = false).first
+    fun planWrite(table: Table, filter: BExpr?): WritePlan {
+        val filters = subqueriesLast(conjuncts(filter))
+        return WritePlan(chooseAccess(table, conditions(filters, 0, table.columns.size), emptyList(), hasLimit = false).first, filters)
+    }
+
+    /** Subqueries are the most work: only for the rows that pass the rest. */
+    private fun subqueriesLast(parts: List<BExpr>) = parts.sortedBy { Binder.containsSubquery(it) }
 
     private fun conjuncts(e: BExpr?, out: MutableList<BExpr> = ArrayList()): List<BExpr> {
         when (e) {
@@ -270,8 +278,8 @@ class Explainer private constructor() {
             if (s.query != null) listOf("INSERT INTO ${s.table.name}") + select(s.query.plan).map { "  $it" }
             else listOf("INSERT INTO ${s.table.name} (${s.rows.size} row${if (s.rows.size == 1) "" else "s"})")
         }
-        is BoundUpdate -> write("UPDATE ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter).also { for (e in s.assignments.values) expr(e) }
-        is BoundDelete -> write("DELETE FROM ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter)
+        is BoundUpdate -> write("UPDATE ${s.table.name}", Planner.planWrite(s.table, s.filter)).also { for (e in s.assignments.values) expr(e) }
+        is BoundDelete -> write("DELETE FROM ${s.table.name}", Planner.planWrite(s.table, s.filter))
     }
 
     private fun expr(e: BExpr): String = when (e) {
@@ -357,14 +365,14 @@ class Explainer private constructor() {
 
     /** A table of a join, on one line: the tables are side by side, outermost first. */
     private fun step(s: Step): String = (if (s.leftJoin) "LEFT " else "") + access(s.access, s.table.label) +
-        (s.on?.let { " ON " + expr(it) } ?: "") + (if (s.filters.isEmpty()) "" else " FILTER " + all(s.filters))
+        (if (s.on.isEmpty()) "" else " ON " + all(s.on)) + (if (s.filters.isEmpty()) "" else " FILTER " + all(s.filters))
 
     private fun all(parts: List<BExpr>): String = parts.singleOrNull()?.let { expr(it) } ?: parts.joinToString(" AND ") { sub(it) }
 
-    private fun write(head: String, access: Access, filter: BExpr?): List<String> {
+    private fun write(head: String, p: WritePlan): List<String> {
         val lines = arrayListOf(head)
-        filter?.let { lines += "FILTER " + expr(it) }
-        lines += access(access)
+        if (p.filters.isNotEmpty()) lines += "FILTER " + all(p.filters)
+        lines += access(p.access)
         return lines.mapIndexed { i, s -> "  ".repeat(i) + s }
     }
 }

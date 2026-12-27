@@ -559,6 +559,11 @@ class DifferentialTest {
             SELECT 1 FROM e, i WHERE EXISTS (SELECT 1 WHERE f = 'a' AND n = 1);
             SELECT 1 FROM i WHERE EXISTS (SELECT 1 FROM e, e AS q WHERE d = 'd1');
             SELECT id FROM e LIMIT (SELECT e.id);
+            SELECT id, (SELECT COUNT(*) FROM i JOIN i AS j ON j.id = i.id AND j.id >= e.id) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(j.id) FROM i LEFT JOIN i AS j ON j.eid = e.id AND j.id > i.id) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM i JOIN e AS q ON q.id = i.eid AND f < d WHERE q.id = e.id) FROM e ORDER BY id;
+            SELECT id FROM e WHERE EXISTS (SELECT DISTINCT n FROM i WHERE i.eid = e.id ORDER BY n DESC) ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM i JOIN i AS j ON j.f > d) FROM e ORDER BY id;
             CREATE TABLE z (x INTEGER CHECK (x IN (SELECT 1)));
             CREATE TABLE z (x INTEGER DEFAULT (SELECT 1));
             CREATE INDEX i_eid ON i (eid, n DESC);
@@ -619,8 +624,23 @@ class DifferentialTest {
             if (rnd.nextInt(4) != 0) parts += "$y.${keys.random(rnd)} ${if (rnd.nextInt(3) == 0) g.cmp() else "="} $x.${keys.random(rnd)}"
             if (rnd.nextInt(3) == 0) parts += (if (rnd.nextBoolean()) g else inner).bool(1)
             if (names.size < 3 && rnd.nextInt(4) == 0) parts += condition(all)
-            val from = "FROM ${table()} AS $y" + if (parts.isEmpty()) "" else " WHERE " + parts.shuffled(rnd).joinToString(" AND ")
-            return when (rnd.nextInt(6)) {
+            val from = StringBuilder("FROM ${table()} AS $y")
+            if (rnd.nextInt(3) == 0) {
+                // A join in the subquery; its ON may use the tables outside too.
+                val j = "j$y"
+                val on = Gen(rnd) { "${(all + j).random(rnd)}.$it" }
+                from.append(if (rnd.nextBoolean()) " JOIN" else " LEFT JOIN").append(" ${table()} AS $j ON $j.${keys.random(rnd)} = $y.${keys.random(rnd)}")
+                if (rnd.nextInt(3) != 0) from.append(" AND $j.${keys.random(rnd)} ${on.cmp()} $x.${keys.random(rnd)}")
+                if (rnd.nextInt(3) == 0) from.append(" AND ${on.bool(1)}")
+                if (rnd.nextInt(3) == 0) parts += "$j.${keys.random(rnd)} ${on.cmp()} ${(names + y).random(rnd)}.${keys.random(rnd)}"
+            }
+            if (parts.isNotEmpty()) from.append(" WHERE " + parts.shuffled(rnd).joinToString(" AND "))
+            fun having() = if (rnd.nextBoolean()) "" else " HAVING COUNT(*) ${g.cmp()} ${if (rnd.nextBoolean()) "$x.${keys.random(rnd)}" else "2"}"
+            return when (rnd.nextInt(9)) {
+                // Not both: in EXISTS, SQLite leaves out DISTINCT even where OFFSET makes it matter.
+                6 -> "${not()}EXISTS (SELECT ${if (rnd.nextBoolean()) "DISTINCT $y.a $from ORDER BY 1" else "$y.a $from ORDER BY 1 LIMIT 1 OFFSET ${rnd.nextInt(3)}"})"
+                7 -> keys.random(rnd).let { k -> "$x.${keys.random(rnd)} ${not()}IN (SELECT $y.$k $from GROUP BY $y.$k${having()})" }
+                8 -> "$x.${keys.random(rnd)} ${g.cmp()} (SELECT COUNT(*) $from GROUP BY $y.d${having()} ORDER BY $y.d LIMIT 1)"
                 0 -> "${not()}EXISTS (SELECT * $from)"
                 1, 2 -> "$x.${keys.random(rnd)} ${not()}IN (SELECT $y.${keys.random(rnd)} $from)"
                 3 -> "$x.b ${not()}IN (SELECT $y.b $from)"
@@ -690,11 +710,14 @@ class DifferentialTest {
             "INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'); SELECT (SELECT a FROM t)",
             "SELECT (SELECT SUM(t.a) FROM k) FROM t",
             "SELECT a AS n FROM t WHERE EXISTS (SELECT 1 FROM k WHERE n = 1)",
+            "SELECT (SELECT k.v AS b FROM k WHERE b = 'x') FROM t",
             "SELECT COUNT(*) FROM t JOIN k ON k.v = u.b JOIN t AS u ON u.id = t.id",
         )) {
-            assertTrue(runLite(sql.substringAfterLast("; ")).let { it.error == null } || sql.contains(";"), "SQLite rejects: $sql")
-            val ours = runCatching { oc.executeScript(sql) }.exceptionOrNull()
-            assertTrue(ours is DbException, "expected an error for: $sql")
+            // Only the last statement is the difference; the ones before it prepare the data on both sides.
+            val statements = sql.split("; ")
+            for (before in statements.dropLast(1)) assertEquals(null, runOurs(before).error ?: runLite(before).error, before)
+            assertEquals(null, runLite(statements.last()).error, "SQLite rejects: $sql")
+            assertTrue(runOurs(statements.last()).error != null, "expected an error for: $sql")
         }
     }
 }
