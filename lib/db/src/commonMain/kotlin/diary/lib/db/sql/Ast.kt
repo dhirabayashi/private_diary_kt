@@ -98,6 +98,8 @@ data class Insert(
     /** Empty for `DEFAULT VALUES`. */
     val rows: List<List<Expr>>,
     val returning: List<SelectItem>? = null,
+    /** `INSERT … SELECT`, in place of [rows]. */
+    val query: Select? = null,
 ) : Statement()
 
 data class Assignment(val column: String, val value: Expr, val pos: Int = -1)

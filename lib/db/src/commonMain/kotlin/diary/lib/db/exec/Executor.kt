@@ -387,6 +387,9 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     }
 
     // --- writing: statements ---
+    //
+    // A statement reads the data as it was at its start. So whatever reads tables (the rows to
+    // change, subqueries, the query of INSERT … SELECT) is done before the first change.
 
     private fun project(outputs: List<OutputColumn>?, row: Row, ev: Eval): Row? = outputs?.map { ev.eval(it.expr, row) }
 
@@ -395,23 +398,30 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         val defaults = defaults(s.table, catalog)
         var last: Long? = null
         val returned = if (s.returning != null) ArrayList<Row>() else null
-        for (exprs in s.rows) {
-            val values = exprs.mapIndexed { i, e -> if (e == null) defaults[i] else ev.eval(e, null) }.toMutableList()
+        var count = 0L
+        val rows = if (s.query != null) {
+            select(w, s.query.plan, ev).map { out -> defaults.toMutableList().also { for ((i, c) in s.targets.withIndex()) it[c] = out[i] } }.toList().asSequence()
+        } else {
+            val each = s.rows.asSequence().map { exprs -> exprs.mapIndexedTo(ArrayList(exprs.size)) { i, e -> if (e == null) defaults[i] else ev.eval(e, null) } }
+            if (s.rows.any { row -> row.any { it != null && Binder.containsSubquery(it) } }) each.toList().asSequence() else each
+        }
+        for (values in rows) {
+            count++
             last = insertRow(w, s.table, values, catalog, ev)
             project(s.returning, values, ev)?.let { returned!! += it }
         }
-        return WriteResult(s.rows.size.toLong(), last, returned)
+        return WriteResult(count, last, returned)
     }
 
     fun update(w: WriteTransaction, s: BoundUpdate, ev: Eval): WriteResult {
         val catalog = catalogOf(w)
         val access = Planner.planWrite(s.table, s.filter)
-        // Collect first, then change: the scan must not see the statement's own updates.
         val targets = scan(w, access, ev, catalog).filter { (_, r) -> s.filter == null || ev.isTrue(s.filter, r) }.toList()
         val returned = if (s.returning != null) ArrayList<Row>() else null
-        for ((id, old) in targets) {
-            val new = old.toMutableList()
-            for ((col, e) in s.assignments) new[col] = ev.eval(e, old)
+        val each = targets.asSequence().map { (_, old) -> old.toMutableList().also { for ((col, e) in s.assignments) it[col] = ev.eval(e, old) } }
+        val rows = if (s.assignments.values.any { Binder.containsSubquery(it) }) each.toList().asSequence() else each
+        for ((target, new) in targets.asSequence().zip(rows)) {
+            val (id, old) = target
             updateRow(w, s.table, id, old, new, catalog, ev)
             project(s.returning, new, ev)?.let { returned!! += it }
         }

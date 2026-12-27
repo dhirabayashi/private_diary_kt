@@ -265,8 +265,12 @@ class Explainer private constructor() {
 
     private fun statement(s: BoundStatement): List<String> = when (s) {
         is BoundSelect -> select(s.plan)
-        is BoundInsert -> listOf("INSERT INTO ${s.table.name} (${s.rows.size} row${if (s.rows.size == 1) "" else "s"})")
-        is BoundUpdate -> write("UPDATE ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter)
+        is BoundInsert -> {
+            for (row in s.rows) for (e in row) if (e != null) expr(e)
+            if (s.query != null) listOf("INSERT INTO ${s.table.name}") + select(s.query.plan).map { "  $it" }
+            else listOf("INSERT INTO ${s.table.name} (${s.rows.size} row${if (s.rows.size == 1) "" else "s"})")
+        }
+        is BoundUpdate -> write("UPDATE ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter).also { for (e in s.assignments.values) expr(e) }
         is BoundDelete -> write("DELETE FROM ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter)
     }
 

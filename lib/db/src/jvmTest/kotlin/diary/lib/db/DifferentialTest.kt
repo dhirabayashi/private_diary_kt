@@ -568,6 +568,40 @@ class DifferentialTest {
         )
     }
 
+    @Test
+    fun subqueriesInWrites() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, d TEXT UNIQUE, n INTEGER DEFAULT 7);
+            CREATE TABLE i (id INTEGER PRIMARY KEY, eid INTEGER, f TEXT, n INTEGER);
+            INSERT INTO e (d, n) VALUES ('d1', 1), ('d2', NULL), ('d3', 3), ('d4', 1);
+            INSERT INTO i (eid, f, n) VALUES (1, 'a', 1), (1, 'b', NULL), (3, 'c', 1), (NULL, 'x', 3), (9, 'y', 2);
+            INSERT INTO i (eid, n) VALUES ((SELECT MAX(id) FROM e), (SELECT COUNT(*) FROM i)), ((SELECT MIN(id) FROM e), (SELECT COUNT(*) FROM i));
+            SELECT * FROM i ORDER BY id;
+            UPDATE e SET n = (SELECT COUNT(*) FROM i WHERE i.eid = e.id) WHERE id IN (SELECT eid FROM i);
+            SELECT * FROM e ORDER BY id;
+            UPDATE e SET n = n + (SELECT MAX(n) FROM e);
+            SELECT * FROM e ORDER BY id;
+            UPDATE i SET f = COALESCE((SELECT d FROM e WHERE e.id = i.eid), f);
+            SELECT * FROM i ORDER BY id;
+            DELETE FROM e WHERE n < (SELECT MAX(n) FROM e) AND NOT EXISTS (SELECT 1 FROM i WHERE i.eid = e.id);
+            SELECT * FROM e ORDER BY id;
+            DELETE FROM i WHERE id = (SELECT MAX(id) FROM i);
+            SELECT * FROM i ORDER BY id;
+            INSERT INTO e (d) SELECT 'new' || f FROM i WHERE f IS NOT NULL AND eid IS NULL;
+            SELECT * FROM e ORDER BY id;
+            INSERT INTO i SELECT id + 100, eid, f, n FROM i ORDER BY id;
+            SELECT * FROM i ORDER BY id;
+            INSERT INTO i (f, n) SELECT d, COUNT(*) FROM e LEFT JOIN i ON i.eid = e.id GROUP BY d ORDER BY d;
+            SELECT * FROM i ORDER BY id;
+            INSERT INTO e (d) SELECT d FROM e;
+            INSERT INTO e (d, n) SELECT d FROM e;
+            INSERT INTO e SELECT * FROM e WHERE 1 = 0;
+            SELECT COUNT(*), MAX(id) FROM e
+            """,
+        )
+    }
+
     private fun randomSubqueries(seed: Int) {
         val rnd = Random(seed)
         joinTables(rnd)

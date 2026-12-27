@@ -1,7 +1,7 @@
 package diary.lib.db
 
 import diary.lib.db.btree.PageGeometry
-import diary.lib.db.sql.Select
+import diary.lib.db.sql.Insert
 import diary.lib.db.storage.Codec
 import diary.lib.db.storage.WalPageStore
 import diary.lib.fuzz.Fuzz
@@ -65,10 +65,12 @@ class DbFuzzTest {
             "SELECT DISTINCT entry_id, sort_order + 1 FROM images WHERE filename NOT IN ('a', 'b') ORDER BY 2, 1; SELECT MAX(entry_date) FROM entries",
             "SELECT e.id, i.* FROM entries AS e LEFT JOIN images i ON i.entry_id = e.id AND i.sort_order >= e.version WHERE i.id IS NULL OR e.id > 1 ORDER BY e.entry_date DESC, i.id",
             "SELECT a.id, COUNT(*) FROM entries a, entries b JOIN images c ON c.entry_id = b.id CROSS JOIN images d GROUP BY a.id",
+            "SELECT id, (SELECT COUNT(*) FROM images i WHERE i.entry_id = e.id) FROM entries e WHERE EXISTS (SELECT 1 FROM images WHERE entry_id = e.id) AND e.id NOT IN (SELECT sort_order FROM images)",
+            "UPDATE entries SET version = (SELECT MAX(version) FROM entries) WHERE id IN (SELECT entry_id FROM images); INSERT INTO images (entry_id, filename, original_name, created_at) SELECT id, body, 'o', 'x' FROM entries",
             "PRAGMA table_info(entries); DROP INDEX images_entry; CREATE UNIQUE INDEX u ON images (filename)",
         ).map { it.encodeToByteArray() }
         val tokens = listOf(
-            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "e.", ".*",
+            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "e.", ".*",
             "LIMIT ", "OFFSET ", "INSERT INTO ", "VALUES (", "UPDATE ", "SET ", "DELETE ", "CREATE TABLE ", "CREATE INDEX ", "DROP TABLE ",
             "PRIMARY KEY", "UNIQUE", "REFERENCES entries(id)", "ON DELETE CASCADE", "DEFAULT ", "CHECK (", "BEGIN", "COMMIT", "ROLLBACK",
             "(", ")", "((((((((", ",", ";", "'", "''", "\"", "?", "?1", "*", "/", "%", "||", "-", "--", "/*", "*/", "=", "<>", ">=",
@@ -82,10 +84,15 @@ class DbFuzzTest {
                     c.executeScript(schema)
                     val statements = c.prepareScript(input.decodeToString()).take(20)
                     var rows = 0
+                    var copied = 0
                     try {
                         for (ps in statements) {
-                            // Every further table multiplies the work, so mutated queries could run for hours.
-                            if (((ps.parsed.statement as? Select)?.joins?.size ?: 0) > 3) continue
+                            // Every further table multiplies the work, also in a subquery, and INSERT … SELECT
+                            // the rows, so mutated queries could run for hours.
+                            val s = ps.parsed.statement
+                            val tables = s.toString().split("TableRef(").size - 1
+                            val copies = s is Insert && s.query != null
+                            if (tables > (if (copies) 2 else 4) || (copies && ++copied > 3)) continue
                             // Unbound parameters stay NULL; a few get values.
                             runCatching { ps.bindAll("2024-12-31", "%a%") }
                             if (ps.returnsRows) ps.query().use { rows += it.toList().size } else ps.execute()

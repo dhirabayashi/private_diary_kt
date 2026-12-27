@@ -611,4 +611,37 @@ class SqlTest {
             assertEquals(listOf(listOf(2L, true)), run())
         }
     }
+
+    /** Unlike SQLite, whose UPDATE sees the rows it has already changed (PLAN.md 2.3). */
+    @Test
+    fun writesReadTheDataAsItWasAtTheirStart() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, p INTEGER); INSERT INTO a VALUES (1, 1), (2, 2), (3, 3)")
+        c.execute("UPDATE a SET p = (SELECT SUM(q.p) FROM a AS q WHERE q.x <> a.x)")
+        assertEquals(listOf(5L, 4L, 3L), rows("SELECT p FROM a ORDER BY x").map { it[0] })
+        c.execute("DELETE FROM a WHERE (SELECT COUNT(*) FROM a AS q WHERE q.p > a.p) >= 1")
+        assertEquals(listOf(listOf(1L, 5L)), rows("SELECT * FROM a"))
+        c.execute("INSERT INTO a (p) VALUES ((SELECT COUNT(*) FROM a)), ((SELECT COUNT(*) FROM a))")
+        assertEquals(listOf(5L, 1L, 1L), rows("SELECT p FROM a ORDER BY x").map { it[0] })
+        val r = c.execute("INSERT INTO a (p) SELECT p + ? FROM a ORDER BY x", 10)
+        assertEquals(3, r.rowsAffected)
+        assertEquals(6, r.lastInsertRowid)
+        assertEquals(listOf(listOf(7L, 15L)), rows("INSERT INTO a (p) SELECT p FROM a WHERE x = 4 RETURNING x, p"))
+        assertEquals(0, c.execute("INSERT INTO a (p) SELECT p FROM a WHERE x = 99").rowsAffected)
+        // A statement that fails halfway leaves nothing behind.
+        assertFailsWith<ConstraintException> { c.execute("INSERT INTO a SELECT 14 - x, p FROM a ORDER BY x DESC") }
+        assertEquals(7L, rows("SELECT COUNT(*) FROM a")[0][0])
+        assertFailsWith<SqlSemanticException> { c.execute("INSERT INTO a (p) SELECT 'text'") }
+        assertFailsWith<SqlSemanticException> { c.execute("INSERT INTO a (p) SELECT x, p FROM a") }
+        assertEquals(
+            listOf("INSERT INTO a", "  PROJECT p", "    FILTER x = 1", "      SEARCH a USING ROWID (x = 1)"),
+            rows("EXPLAIN INSERT INTO a (p) SELECT p FROM a WHERE x = 1").map { it[0] },
+        )
+        c.executeScript("CREATE TABLE b (x INTEGER PRIMARY KEY, later INTEGER); INSERT INTO b VALUES (1, 0), (2, 0), (3, 0)")
+        c.execute("INSERT INTO b (later) SELECT (SELECT COUNT(*) FROM b AS q WHERE q.x > b.x) FROM b ORDER BY x")
+        assertEquals(listOf(2L, 1L, 0L), rows("SELECT later FROM b WHERE x > 3 ORDER BY x").map { it[0] })
+        repeat(8) { c.execute("INSERT INTO b (later) SELECT later FROM b") }
+        assertEquals(6L * 256, rows("SELECT COUNT(*) FROM b")[0][0])
+        assertTrue(rows("EXPLAIN UPDATE a SET p = (SELECT MAX(p) FROM a)").any { it[0] == "SUBQUERY 1 (ONCE)" })
+        assertEquals(listOf(listOf("ok")), rows("PRAGMA integrity_check"))
+    }
 }

@@ -206,14 +206,22 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val row = arrayOfNulls<BExpr>(table.columns.size)
             for ((k, colIndex) in targets.withIndex()) {
                 val col = table.columns[colIndex]
-                val b = bind(values[k], null, col.type, Flags(columns = false, subqueries = false))
+                val b = bind(values[k], null, col.type, Flags(columns = false))
                 requireType(b, col.type, "column ${col.name}")
                 row[colIndex] = b
             }
             row.toList()
         }
+        val query = s.query?.let { q ->
+            val columns = targets.map { table.columns[it] }
+            val b = bindSelect(q, null, ArrayList(), columns.map { it.type })
+            if (b.outputs.size != columns.size) fail("${b.outputs.size} values for ${columns.size} columns")
+            for ((o, col) in b.outputs.zip(columns)) requireType(o.expr, col.type, "column ${col.name}")
+            b
+        }
         val scope = Scope(table, s.table.alias)
-        return BoundInsert(table, rows.ifEmpty { listOf(List(table.columns.size) { null }) }, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
+        val all = if (query != null) emptyList() else rows.ifEmpty { listOf(List(table.columns.size) { null }) }
+        return BoundInsert(table, all, query, targets, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
     fun bindUpdate(s: Update): BoundUpdate {
@@ -223,18 +231,18 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         for (a in s.assignments) {
             val col = table.column(a.column) ?: fail("no such column: ${a.column}")
             if (col.position in assignments) fail("column ${col.name} is assigned more than once")
-            val b = bind(a.value, scope, col.type, Flags(subqueries = false))
+            val b = bind(a.value, scope, col.type, Flags())
             requireType(b, col.type, "column ${col.name}")
             assignments[col.position] = b
         }
-        val filter = s.where?.let { condition(it, scope, "WHERE", Flags(subqueries = false)) }
+        val filter = s.where?.let { condition(it, scope, "WHERE") }
         return BoundUpdate(table, assignments, filter, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
     fun bindDelete(s: Delete): BoundDelete {
         val table = writableTable(s.table)
         val scope = Scope(table, s.table.alias)
-        val filter = s.where?.let { condition(it, scope, "WHERE", Flags(subqueries = false)) }
+        val filter = s.where?.let { condition(it, scope, "WHERE") }
         return BoundDelete(table, filter, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 

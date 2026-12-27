@@ -262,7 +262,9 @@ class Parser private constructor(private val sql: String) {
         expect("into")
         val table = tableRef()
         val columns = if (accept("(")) commaList { identifier("column name") }.also { expect(")") } else null
+        val query = if (isWord("select")) select() else null
         val rows: List<List<Expr>> = when {
+            query != null -> emptyList()
             accept("default") -> { expect("values"); emptyList() }
             accept("values") -> commaList {
                 expect("(")
@@ -270,11 +272,10 @@ class Parser private constructor(private val sql: String) {
                 expect(")")
                 values
             }
-            isWord("select") -> fail("INSERT … SELECT is not supported yet")
-            else -> fail("expected VALUES but found $peek")
+            else -> fail("expected VALUES or SELECT but found $peek")
         }
         if (isWord("on")) fail("UPSERT is not supported")
-        return Insert(table, columns, rows, returning())
+        return Insert(table, columns, rows, returning(), query)
     }
 
     private fun update(): Update {

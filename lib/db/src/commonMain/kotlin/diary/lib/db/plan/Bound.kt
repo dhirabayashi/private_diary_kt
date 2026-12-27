@@ -153,6 +153,9 @@ class BoundInsert(
     val table: Table,
     /** Per row and column: the value expression, or null to use the column's default. */
     val rows: List<List<BExpr?>>,
+    /** `INSERT … SELECT`, in place of [rows]: its outputs go to the columns [targets]. */
+    val query: BoundSelect?,
+    val targets: List<Int>,
     val returning: List<OutputColumn>?,
 ) : BoundStatement()
 
