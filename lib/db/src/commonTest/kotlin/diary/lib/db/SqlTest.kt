@@ -1,5 +1,10 @@
 package diary.lib.db
 
+import diary.lib.db.plan.Binder
+import diary.lib.db.sql.Parser
+import diary.lib.db.sql.Select
+import diary.lib.db.storage.TreeReader
+import diary.lib.db.storage.TreeSource
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -868,5 +873,38 @@ class SqlTest {
         assertEquals(6, c.execute("WITH s AS (SELECT MAX(x) AS v FROM a) DELETE FROM a WHERE x < (SELECT v FROM s)").rowsAffected)
         assertEquals(listOf(listOf(7L)), rows("SELECT x FROM a"))
         assertEquals(0, db.openSnapshots())
+    }
+
+    /** How often tables are read shows whether the rows of a query are kept: reading them again gives the same result. */
+    @Test
+    fun rowsOfQueriesAreNotComputedAgain() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); CREATE TABLE b (y INTEGER); INSERT INTO a VALUES (1), (2), (3); INSERT INTO b VALUES (1), (2)")
+        /** How often the statement reads b. */
+        fun reads(sql: String): Int {
+            val snapshot = db.store.acquire()
+            try {
+                val catalog = db.catalog(snapshot)
+                val b = catalog.table("b")!!.treeId
+                var n = 0
+                val counting = object : TreeSource by snapshot {
+                    override fun tree(id: Int): TreeReader { if (id == b) n++; return snapshot.tree(id) }
+                }
+                val parsed = Parser.parse(sql)
+                val plan = Binder(catalog, parsed.parameterCount).bindSelect(parsed.statement as Select).plan
+                db.executor.select(counting, plan, db.executor.evaluator(counting, emptyList())).toList()
+                return n
+            } finally {
+                db.store.release(snapshot)
+            }
+        }
+        assertEquals(1, reads("SELECT * FROM (SELECT y FROM b) q JOIN a ON TRUE"))
+        assertEquals(1, reads("SELECT * FROM a JOIN (SELECT y FROM b) q ON TRUE"))
+        assertEquals(1, reads("WITH q AS (SELECT y FROM b) SELECT (SELECT MAX(y) FROM q), (SELECT MIN(y) FROM q), y FROM q"))
+        assertEquals(1, reads("WITH q AS (SELECT y FROM b), r AS (SELECT y FROM q) SELECT (SELECT MAX(y) FROM r), y FROM q"))
+        // In a subquery that runs for each of the three rows of a.
+        assertEquals(1, reads("SELECT (SELECT COUNT(*) FROM (SELECT y FROM b) q WHERE q.y = x) FROM a"))
+        assertEquals(1, reads("SELECT (WITH q AS (SELECT y FROM b) SELECT COUNT(*) FROM q WHERE q.y = x) FROM a"))
+        assertEquals(3, reads("SELECT (SELECT COUNT(*) FROM (SELECT y FROM b WHERE y = x) q) FROM a"))
+        assertEquals(3, reads("SELECT (SELECT COUNT(*) FROM a AS p JOIN (SELECT y FROM b WHERE y = a.x) q ON TRUE) FROM a"))
     }
 }
