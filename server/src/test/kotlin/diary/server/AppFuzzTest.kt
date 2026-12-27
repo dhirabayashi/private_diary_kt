@@ -7,8 +7,8 @@ import diary.lib.http.BufferedByteSource
 import diary.lib.http.ByteSink
 import diary.lib.http.ByteSource
 import diary.lib.http.HttpConnection
+import diary.lib.log.LogSink
 import diary.lib.log.Logger
-import diary.lib.log.MemoryLogSink
 import diary.lib.security.SessionStore
 import diary.server.auth.AuthService
 import diary.server.entries.EntryService
@@ -136,7 +136,13 @@ class AppFuzzTest {
 
     /** An app on one DB for all inputs of a target; the entry the seeds use is put back when gone. */
     private inner class App(security: Security) {
-        val log = MemoryLogSink()
+        /** The lines of the current request only: hundreds of thousands of requests would fill the memory. */
+        val lines = ArrayList<String>()
+        val log = object : LogSink {
+            override fun write(line: String) {
+                lines += line
+            }
+        }
         val store = openDataStore(Database.inMemory(), clock)
         val entries = EntryService(store, files, clock)
         val images = ImageService(store, files, clock)
@@ -148,13 +154,13 @@ class AppFuzzTest {
                 entries.create("2024-03-15", "晴れ")
                 images.add("2024-03-15", "a.png", png)
             }
-            val logged = log.lines.size
+            lines.clear()
             val sink = Sink()
             HttpConnection(BufferedByteSource(Source(request)), sink, peer, web, clock = clock).run()
             val out = sink.out.toByteArray().decodeToString()
             val statuses = Regex("HTTP/1.1 (\\d{3}) ").findAll(out).map { it.groupValues[1] }.toList()
             if ("500" in statuses) {
-                val errors = log.lines.drop(logged).filter { "\"level\":\"ERROR\"" in it }.joinToString("\n").take(3000)
+                val errors = lines.filter { "\"level\":\"ERROR\"" in it }.joinToString("\n").take(3000)
                 throw AssertionError("the server answered 500\n$errors")
             }
             // The status with the error code or the protocol error's text: how far the request got.
