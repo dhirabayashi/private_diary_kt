@@ -22,6 +22,27 @@ class BConst(val value: SqlValue) : BExpr() {
  */
 class BColumn(val index: Int, override val type: SqlType, val name: String, val table: String? = null) : BExpr()
 
+/** In a subquery: a value from the row of the query around it, by position in [BSubquery.captures]. */
+class BCapture(val index: Int, override val type: SqlType, val name: String, val table: String) : BExpr()
+
+enum class SubqueryKind { VALUE, EXISTS, IN }
+
+/**
+ * A subquery. What it uses of the query around it are its [captures], expressions about that query's
+ * row; a column from further out is captured level by level. As they are operands like any other,
+ * grouping, joins and the choice of an index treat a subquery right without knowing about it.
+ * Without captures, the result is the same for the whole statement.
+ */
+class BSubquery(
+    val kind: SubqueryKind,
+    /** The left side of IN. */
+    val operand: BExpr?,
+    val negated: Boolean,
+    val query: BoundSelect,
+    val captures: List<BExpr>,
+    override val type: SqlType?,
+) : BExpr()
+
 /** A placeholder; [index] is 1-based. Its type is inferred from where it is used. */
 class BParam(val index: Int, override val type: SqlType, val name: String?) : BExpr()
 
@@ -124,7 +145,9 @@ class BoundSelect(
     val group: Grouping?,
     /** Removes equal output rows. ORDER BY then only uses outputs, so equal rows are equal in its order too. */
     val distinct: Boolean,
-) : BoundStatement()
+) : BoundStatement() {
+    val plan: QueryPlan by lazy { Planner.planSelect(this) }
+}
 
 class BoundInsert(
     val table: Table,

@@ -117,6 +117,9 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         }
     }
 
+    /** The evaluator for one run of a statement on [src]. */
+    fun evaluator(src: TreeSource, params: List<SqlValue>) = Eval(params, subqueries = Eval.Subqueries { plan, ev -> select(src, plan, ev) })
+
     /** [outer] joined with the rows of [s] that go with it. */
     private fun join(src: TreeSource, s: Step, outer: Row, ev: Eval, catalog: Catalog): Sequence<Row> {
         var rows = scan(src, s.access, ev, catalog, outer).map { (_, r) -> if (outer.isEmpty()) r else outer + r }

@@ -62,6 +62,8 @@ class Parser private constructor(private val sql: String) {
             "false", "union", "unique", "update", "values", "where",
         )
 
+        private const val MAX_NESTING = 32
+
         /**
          * Words that go on with a FROM clause, so they are not an alias without AS. They are not
          * [RESERVED]: the catalog stores names unquoted unless they are, so a DB with a column
@@ -223,6 +225,17 @@ class Parser private constructor(private val sql: String) {
         }
         if (isWord("union") || isWord("intersect") || isWord("except")) fail("compound queries are not supported yet")
         return Select(items, from, where, order, limit, offset, distinct, groupBy, having, joins = joins)
+    }
+
+    private var nesting = 0
+
+    /** A query and its closing parenthesis. */
+    private fun subquery(): Select {
+        if (++nesting > MAX_NESTING) fail("subqueries are nested too deeply")
+        val s = select()
+        expect(")")
+        nesting--
+        return s
     }
 
     private fun selectItem(): SelectItem {
@@ -560,7 +573,7 @@ class Parser private constructor(private val sql: String) {
 
     private fun inList(l: Expr, negated: Boolean, t: Token): Expr {
         expect("(")
-        if (isWord("select")) fail("subqueries are not supported yet")
+        if (isWord("select")) return InSelect(l, subquery(), negated, t.pos)
         val items = if (isSymbol(")")) emptyList() else commaList { expr() }
         expect(")")
         return InList(l, items, negated, t.pos)
@@ -673,7 +686,7 @@ class Parser private constructor(private val sql: String) {
             TokenKind.SYMBOL -> {
                 if (isSymbol("(")) {
                     p++
-                    if (isWord("select")) fail("subqueries are not supported yet")
+                    if (isWord("select")) return Subquery(subquery(), t.pos)
                     val e = expr()
                     if (isSymbol(",")) fail("row values are not supported")
                     expect(")")
@@ -686,7 +699,8 @@ class Parser private constructor(private val sql: String) {
                     isWord("null") -> { p++; return Literal(SqlValue.Null, t.pos) }
                     isWord("true") -> { p++; return Literal(SqlValue.TRUE, t.pos) }
                     isWord("false") -> { p++; return Literal(SqlValue.FALSE, t.pos) }
-                    isWord("case") || isWord("cast") || isWord("exists") -> fail("${t.text.uppercase()} is not supported yet")
+                    isWord("exists") -> { p++; expect("("); return Exists(subquery(), t.pos) }
+                    isWord("case") || isWord("cast") -> fail("${t.text.uppercase()} is not supported yet")
                 }
                 if (isSymbol("(", tokens[p + 1])) return functionCall()
                 return columnRef()

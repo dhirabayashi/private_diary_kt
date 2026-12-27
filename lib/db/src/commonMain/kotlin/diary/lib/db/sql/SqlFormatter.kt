@@ -30,15 +30,43 @@ object SqlFormatter {
         is Like -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}LIKE ${sub(e.pattern)}" +
             (e.escape?.let { " ESCAPE ${sub(it)}" } ?: "")
         is InList -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${e.items.joinToString(", ") { expr(it) }})"
+        is Subquery -> "(${select(e.select)})"
+        is Exists -> "EXISTS (${select(e.select)})"
+        is InSelect -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${select(e.select)})"
         is FunctionCall -> e.name.uppercase() + "(" + (if (e.distinct) "DISTINCT " else "") + (if (e.star) "*" else e.args.joinToString(", ") { expr(it) }) + ")"
     }
 
     private fun sub(e: Expr): String = when (e) {
-        is Literal, is Param, is ColumnRef, is FunctionCall -> {
+        is Literal, is Param, is ColumnRef, is FunctionCall, is Subquery, is Exists -> {
             // A negative number after a binary minus would read as "--"; parenthesise it.
             if (e is Literal && e.value is SqlValue.Int && e.value.value < 0) "(${expr(e)})" else expr(e)
         }
         else -> "(${expr(e)})"
+    }
+
+    fun select(s: Select): String {
+        val sb = StringBuilder("SELECT ")
+        if (s.distinct) sb.append("DISTINCT ")
+        s.items.joinTo(sb, ", ") { item ->
+            when (item) {
+                SelectItem.Star -> "*"
+                is SelectItem.TableStar -> quoteIdentifier(item.table) + ".*"
+                is SelectItem.Expression -> expr(item.expr) + (item.alias?.let { " AS " + quoteIdentifier(it) } ?: "")
+            }
+        }
+        fun table(t: TableRef) = quoteIdentifier(t.name) + (t.alias?.let { " AS " + quoteIdentifier(it) } ?: "")
+        s.from?.let { sb.append(" FROM ").append(table(it)) }
+        for (j in s.joins) {
+            sb.append(if (j.kind == JoinKind.INNER) " JOIN " else " ${j.kind.name} JOIN ").append(table(j.table))
+            j.on?.let { sb.append(" ON ").append(expr(it)) }
+        }
+        s.where?.let { sb.append(" WHERE ").append(expr(it)) }
+        if (s.groupBy.isNotEmpty()) s.groupBy.joinTo(sb, ", ", " GROUP BY ") { expr(it) }
+        s.having?.let { sb.append(" HAVING ").append(expr(it)) }
+        if (s.orderBy.isNotEmpty()) s.orderBy.joinTo(sb, ", ", " ORDER BY ") { expr(it.expr) + if (it.descending) " DESC" else "" }
+        s.limit?.let { sb.append(" LIMIT ").append(expr(it)) }
+        s.offset?.let { sb.append(" OFFSET ").append(expr(it)) }
+        return sb.toString()
     }
 
     fun createTable(t: CreateTable): String {

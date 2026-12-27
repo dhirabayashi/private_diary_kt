@@ -9,6 +9,7 @@ import diary.lib.db.plan.BAggregate
 import diary.lib.db.plan.BAnd
 import diary.lib.db.plan.BArith
 import diary.lib.db.plan.BBetween
+import diary.lib.db.plan.BCapture
 import diary.lib.db.plan.BColumn
 import diary.lib.db.plan.BCompare
 import diary.lib.db.plan.BConcat
@@ -24,8 +25,12 @@ import diary.lib.db.plan.BNot
 import diary.lib.db.plan.BOr
 import diary.lib.db.plan.BParam
 import diary.lib.db.plan.BSlot
+import diary.lib.db.plan.BSubquery
+import diary.lib.db.plan.BoundSelect
 import diary.lib.db.plan.CompareOp
 import diary.lib.db.plan.Fn
+import diary.lib.db.plan.QueryPlan
+import diary.lib.db.plan.SubqueryKind
 import diary.lib.db.storage.Row
 
 /**
@@ -33,13 +38,59 @@ import diary.lib.db.storage.Row
  * AND / OR follow the truth tables (FALSE AND NULL is FALSE, TRUE OR NULL is TRUE). Results
  * match SQLite where the types allow it; see PLAN.md 2.3 for where they differ.
  */
-class Eval(private val params: List<SqlValue>) {
+class Eval(
+    private val params: List<SqlValue>,
+    /** The values of [BSubquery.captures] while a subquery runs. */
+    private val captures: List<SqlValue> = emptyList(),
+    private val subqueries: Subqueries? = null,
+) {
+    /** Runs subqueries, and keeps the results of those that are the same for the whole statement. */
+    class Subqueries(val run: (QueryPlan, Eval) -> Sequence<Row>) {
+        val once = HashMap<BoundSelect, Any>()
+    }
+
+    /** What `IN (SELECT …)` looks in. */
+    private class Members(rows: Iterator<Row>) {
+        val values = HashSet<SqlValue>()
+        init { while (rows.hasNext()) values += rows.next()[0] }
+    }
+
+    private fun subquery(e: BSubquery, row: Row?): SqlValue {
+        val runner = subqueries ?: throw IllegalStateException("a subquery where none is allowed")
+        fun rows() = runner.run(e.query.plan, Eval(params, e.captures.map { eval(it, row) }, runner)).iterator()
+        fun <T : Any> result(compute: () -> T): T {
+            if (e.captures.isNotEmpty()) return compute()
+            @Suppress("UNCHECKED_CAST")
+            return runner.once[e.query] as T? ?: compute().also { runner.once[e.query] = it }
+        }
+        return when (e.kind) {
+            SubqueryKind.VALUE -> result {
+                val r = rows()
+                if (!r.hasNext()) SqlValue.Null
+                else r.next()[0].also { if (r.hasNext()) throw SqlExecutionException("a subquery used as a value returned more than one row") }
+            }
+            SubqueryKind.EXISTS -> result { SqlValue.of(rows().hasNext()) }
+            SubqueryKind.IN -> {
+                val v = eval(e.operand!!, row)
+                val all = result { Members(rows()) }.values
+                when {
+                    all.isEmpty() -> SqlValue.of(e.negated)
+                    v.isNull -> SqlValue.Null
+                    v in all -> SqlValue.of(!e.negated)
+                    SqlValue.Null in all -> SqlValue.Null
+                    else -> SqlValue.of(e.negated)
+                }
+            }
+        }
+    }
 
     fun eval(e: BExpr, row: Row?): SqlValue = when (e) {
         is BConst -> e.value
         is BColumn -> row!![e.index]
         is BParam -> params[e.index - 1]
         is BSlot -> row!![e.index]
+        is BCapture -> captures[e.index]
+        is BSubquery -> subquery(e, row)
         is BAggregate -> throw IllegalStateException("an aggregate outside a group")
         is BNot -> when (val v = eval(e.operand, row)) {
             SqlValue.Null -> SqlValue.Null

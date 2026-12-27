@@ -102,10 +102,11 @@ object Planner {
     private fun steps(s: BoundSelect, orderBy: List<SortKey>, hasLimit: Boolean): Pair<List<Step>, Boolean> {
         val parts = s.tables.filter { !it.leftJoin }.flatMap { conjuncts(it.on) } + conjuncts(s.filter)
         // The table that completes each part; one without columns is checked at the first.
-        val byTable = parts.groupBy { part -> lastColumn(part).let { last -> s.tables.indexOfFirst { last < it.end } } }
+        val byTable = parts.groupBy { part -> Binder.lastColumn(part).let { last -> s.tables.indexOfFirst { last < it.end } } }
         var sorted = false
         val steps = s.tables.mapIndexed { i, t ->
-            val filters = byTable[i].orEmpty()
+            // Subqueries are the most work: only for the rows that pass the rest.
+            val filters = byTable[i].orEmpty().sortedBy { Binder.containsSubquery(it) }
             val conditions = conditions(if (t.leftJoin) conjuncts(t.on) else filters, t.offset, t.end)
             val (access, inOrder) = chooseAccess(t.table, conditions, if (i == 0) orderBy else emptyList(), hasLimit && i == 0)
             if (i == 0) sorted = inOrder
@@ -127,14 +128,11 @@ object Planner {
         return out
     }
 
-    /** The position of the last column that [e] uses, or -1. */
-    private fun lastColumn(e: BExpr): Int = if (e is BColumn) e.index else Binder.children(e).maxOfOrNull { lastColumn(it) } ?: -1
-
     /** Conditions among [parts] on the table at [start] until [end] whose value is known from the tables before it. */
     private fun conditions(parts: List<BExpr>, start: Int, end: Int): List<Condition> {
         val out = ArrayList<Condition>()
         fun own(e: BExpr) = e is BColumn && e.index in start until end
-        fun known(e: BExpr) = lastColumn(e) < start
+        fun known(e: BExpr) = Binder.lastColumn(e) < start
         fun add(column: BExpr, op: CompareOp, value: BExpr) { out += Condition((column as BColumn).index - start, op, value) }
         for (c in parts) {
             when (c) {
@@ -236,9 +234,43 @@ object Planner {
     }
 }
 
-/** EXPLAIN output: the physical plan as indented lines, outermost first. */
-object Explainer {
-    fun expr(e: BExpr): String = when (e) {
+/**
+ * EXPLAIN output: the physical plan as indented lines, outermost first. Expressions call subqueries
+ * by number; their plans follow.
+ */
+class Explainer private constructor() {
+    companion object {
+        fun explain(s: BoundStatement): List<String> = Explainer().run { statement(s) + subqueries() }
+    }
+
+    private val subqueries = ArrayList<BSubquery>()
+
+    private fun number(e: BSubquery): String {
+        var at = subqueries.indexOfFirst { it.query === e.query }
+        if (at < 0) { at = subqueries.size; subqueries += e }
+        return "(SUBQUERY ${at + 1})"
+    }
+
+    /** The plans of the subqueries met so far, and of those in them. */
+    private fun subqueries(): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < subqueries.size) {
+            val s = subqueries[i++]
+            out += "SUBQUERY $i (${if (s.captures.isEmpty()) "ONCE" else "PER ROW"})"
+            out += select(s.query.plan).map { "  $it" }
+        }
+        return out
+    }
+
+    private fun statement(s: BoundStatement): List<String> = when (s) {
+        is BoundSelect -> select(s.plan)
+        is BoundInsert -> listOf("INSERT INTO ${s.table.name} (${s.rows.size} row${if (s.rows.size == 1) "" else "s"})")
+        is BoundUpdate -> write("UPDATE ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter)
+        is BoundDelete -> write("DELETE FROM ${s.table.name}", Planner.planWrite(s.table, s.filter), s.filter)
+    }
+
+    private fun expr(e: BExpr): String = when (e) {
         is BConst -> SqlFormatter.literal(e.value)
         is BColumn -> (if (e.table != null) SqlFormatter.quoteIdentifier(e.table) + "." else "") + SqlFormatter.quoteIdentifier(e.name)
         is BParam -> if (e.name != null) ":${e.name}" else "?${e.index}"
@@ -257,15 +289,23 @@ object Explainer {
         is BIn -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${e.items.joinToString(", ") { expr(it) }})"
         is BAggregate -> "${e.fn.name}(${if (e.distinct) "DISTINCT " else ""}${e.arg?.let { expr(it) } ?: "*"})"
         is BSlot -> expr(e.source)
+        is BCapture -> SqlFormatter.quoteIdentifier(e.table) + "." + SqlFormatter.quoteIdentifier(e.name)
+        is BSubquery -> when (e.kind) {
+            SubqueryKind.VALUE -> number(e)
+            SubqueryKind.EXISTS -> "EXISTS ${number(e)}"
+            SubqueryKind.IN -> "${sub(e.operand!!)} ${if (e.negated) "NOT " else ""}IN ${number(e)}"
+        }
     }
 
     private fun sub(e: BExpr): String = when (e) {
         is BConst, is BColumn, is BParam, is BFunc, is BAggregate -> expr(e)
         is BSlot -> sub(e.source)
+        is BCapture -> expr(e)
+        is BSubquery -> if (e.kind == SubqueryKind.IN) "(${expr(e)})" else expr(e)
         else -> "(${expr(e)})"
     }
 
-    fun access(a: Access, label: String = a.table.name): String {
+    private fun access(a: Access, label: String = a.table.name): String {
         val sb = StringBuilder()
         sb.append(if (a.isFullScan) "SCAN " else "SEARCH ").append(SqlFormatter.quoteIdentifier(a.table.name))
         if (label != a.table.name) sb.append(" AS ").append(SqlFormatter.quoteIdentifier(label))
@@ -284,7 +324,7 @@ object Explainer {
         return sb.toString()
     }
 
-    fun select(p: QueryPlan): List<String> {
+    private fun select(p: QueryPlan): List<String> {
         val lines = ArrayList<String>()
         lines += "PROJECT " + p.outputs.joinToString(", ") { expr(it.expr) }
         if (p.limit != null || p.offset != null) {
@@ -317,7 +357,7 @@ object Explainer {
 
     private fun all(parts: List<BExpr>): String = parts.singleOrNull()?.let { expr(it) } ?: parts.joinToString(" AND ") { sub(it) }
 
-    fun write(head: String, access: Access, filter: BExpr?): List<String> {
+    private fun write(head: String, access: Access, filter: BExpr?): List<String> {
         val lines = arrayListOf(head)
         filter?.let { lines += "FILTER " + expr(it) }
         lines += access(access)

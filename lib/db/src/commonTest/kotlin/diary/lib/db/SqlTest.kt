@@ -455,7 +455,6 @@ class SqlTest {
             val e = assertFailsWith<SqlSemanticException>(sql) { c.executeScript(sql) }
             assertTrue(part in e.message!!, "$sql: ${e.message}")
         }
-        assertFailsWith<SqlSyntaxException> { rows("SELECT id FROM entries WHERE id IN (SELECT 1)") }
     }
 
     @Test
@@ -547,5 +546,69 @@ class SqlTest {
         c.execute("ALTER TABLE left ADD COLUMN right INTEGER DEFAULT 2")
         assertEquals(listOf(listOf("v", 1L, 2L)), rows("SELECT inner, left.cross, right FROM left"))
         assertEquals(listOf(listOf(1L, 1L)), rows("SELECT left.id, l.id FROM left LEFT JOIN left AS l ON l.id = left.id"))
+    }
+
+    @Test
+    fun explainShowsSubqueries() {
+        diarySchema()
+        fun plan(sql: String) = c.queryList("EXPLAIN $sql").map { (it[0] as SqlValue.Text).value }
+        assertEquals(
+            listOf(
+                "PROJECT id, (SUBQUERY 1)",
+                "  FILTER (entry_date > 'x') AND EXISTS (SUBQUERY 2) AND (id IN (SUBQUERY 3))",
+                "    SCAN entries",
+                "SUBQUERY 1 (PER ROW)",
+                "  PROJECT COUNT(*)",
+                "    AGGREGATE COUNT(*)",
+                "      FILTER id = entries.version",
+                "        SEARCH images USING ROWID (id = entries.version)",
+                "SUBQUERY 2 (ONCE)",
+                "  PROJECT 1",
+                "    SCAN images",
+                "SUBQUERY 3 (ONCE)",
+                "  PROJECT entry_id",
+                "    SCAN images",
+            ).joinToString("\n"),
+            plan("SELECT id, (SELECT COUNT(*) FROM images WHERE images.id = version) FROM entries WHERE EXISTS (SELECT 1 FROM images) AND id IN (SELECT entry_id FROM images) AND entry_date > 'x'").joinToString("\n").replace(" USING INDEX db_autoindex_entries_1 (entry_date > 'x')", "").replace("SEARCH entries", "SCAN entries"),
+        )
+        assertTrue("  SEARCH entries USING ROWID (id = (SUBQUERY 1))" in plan("SELECT body FROM entries WHERE id = (SELECT MAX(id) FROM entries)").map { "  " + it.trim() })
+    }
+
+    @Test
+    fun subqueryErrorsAndLimits() {
+        diarySchema()
+        addEntry("2026-01-01", "a")
+        addEntry("2026-01-02", "b")
+        for ((sql, part) in listOf(
+            "SELECT (SELECT id, body FROM entries)" to "must have one column, not 2",
+            "SELECT id IN (SELECT body FROM entries) FROM entries" to "cannot compare INTEGER with TEXT in IN",
+            "SELECT body, (SELECT COUNT(*) FROM images WHERE entry_id = entries.id) FROM entries GROUP BY body" to "column id must be in GROUP BY",
+            "SELECT (SELECT MAX(entries.id) FROM images) FROM entries" to "only columns from outside the subquery",
+            "SELECT id FROM entries LIMIT (SELECT entries.id)" to "no such column: id",
+            "CREATE TABLE z (x INTEGER CHECK (x IN (SELECT 1)))" to "subqueries are not allowed here",
+            "UPDATE entries SET version = 1 RETURNING (SELECT 1)" to "subqueries are not allowed here",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { c.executeScript(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        assertTrue("more than one row" in assertFailsWith<SqlExecutionException> { rows("SELECT (SELECT id FROM entries)") }.message!!)
+        fun nested(n: Int) = "SELECT " + "(SELECT ".repeat(n) + "1" + ")".repeat(n)
+        assertEquals(listOf(listOf(1L)), rows(nested(32)))
+        assertFailsWith<SqlSyntaxException> { rows(nested(33)) }
+        assertEquals(listOf(listOf(2L)), rows("SELECT id FROM entries WHERE id IN (SELECT ? + 1) AND ? IN (SELECT body FROM entries)", 1, "a"))
+        assertEquals(0, db.openSnapshots())
+    }
+
+    /** What a subquery without outer columns returned must not outlive the run of the statement. */
+    @Test
+    fun preparedSubqueriesSeeLaterWrites() {
+        diarySchema()
+        c.prepare("SELECT (SELECT COUNT(*) FROM entries), 2 IN (SELECT id FROM entries)").let { ps ->
+            fun run() = ps.query().use { r -> r.toList().map { row -> row.map { plain(it) } } }
+            assertEquals(listOf(listOf(0L, false)), run())
+            addEntry("2026-01-01", "a")
+            addEntry("2026-01-02", "b")
+            assertEquals(listOf(listOf(2L, true)), run())
+        }
     }
 }

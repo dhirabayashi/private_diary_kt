@@ -1,14 +1,12 @@
 package diary.lib.db
 
 import diary.lib.db.catalog.Catalog
-import diary.lib.db.exec.Eval
 import diary.lib.db.plan.Binder
 import diary.lib.db.plan.BoundDelete
 import diary.lib.db.plan.BoundInsert
 import diary.lib.db.plan.BoundStatement
 import diary.lib.db.plan.BoundUpdate
 import diary.lib.db.plan.Explainer
-import diary.lib.db.plan.Planner
 import diary.lib.db.plan.QueryPlan
 import diary.lib.db.sql.AddColumn
 import diary.lib.db.sql.Begin
@@ -372,7 +370,7 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
             is Select -> {
                 val b = binder.bindSelect(s)
                 binder.checkParameters()
-                done(Analysis.Query(Planner.planSelect(b), binder.parameterTypes()))
+                done(Analysis.Query(b.plan, binder.parameterTypes()))
             }
             is Insert, is Update, is Delete -> {
                 val b = bind(s)
@@ -380,13 +378,7 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
                 done(Analysis.Write(b, binder.parameterTypes()))
             }
             is Explain -> {
-                val inner = s.statement
-                val lines = when (val b = bind(inner)) {
-                    is diary.lib.db.plan.BoundSelect -> Explainer.select(Planner.planSelect(b))
-                    is BoundInsert -> listOf("INSERT INTO ${b.table.name} (${b.rows.size} row${if (b.rows.size == 1) "" else "s"})")
-                    is BoundUpdate -> Explainer.write("UPDATE ${b.table.name}", Planner.planWrite(b.table, b.filter), b.filter)
-                    is BoundDelete -> Explainer.write("DELETE FROM ${b.table.name}", Planner.planWrite(b.table, b.filter), b.filter)
-                }
+                val lines = Explainer.explain(bind(s.statement))
                 binder.checkParameters()
                 done(Analysis.ExplainQuery(lines, binder.parameterTypes()))
             }
@@ -417,7 +409,7 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
             Rollback -> { rollback(); noRows() }
             is Select, is Explain -> read { src, onDone ->
                 val a = analyze(ps, db.catalog(src))
-                val ev = Eval(params(ps, a))
+                val ev = db.executor.evaluator(src, params(ps, a))
                 when (a) {
                     is Analysis.Query -> {
                         val rows = db.executor.select(src, a.plan, ev)
@@ -441,7 +433,7 @@ class Connection internal constructor(private val db: Database) : AutoCloseable 
             }
             is Insert, is Update, is Delete -> write { w ->
                 val a = analyze(ps, db.catalog(w)) as Analysis.Write
-                val ev = Eval(params(ps, a))
+                val ev = db.executor.evaluator(w, params(ps, a))
                 val r = when (val b = a.bound) {
                     is BoundInsert -> db.executor.insert(w, b, ev)
                     is BoundUpdate -> db.executor.update(w, b, ev)

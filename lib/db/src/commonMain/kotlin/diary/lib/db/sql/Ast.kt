@@ -53,6 +53,14 @@ data class FunctionCall(
     val distinct: Boolean = false,
 ) : Expr()
 
+/** `(SELECT …)` as a value: its only column in its only row, or NULL if there is none. */
+data class Subquery(val select: Select, override val pos: Int = -1) : Expr()
+
+data class Exists(val select: Select, override val pos: Int = -1) : Expr()
+
+/** `operand IN (SELECT …)`. */
+data class InSelect(val operand: Expr, val select: Select, val negated: Boolean, override val pos: Int = -1) : Expr()
+
 // --- queries and DML ---
 
 sealed class SelectItem {

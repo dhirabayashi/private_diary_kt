@@ -12,9 +12,11 @@ import diary.lib.db.sql.Binary
 import diary.lib.db.sql.BinaryOp
 import diary.lib.db.sql.ColumnRef
 import diary.lib.db.sql.Delete
+import diary.lib.db.sql.Exists
 import diary.lib.db.sql.Expr
 import diary.lib.db.sql.FunctionCall
 import diary.lib.db.sql.InList
+import diary.lib.db.sql.InSelect
 import diary.lib.db.sql.Insert
 import diary.lib.db.sql.IsNull
 import diary.lib.db.sql.JoinKind
@@ -24,6 +26,7 @@ import diary.lib.db.sql.Param
 import diary.lib.db.sql.Select
 import diary.lib.db.sql.SelectItem
 import diary.lib.db.sql.SqlFormatter
+import diary.lib.db.sql.Subquery
 import diary.lib.db.sql.TableRef
 import diary.lib.db.sql.Unary
 import diary.lib.db.sql.UnaryOp
@@ -40,16 +43,33 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     /** The inferred type of each placeholder, indexed from 1 (index 0 is unused). */
     fun parameterTypes(): List<SqlType?> = paramTypes.toList()
 
-    /** The tables whose columns can be used, in the order of the row. */
-    private class Scope(val tables: List<BoundTable>) {
+    /**
+     * The tables whose columns can be used, in the order of the row. In a subquery, names that are not
+     * found go to [parent], the scope around it, and become [captures] (one list for the whole query).
+     */
+    private class Scope(val tables: List<BoundTable>, val parent: Scope? = null, val captures: MutableList<BExpr> = ArrayList()) {
         constructor(table: Table, alias: String?) : this(listOf(BoundTable(table, alias ?: table.name, 0, false, null)))
+
+        /** The column [e] as seen from this query, and the name of its table; null if there is none. */
+        fun find(e: ColumnRef): Pair<BExpr, String>? {
+            val found = tables.mapNotNull { t ->
+                if (e.table != null && norm(e.table) != norm(t.label)) null else t.table.column(e.column)?.let { column(t, it) to t.label }
+            }
+            if (found.size > 1) throw SqlSemanticException("ambiguous column name: " + (if (e.table != null) "${e.table}." else "") + e.column)
+            found.firstOrNull()?.let { return it }
+            val (outer, label) = parent?.find(e) ?: return null
+            var at = captures.indexOfFirst { same(it, outer) }
+            if (at < 0) { at = captures.size; captures += outer }
+            val name = if (outer is BColumn) outer.name else (outer as BCapture).name
+            return BCapture(at, outer.type!!, name, label) to label
+        }
 
         fun hasColumn(name: String) = tables.any { it.table.column(name) != null }
         fun columns(t: BoundTable) = t.table.columns.map { column(t, it) }
         fun column(t: BoundTable, c: Column) = BColumn(t.offset + c.position, c.type, c.name, if (tables.size > 1) t.label else null)
     }
 
-    private class Flags(val params: Boolean = true, val aggregate: Boolean = false, val columns: Boolean = true)
+    private class Flags(val params: Boolean = true, val aggregate: Boolean = false, val columns: Boolean = true, val subqueries: Boolean = true)
 
     private fun fail(msg: String): Nothing = throw SqlSemanticException(msg)
 
@@ -64,7 +84,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     // --- statements ---
 
     /** The tables of FROM. An ON condition sees the tables up to its own. */
-    private fun tables(s: Select): List<BoundTable> {
+    private fun tables(s: Select, parent: Scope?, captures: MutableList<BExpr>): List<BoundTable> {
         val first = s.from ?: return emptyList()
         if (s.joins.size >= MAX_TABLES) fail("too many tables in FROM: at most $MAX_TABLES")
         val out = ArrayList<BoundTable>()
@@ -73,17 +93,20 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val label = ref.alias ?: t.name
             if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
             val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
-            out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain), "ON"))
+            out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain, parent, captures), "ON"))
         }
         add(first, false, null)
         for (j in s.joins) add(j.table, j.kind == JoinKind.LEFT, j.on)
         return out
     }
 
-    fun bindSelect(s: Select): BoundSelect {
-        val tables = tables(s)
-        val scope = if (tables.isEmpty()) null else Scope(tables)
-        val outputs = outputs(s.items, scope, allowAggregate = true)
+    fun bindSelect(s: Select): BoundSelect = bindSelect(s, null, ArrayList(), emptyList())
+
+    /** [expected] are the types that placeholders among the outputs get. */
+    private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
+        val tables = tables(s, parent, captures)
+        val scope = if (tables.isEmpty() && parent == null) null else Scope(tables, parent, captures)
+        val outputs = outputs(s.items, scope, Flags(aggregate = true), expected)
         val filter = s.where?.let { condition(it, scope, "WHERE") }
         val order = s.orderBy.map { item ->
             val e = item.expr
@@ -114,6 +137,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             if (query.outputs.none { same(it.expr, k.expr) }) fail("with SELECT DISTINCT, ORDER BY can only use the selected expressions")
         }
         return query
+    }
+
+    private fun subquery(kind: SubqueryKind, s: Select, operand: BExpr?, negated: Boolean, scope: Scope?, expected: SqlType?, f: Flags): BSubquery {
+        if (!f.subqueries) fail("subqueries are not allowed here")
+        val captures = ArrayList<BExpr>()
+        val q = bindSelect(s, scope, captures, listOf(expected))
+        if (kind != SubqueryKind.EXISTS && q.outputs.size != 1) fail("a subquery used as a value must have one column, not ${q.outputs.size}")
+        return BSubquery(kind, operand, negated, q, captures, if (kind == SubqueryKind.VALUE) q.outputs[0].expr.type else SqlType.BOOLEAN)
     }
 
     /** The output that [e] names by its alias, or null. */
@@ -150,7 +181,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         items.take(itemIndex).sumOf { if (it is SelectItem.Expression) 1 else starColumns(it, scope).size }
 
     private fun starColumns(item: SelectItem, scope: Scope?): List<BColumn> {
-        if (scope == null) fail("no tables specified")
+        if (scope == null || scope.tables.isEmpty()) fail("no tables specified")
         val from = when (item) {
             is SelectItem.TableStar -> scope.tables.filter { norm(it.label) == norm(item.table) }.ifEmpty { fail("no such table: ${item.table}") }
             else -> scope.tables
@@ -175,14 +206,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val row = arrayOfNulls<BExpr>(table.columns.size)
             for ((k, colIndex) in targets.withIndex()) {
                 val col = table.columns[colIndex]
-                val b = bind(values[k], null, col.type, Flags(columns = false))
+                val b = bind(values[k], null, col.type, Flags(columns = false, subqueries = false))
                 requireType(b, col.type, "column ${col.name}")
                 row[colIndex] = b
             }
             row.toList()
         }
         val scope = Scope(table, s.table.alias)
-        return BoundInsert(table, rows.ifEmpty { listOf(List(table.columns.size) { null }) }, s.returning?.let { outputs(it, scope, false) })
+        return BoundInsert(table, rows.ifEmpty { listOf(List(table.columns.size) { null }) }, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
     fun bindUpdate(s: Update): BoundUpdate {
@@ -192,31 +223,31 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         for (a in s.assignments) {
             val col = table.column(a.column) ?: fail("no such column: ${a.column}")
             if (col.position in assignments) fail("column ${col.name} is assigned more than once")
-            val b = bind(a.value, scope, col.type, Flags())
+            val b = bind(a.value, scope, col.type, Flags(subqueries = false))
             requireType(b, col.type, "column ${col.name}")
             assignments[col.position] = b
         }
-        val filter = s.where?.let { condition(it, scope, "WHERE") }
-        return BoundUpdate(table, assignments, filter, s.returning?.let { outputs(it, scope, false) })
+        val filter = s.where?.let { condition(it, scope, "WHERE", Flags(subqueries = false)) }
+        return BoundUpdate(table, assignments, filter, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
     fun bindDelete(s: Delete): BoundDelete {
         val table = writableTable(s.table)
         val scope = Scope(table, s.table.alias)
-        val filter = s.where?.let { condition(it, scope, "WHERE") }
-        return BoundDelete(table, filter, s.returning?.let { outputs(it, scope, false) })
+        val filter = s.where?.let { condition(it, scope, "WHERE", Flags(subqueries = false)) }
+        return BoundDelete(table, filter, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
     /** A CHECK constraint: a BOOLEAN expression over [table]'s columns, without placeholders. */
     fun bindCheck(e: Expr, table: Table): BExpr {
-        val b = bind(e, Scope(table, null), SqlType.BOOLEAN, Flags(params = false))
+        val b = bind(e, Scope(table, null), SqlType.BOOLEAN, Flags(params = false, subqueries = false))
         requireType(b, SqlType.BOOLEAN, "CHECK constraint")
         return b
     }
 
     /** A DEFAULT value: a constant expression of the column's type. */
     fun bindDefault(e: Expr, type: SqlType, column: String): BExpr {
-        val b = bind(e, null, type, Flags(params = false, columns = false))
+        val b = bind(e, null, type, Flags(params = false, columns = false, subqueries = false))
         requireType(b, type, "DEFAULT of column $column")
         return b
     }
@@ -230,14 +261,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
     private fun paramLabel(i: Int): String = parameterNames.entries.firstOrNull { it.value == i }?.let { ":${it.key}" } ?: "?$i"
 
-    private fun outputs(items: List<SelectItem>, scope: Scope?, allowAggregate: Boolean): List<OutputColumn> {
+    private fun outputs(items: List<SelectItem>, scope: Scope?, f: Flags, expected: List<SqlType?> = emptyList()): List<OutputColumn> {
         val out = ArrayList<OutputColumn>()
         for (item in items) {
             when (item) {
                 SelectItem.Star, is SelectItem.TableStar -> for (c in starColumns(item, scope)) out += OutputColumn(c.name, c)
                 is SelectItem.Expression -> {
-                    val b = bind(item.expr, scope, null, Flags(aggregate = allowAggregate))
-                    val name = item.alias ?: (b as? BColumn)?.takeIf { item.expr is ColumnRef }?.name ?: SqlFormatter.expr(item.expr)
+                    val b = bind(item.expr, scope, expected.getOrNull(out.size), f)
+                    val name = item.alias ?: (item.expr as? ColumnRef)?.let { (b as? BColumn)?.name ?: it.column } ?: SqlFormatter.expr(item.expr)
                     out += OutputColumn(name, b)
                 }
             }
@@ -255,6 +286,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val actual = b.type ?: return
         if (actual != t) fail("$what must be $t, not $actual")
     }
+
+    private fun usesCapture(b: BExpr): Boolean = b is BCapture || children(b).any { usesCapture(it) }
 
     private fun containsAggregate(b: BExpr): Boolean = b is BAggregate || children(b).any { containsAggregate(it) }
 
@@ -279,12 +312,17 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             if (!f.columns || scope == null) {
                 fail(if (scope == null && f.columns) "no such column: ${e.column}" else "column references are not allowed here: ${e.column}")
             }
-            val name = (if (e.table != null) "${e.table}." else "") + e.column
-            val found = scope.tables.mapNotNull { t ->
-                if (e.table != null && norm(e.table) != norm(t.label)) null else t.table.column(e.column)?.let { scope.column(t, it) }
-            }
-            if (found.size > 1) fail("ambiguous column name: $name")
-            found.firstOrNull() ?: fail("no such column: $name")
+            scope.find(e)?.first ?: fail("no such column: ${(if (e.table != null) "${e.table}." else "") + e.column}")
+        }
+        is Subquery -> subquery(SubqueryKind.VALUE, e.select, null, false, scope, expected, f)
+        is Exists -> subquery(SubqueryKind.EXISTS, e.select, null, false, scope, null, f)
+        is InSelect -> {
+            val operand = if (isUntyped(e.operand)) null else bind(e.operand, scope, null, f)
+            val q = subquery(SubqueryKind.IN, e.select, operand, e.negated, scope, operand?.type, f)
+            val type = q.query.outputs[0].expr.type
+            val left = operand ?: bind(e.operand, scope, type, f)
+            if (left.type != null && type != null && left.type != type) fail("cannot compare ${left.type} with $type in IN")
+            BSubquery(q.kind, left, q.negated, q.query, q.captures, q.type)
         }
         is Unary -> when (e.op) {
             UnaryOp.NOT -> BNot(typed(e.operand, scope, SqlType.BOOLEAN, f, "operand of NOT"))
@@ -394,12 +432,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             if (e.star) return BAggregate(aggregate, null, false, SqlType.INTEGER)
             arity(1..1)
             // The argument is about the rows of the group: no aggregate inside an aggregate.
-            val inner = Flags(f.params, aggregate = false, f.columns)
+            val inner = Flags(f.params, aggregate = false, f.columns, f.subqueries)
             val arg = when (aggregate) {
                 AggregateFn.SUM -> typed(e.args[0], scope, SqlType.INTEGER, inner, "argument of SUM")
                 AggregateFn.COUNT -> bind(e.args[0], scope, null, inner)
                 AggregateFn.MIN, AggregateFn.MAX -> bind(e.args[0], scope, expected, inner)
             }
+            // In standard SQL (and SQLite) this would be an aggregate of the query around it, which is rarely meant.
+            if (lastColumn(arg) < 0 && usesCapture(arg)) fail("the argument of ${name.uppercase()}() uses only columns from outside the subquery")
             val type = if (aggregate == AggregateFn.COUNT || aggregate == AggregateFn.SUM) SqlType.INTEGER else arg.type
             return BAggregate(aggregate, arg, e.distinct, type)
         }
@@ -439,8 +479,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         /** As in SQLite. */
         const val MAX_TABLES = 64
 
+        /** The position of the last column of the row that [b] uses, or -1. */
+        fun lastColumn(b: BExpr): Int = if (b is BColumn) b.index else children(b).maxOfOrNull { lastColumn(it) } ?: -1
+
+        fun containsSubquery(b: BExpr): Boolean = b is BSubquery || children(b).any { containsSubquery(it) }
+
         fun children(b: BExpr): List<BExpr> = when (b) {
-            is BConst, is BColumn, is BParam, is BSlot -> emptyList()
+            is BConst, is BColumn, is BParam, is BSlot, is BCapture -> emptyList()
+            is BSubquery -> listOfNotNull(b.operand) + b.captures
             is BAggregate -> listOfNotNull(b.arg)
             is BIn -> listOf(b.operand) + b.items
             is BNot -> listOf(b.operand)
@@ -459,7 +505,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
         /** [b] with [f] applied to its operands. */
         private fun mapChildren(b: BExpr, f: (BExpr) -> BExpr): BExpr = when (b) {
-            is BConst, is BColumn, is BParam, is BSlot -> b
+            is BConst, is BColumn, is BParam, is BSlot, is BCapture -> b
+            is BSubquery -> BSubquery(b.kind, b.operand?.let(f), b.negated, b.query, b.captures.map(f), b.type)
             is BAggregate -> BAggregate(b.fn, b.arg?.let(f), b.distinct, b.type)
             is BNot -> BNot(f(b.operand))
             is BNeg -> BNeg(f(b.operand))
@@ -483,6 +530,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
                 is BColumn -> b is BColumn && a.index == b.index
                 is BParam -> b is BParam && a.index == b.index
                 is BSlot -> b is BSlot && a.index == b.index
+                is BCapture -> b is BCapture && a.index == b.index
+                // Only one that was written once (and is named by an alias or a number).
+                is BSubquery -> b is BSubquery && a.query === b.query
                 is BAggregate -> b is BAggregate && a.fn == b.fn && a.distinct == b.distinct
                 is BNot -> b is BNot
                 is BNeg -> b is BNeg

@@ -513,6 +513,115 @@ class DifferentialTest {
     @Test
     fun randomJoinsMatchSqlite3() = randomJoins(3)
 
+    @Test
+    fun subqueries() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, d TEXT UNIQUE, n INTEGER);
+            CREATE TABLE i (id INTEGER PRIMARY KEY, eid INTEGER, f TEXT, n INTEGER);
+            SELECT (SELECT 1), (SELECT d FROM e), EXISTS (SELECT * FROM e), 1 IN (SELECT id FROM e), NULL NOT IN (SELECT id FROM e);
+            INSERT INTO e (d, n) VALUES ('d1', 1), ('d2', NULL), ('d3', 3), ('d4', 1);
+            INSERT INTO i (eid, f, n) VALUES (1, 'a', 1), (1, 'b', NULL), (3, 'c', 1), (NULL, 'x', 3), (9, 'y', 2);
+            SELECT (SELECT MAX(id) FROM e), (SELECT d FROM e WHERE id = 99), (SELECT d FROM e ORDER BY id DESC LIMIT 1);
+            SELECT id, (SELECT COUNT(*) FROM i WHERE i.eid = e.id) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM i WHERE eid = e.id AND n = e.n) AS k FROM e ORDER BY k DESC, id;
+            SELECT id FROM e WHERE EXISTS (SELECT 1 FROM i WHERE i.eid = e.id) ORDER BY id;
+            SELECT id FROM e WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.eid = e.id) ORDER BY id;
+            SELECT id FROM e WHERE id IN (SELECT eid FROM i) ORDER BY id;
+            SELECT id FROM e WHERE id NOT IN (SELECT eid FROM i) ORDER BY id;
+            SELECT id FROM e WHERE id NOT IN (SELECT eid FROM i WHERE eid IS NOT NULL) ORDER BY id;
+            SELECT id, n IN (SELECT n FROM i), n NOT IN (SELECT n FROM i), n IN (SELECT n FROM i WHERE 1 = 0), n NOT IN (SELECT n FROM i WHERE 1 = 0) FROM e ORDER BY id;
+            SELECT id, n IN (SELECT i.n FROM i WHERE i.eid = e.id) FROM e ORDER BY id;
+            SELECT id FROM e WHERE id = (SELECT MIN(eid) FROM i) OR n > (SELECT MIN(n) FROM i) ORDER BY id;
+            SELECT id FROM e WHERE id >= (SELECT MIN(eid) FROM i WHERE i.n = e.n) ORDER BY id;
+            SELECT id FROM e WHERE EXISTS (SELECT 1 FROM i WHERE i.eid = e.id AND EXISTS (SELECT 1 FROM e AS q WHERE q.n = i.n AND q.id > e.id)) ORDER BY id;
+            SELECT id, (SELECT (SELECT e.n + i.id) FROM i WHERE i.eid = e.id ORDER BY i.id LIMIT 1) FROM e ORDER BY id;
+            SELECT id FROM e WHERE id IN (SELECT id FROM i WHERE n = 1) ORDER BY id;
+            SELECT id FROM e WHERE (SELECT id) = 2;
+            SELECT n, COUNT(*) FROM e GROUP BY n HAVING COUNT(*) >= (SELECT COUNT(*) FROM i WHERE i.n = e.n) ORDER BY n;
+            SELECT n, SUM(id) + (SELECT COUNT(*) FROM i WHERE i.n = e.n) FROM e GROUP BY n ORDER BY n;
+            SELECT SUM((SELECT COUNT(*) FROM i WHERE i.eid = e.id)), MAX(id IN (SELECT eid FROM i)) FROM e;
+            SELECT (SELECT COUNT(*) FROM i WHERE i.eid = e.id) AS k, COUNT(*) FROM e GROUP BY k ORDER BY k;
+            SELECT DISTINCT (SELECT COUNT(*) FROM i WHERE i.eid = e.id) FROM e ORDER BY 1;
+            SELECT id, (SELECT SUM(e.id + i.id) FROM i) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM i GROUP BY i.n HAVING i.n = e.n) FROM e ORDER BY id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON i.eid = e.id AND i.id = (SELECT MAX(q.id) FROM i q WHERE q.eid = e.id) ORDER BY e.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON i.eid = e.id WHERE COALESCE(i.n, 0) = (SELECT COUNT(*) FROM i q WHERE q.eid = e.id AND q.n = 1) ORDER BY e.id, i.id;
+            SELECT id FROM e ORDER BY (SELECT COUNT(*) FROM i WHERE i.eid = e.id) DESC, id;
+            SELECT id FROM e ORDER BY id LIMIT (SELECT COUNT(*) FROM i WHERE n = 1) OFFSET (SELECT 1);
+            SELECT id FROM e WHERE id IN ((SELECT 1), (SELECT MAX(eid) FROM i WHERE eid < 5)) ORDER BY id;
+            SELECT ((SELECT 1)) + 1, -(SELECT 2), NOT EXISTS (SELECT 1), COALESCE((SELECT f FROM i WHERE id = 99), 'none');
+            SELECT (SELECT id, n FROM e);
+            SELECT 1 IN (SELECT id, n FROM e);
+            SELECT (SELECT * FROM e);
+            SELECT id FROM e WHERE EXISTS (SELECT zz FROM i);
+            SELECT id FROM e, i WHERE EXISTS (SELECT 1);
+            SELECT 1 FROM e, i WHERE EXISTS (SELECT 1 WHERE f = 'a' AND n = 1);
+            SELECT 1 FROM i WHERE EXISTS (SELECT 1 FROM e, e AS q WHERE d = 'd1');
+            SELECT id FROM e LIMIT (SELECT e.id);
+            CREATE TABLE z (x INTEGER CHECK (x IN (SELECT 1)));
+            CREATE TABLE z (x INTEGER DEFAULT (SELECT 1));
+            CREATE INDEX i_eid ON i (eid, n DESC);
+            SELECT id, (SELECT MAX(n) FROM i WHERE i.eid = e.id) FROM e ORDER BY id;
+            SELECT f FROM i WHERE eid = (SELECT MIN(id) FROM e) ORDER BY f
+            """,
+        )
+    }
+
+    private fun randomSubqueries(seed: Int) {
+        val rnd = Random(seed)
+        joinTables(rnd)
+        val keys = listOf("id", "a", "d")
+        fun table() = listOf("t", "ti").random(rnd)
+        fun not() = if (rnd.nextInt(3) == 0) "NOT " else ""
+        /** A condition with a subquery on the next of [names]; the ones before may be used in it. */
+        fun condition(names: List<String>): String {
+            val x = names.random(rnd)
+            val y = "xyzw"[names.size].toString()
+            val all = names + y
+            val g = Gen(rnd) { "${all.random(rnd)}.$it" }
+            val inner = Gen(rnd) { "$y.$it" }
+            val parts = ArrayList<String>()
+            if (rnd.nextInt(4) != 0) parts += "$y.${keys.random(rnd)} ${if (rnd.nextInt(3) == 0) g.cmp() else "="} $x.${keys.random(rnd)}"
+            if (rnd.nextInt(3) == 0) parts += (if (rnd.nextBoolean()) g else inner).bool(1)
+            if (names.size < 3 && rnd.nextInt(4) == 0) parts += condition(all)
+            val from = "FROM ${table()} AS $y" + if (parts.isEmpty()) "" else " WHERE " + parts.shuffled(rnd).joinToString(" AND ")
+            return when (rnd.nextInt(6)) {
+                0 -> "${not()}EXISTS (SELECT * $from)"
+                1, 2 -> "$x.${keys.random(rnd)} ${not()}IN (SELECT $y.${keys.random(rnd)} $from)"
+                3 -> "$x.b ${not()}IN (SELECT $y.b $from)"
+                4 -> "$x.${keys.random(rnd)} ${g.cmp()} (SELECT ${listOf("MIN", "MAX", "SUM", "COUNT").random(rnd)}($y.${keys.random(rnd)}) $from)"
+                else -> "$x.${keys.random(rnd)} ${g.cmp()} (SELECT $y.${keys.random(rnd)} $from ORDER BY $y.${keys.random(rnd)}, $y.id LIMIT 1)"
+            }
+        }
+        repeat(3000) {
+            val g = Gen(rnd) { "x.$it" }
+            val c = condition(listOf("x"))
+            both(
+                when (rnd.nextInt(7)) {
+                    0 -> "SELECT x.id, $c FROM ${table()} AS x ORDER BY x.id"
+                    1 -> "SELECT x.id FROM ${table()} AS x WHERE ($c) ${if (rnd.nextBoolean()) "AND" else "OR"} ${g.bool(1)} ORDER BY x.id"
+                    2 -> "SELECT x.id, y.id FROM ${table()} AS x LEFT JOIN ${table()} AS y ON x.a = y.d AND ${condition(listOf("x", "y"))} ORDER BY x.id, y.id"
+                    3 -> "SELECT x.id, x.a, x.d, x.b, x.c, COUNT(*) FROM ${table()} AS x GROUP BY x.id, x.a, x.d, x.b, x.c HAVING $c ORDER BY x.id"
+                    4 -> "SELECT x.id FROM ${table()} AS x ORDER BY $c, x.id LIMIT 5"
+                    else -> "SELECT x.id FROM ${table()} AS x WHERE $c ORDER BY x.id"
+                },
+            )
+        }
+        assertTrue(comparedRows > 10_000, "compared only $comparedRows rows")
+        assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
+        assertEquals(0, ours.openSnapshots())
+    }
+
+    @Test
+    fun randomSubqueriesMatchSqlite1() = randomSubqueries(1)
+
+    @Test
+    fun randomSubqueriesMatchSqlite2() = randomSubqueries(2)
+
+    @Test
+    fun randomSubqueriesMatchSqlite3() = randomSubqueries(3)
+
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
      * no floating point, no silent conversion on overflow, no bare columns next to an aggregate, a limit on key sizes.
@@ -544,6 +653,9 @@ class DifferentialTest {
             "SELECT COUNT(*) FROM t CROSS JOIN k ON t.b = k.v",
             "SELECT COUNT(*) FROM t, k ON t.b = k.v",
             "SELECT COUNT(*) FROM t CROSS JOIN t",
+            "INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'); SELECT (SELECT a FROM t)",
+            "SELECT (SELECT SUM(t.a) FROM k) FROM t",
+            "SELECT a AS n FROM t WHERE EXISTS (SELECT 1 FROM k WHERE n = 1)",
             "SELECT COUNT(*) FROM t JOIN k ON k.v = u.b JOIN t AS u ON u.id = t.id",
         )) {
             assertTrue(runLite(sql.substringAfterLast("; ")).let { it.error == null } || sql.contains(";"), "SQLite rejects: $sql")
