@@ -67,10 +67,13 @@ class DbFuzzTest {
             "SELECT a.id, COUNT(*) FROM entries a, entries b JOIN images c ON c.entry_id = b.id CROSS JOIN images d GROUP BY a.id",
             "SELECT id, (SELECT COUNT(*) FROM images i WHERE i.entry_id = e.id) FROM entries e WHERE EXISTS (SELECT 1 FROM images WHERE entry_id = e.id) AND e.id NOT IN (SELECT sort_order FROM images)",
             "UPDATE entries SET version = (SELECT MAX(version) FROM entries) WHERE id IN (SELECT entry_id FROM images); INSERT INTO images (entry_id, filename, original_name, created_at) SELECT id, body, 'o', 'x' FROM entries",
+            "SELECT e.id, x.n FROM entries e LEFT JOIN (SELECT entry_id AS k, COUNT(*) AS n FROM images GROUP BY entry_id) AS x ON x.k = e.id WHERE EXISTS (SELECT 1 FROM (SELECT id FROM images WHERE entry_id = e.id LIMIT 1) y) ORDER BY x.n",
+            "WITH a (k, n) AS (SELECT entry_id, COUNT(*) FROM images GROUP BY entry_id), b AS (SELECT MAX(n) AS n FROM a) SELECT p.k, (SELECT n FROM b) FROM a AS p",
+            "WITH a AS (SELECT MAX(version) AS v FROM entries) UPDATE entries SET version = (SELECT v + 1 FROM a); WITH a AS (SELECT id FROM images) DELETE FROM images WHERE id IN (SELECT id FROM a); INSERT INTO images (entry_id, filename, original_name, created_at) WITH a AS (SELECT 1 AS v) SELECT v, 'f', 'o', 'x' FROM a",
             "PRAGMA table_info(entries); DROP INDEX images_entry; CREATE UNIQUE INDEX u ON images (filename)",
         ).map { it.encodeToByteArray() }
         val tokens = listOf(
-            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "e.", ".*",
+            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "FROM (SELECT ", ") AS a", "WITH a AS (SELECT ", ", b AS (SELECT ", "FROM a ", "e.", ".*",
             "LIMIT ", "OFFSET ", "INSERT INTO ", "VALUES (", "UPDATE ", "SET ", "DELETE ", "CREATE TABLE ", "CREATE INDEX ", "DROP TABLE ",
             "PRIMARY KEY", "UNIQUE", "REFERENCES entries(id)", "ON DELETE CASCADE", "DEFAULT ", "CHECK (", "BEGIN", "COMMIT", "ROLLBACK",
             "(", ")", "((((((((", ",", ";", "'", "''", "\"", "?", "?1", "*", "/", "%", "||", "-", "--", "/*", "*/", "=", "<>", ">=",
@@ -87,7 +90,7 @@ class DbFuzzTest {
                     var copied = 0
                     try {
                         for (ps in statements) {
-                            // Every further table multiplies the work, also in a subquery, and INSERT … SELECT
+                            // Every further table multiplies the work, also in a subquery (each place that reads a query of WITH counts too), and INSERT … SELECT
                             // the rows, so mutated queries could run for hours.
                             val s = ps.parsed.statement
                             val tables = s.toString().split("TableRef(").size - 1

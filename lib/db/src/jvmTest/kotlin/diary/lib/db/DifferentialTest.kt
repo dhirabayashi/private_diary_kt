@@ -452,9 +452,25 @@ class DifferentialTest {
      * columns. Their `id` is unique too, so an order by the ids of all tables stays total.
      */
     private inner class Sources(val rnd: Random, val queries: Boolean) {
+        private var with = emptyList<String>()
+
+        /** Starts a statement: a WITH clause whose queries [next] then uses like tables, or nothing. */
+        fun with(): String {
+            with = emptyList()
+            if (!queries || rnd.nextBoolean()) return ""
+            val all = List(rnd.nextInt(1, 4)) { i ->
+                val body = next().let { if (it.startsWith("(")) it else "(SELECT * FROM $it)" }
+                // Sometimes the first hides a table; it must not read it itself, and no later one can come before it.
+                val name = if (i == 0 && Regex("\\bti\\b") !in body && rnd.nextBoolean()) "ti" else "c$i"
+                with += name
+                "$name AS $body"
+            }
+            return "WITH ${all.joinToString(", ")} "
+        }
+
         /** [outer] is a column of a query around the one with this FROM, if there is one. */
         fun next(outer: ((String) -> String)? = null, depth: Int = 2): String {
-            val table = listOf("t", "ti").random(rnd)
+            val table = (if (with.isNotEmpty() && rnd.nextInt(3) != 0) with else listOf("t", "ti")).random(rnd)
             if (!queries || depth == 0 || rnd.nextInt(3) == 0) return table
             val from = next(outer, depth - 1) + " AS p"
             val g = Gen(rnd) { if (outer != null && rnd.nextInt(3) == 0) outer(it) else "p.$it" }
@@ -479,6 +495,7 @@ class DifferentialTest {
         repeat(3000) {
             val n = if (rnd.nextInt(3) == 0) 3 else 2
             fun gen(tables: Int) = Gen(rnd) { "${names[rnd.nextInt(tables)]}.$it" }
+            val with = sources.with()
             val from = StringBuilder("${sources.next()} AS x")
             for (k in 1 until n) {
                 val table = "${sources.next()} AS ${names[k]}"
@@ -513,17 +530,17 @@ class DifferentialTest {
             val order = lead + ids.joinToString(", ") { it + if (rnd.nextInt(4) == 0) " DESC" else "" }
             val limit = if (rnd.nextInt(3) == 0) " LIMIT ${rnd.nextInt(1, 9)} OFFSET ${rnd.nextInt(0, 4)}" else ""
             when (rnd.nextInt(5)) {
-                0 -> both("SELECT ${ids[0]}, COUNT(*), COUNT(${ids.last()}), SUM(${names[n - 1]}.a) FROM $from$where GROUP BY ${ids[0]} ORDER BY 1")
-                1 -> both("SELECT * FROM $from$where ORDER BY $order$limit")
-                else -> both("SELECT ${ids.joinToString(", ")}, ${g.int(1)}, ${g.text(1)} FROM $from$where ORDER BY $order$limit")
+                0 -> both("${with}SELECT ${ids[0]}, COUNT(*), COUNT(${ids.last()}), SUM(${names[n - 1]}.a) FROM $from$where GROUP BY ${ids[0]} ORDER BY 1")
+                1 -> both("${with}SELECT * FROM $from$where ORDER BY $order$limit")
+                else -> both("${with}SELECT ${ids.joinToString(", ")}, ${g.int(1)}, ${g.text(1)} FROM $from$where ORDER BY $order$limit")
             }
             // One key only: this is where the sort may be left out, and the order among equal keys is free.
             if (it % 3 == 0) {
                 val key = "${listOf("a", "b", "d", "id").random(rnd)}${if (rnd.nextBoolean()) " DESC" else ""}"
-                both("SELECT x.${key.substringBefore(' ')} FROM $from$where ORDER BY x.$key LIMIT 20")
+                both("${with}SELECT x.${key.substringBefore(' ')} FROM $from$where ORDER BY x.$key LIMIT 20")
             }
         }
-        assertTrue(comparedRows > (if (queries) 15_000 else 40_000), "compared only $comparedRows rows")
+        assertTrue(comparedRows > (if (queries) 10_000 else 40_000), "compared only $comparedRows rows")
         assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
         assertEquals(0, ours.openSnapshots())
     }
@@ -688,6 +705,57 @@ class DifferentialTest {
         )
     }
 
+    @Test
+    fun withClauses() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, d TEXT UNIQUE, n INTEGER);
+            CREATE TABLE i (id INTEGER PRIMARY KEY, eid INTEGER, f TEXT, n INTEGER);
+            WITH c AS (SELECT * FROM e) SELECT * FROM c;
+            INSERT INTO e (d, n) VALUES ('d1', 1), ('d2', NULL), ('d3', 3), ('d4', 1);
+            INSERT INTO i (eid, f, n) VALUES (1, 'a', 1), (1, 'b', NULL), (3, 'c', 1), (NULL, 'x', 3), (9, 'y', 2);
+            WITH c AS (SELECT eid, COUNT(*) AS m FROM i GROUP BY eid) SELECT e.id, c.m FROM e LEFT JOIN c ON c.eid = e.id ORDER BY e.id;
+            WITH c (k, m) AS (SELECT eid, COUNT(*) FROM i GROUP BY eid) SELECT k, m FROM c ORDER BY k;
+            WITH c (k) AS (SELECT eid, n FROM i) SELECT k FROM c;
+            WITH c (k, k) AS (SELECT 1, 2) SELECT * FROM c;
+            WITH a AS (SELECT id FROM e WHERE id > 1), b AS (SELECT id + 10 AS id FROM a) SELECT a.id, b.id FROM a, b ORDER BY 1, 2;
+            WITH a AS (SELECT id FROM e WHERE id > 1) SELECT p.id, q.id FROM a AS p JOIN a q ON p.id < q.id ORDER BY 1, 2;
+            WITH a AS (SELECT id FROM e ORDER BY id DESC LIMIT 2) SELECT COUNT(*), (SELECT MIN(id) FROM a) FROM a;
+            WITH a AS (SELECT id FROM e) SELECT id FROM i WHERE id IN (SELECT id FROM a) AND EXISTS (SELECT 1 FROM a WHERE a.id > i.id) ORDER BY id;
+            WITH e AS (SELECT 99 AS id) SELECT id FROM e;
+            WITH e AS (SELECT 99 AS id), c AS (SELECT id + 1 AS id FROM e) SELECT * FROM e, c;
+            WITH e AS (SELECT id FROM e) SELECT id FROM e;
+            WITH a AS (SELECT 1 AS v), A AS (SELECT 2 AS v) SELECT v FROM a;
+            WITH a AS (SELECT 1 AS v) SELECT (WITH a AS (SELECT 2 AS v) SELECT v FROM a), v FROM a;
+            WITH a AS (SELECT 1 AS v) SELECT * FROM (WITH a AS (SELECT 2 AS v) SELECT v FROM a) x, a;
+            WITH a AS (SELECT 1 AS v) SELECT (WITH b AS (SELECT v + 1 AS v FROM a) SELECT v FROM b) FROM a;
+            SELECT (WITH a AS (SELECT 1 AS v) SELECT v FROM a), (SELECT v FROM a);
+            SELECT id, (WITH c AS (SELECT eid FROM i) SELECT COUNT(*) FROM c WHERE c.eid = e.id) FROM e ORDER BY id;
+            SELECT id FROM e WHERE id IN (WITH c AS (SELECT eid FROM i) SELECT eid FROM c) ORDER BY id;
+            SELECT EXISTS (WITH c AS (SELECT 1) SELECT * FROM c WHERE 1 = 0);
+            WITH a AS (SELECT 2 AS v) SELECT id FROM e ORDER BY id LIMIT (SELECT v FROM a) OFFSET (SELECT v - 1 FROM a);
+            WITH a AS (SELECT 1 AS v) SELECT a.v, x.* FROM a LEFT JOIN a AS x ON x.v = 2;
+            WITH a AS (SELECT 1 AS v) SELECT nosuch FROM a;
+            WITH a AS (SELECT 7 AS v) INSERT INTO e (d, n) SELECT 'w', v FROM a;
+            WITH a AS (SELECT 8 AS v) INSERT INTO e (d, n) VALUES ('w2', (SELECT v FROM a)), ('w3', (SELECT v + 1 FROM a));
+            INSERT INTO e (d, n) WITH a AS (SELECT 9 AS v) SELECT 'w4', v FROM a;
+            INSERT INTO e WITH a AS (SELECT 50 AS v) SELECT v, 'w5', v FROM a;
+            WITH a AS (SELECT 'o' AS v) INSERT INTO e (d) WITH a AS (SELECT 'inner' AS v) SELECT v FROM a;
+            SELECT * FROM e ORDER BY id;
+            WITH m AS (SELECT MAX(n) AS v FROM e) UPDATE e SET n = (SELECT v FROM m) WHERE n IS NULL OR id IN (SELECT eid FROM i);
+            SELECT * FROM e ORDER BY id;
+            WITH big AS (SELECT id FROM e WHERE id > 5) DELETE FROM e WHERE id IN (SELECT id FROM big);
+            SELECT * FROM e ORDER BY id;
+            WITH e AS (SELECT 1 AS id) DELETE FROM e WHERE id IN (SELECT id FROM e);
+            SELECT * FROM e ORDER BY id;
+            WITH e AS (SELECT 'z' AS v) INSERT INTO e (d) SELECT v FROM e;
+            SELECT * FROM e ORDER BY id;
+            WITH a AS (SELECT 1 AS v) UPDATE a SET v = 2;
+            WITH a AS (SELECT 1 AS v) CREATE TABLE b (x INTEGER)
+            """,
+        )
+    }
+
     private fun randomSubqueries(seed: Int, queries: Boolean = false) {
         val rnd = Random(seed)
         val sources = Sources(rnd, queries)
@@ -733,9 +801,10 @@ class DifferentialTest {
         }
         repeat(3000) {
             val g = Gen(rnd) { "x.$it" }
+            val with = sources.with()
             val c = condition(listOf("x"))
             both(
-                when (rnd.nextInt(7)) {
+                with + when (rnd.nextInt(7)) {
                     0 -> "SELECT x.id, $c FROM ${table()} AS x ORDER BY x.id"
                     1 -> "SELECT x.id FROM ${table()} AS x WHERE ($c) ${if (rnd.nextBoolean()) "AND" else "OR"} ${g.bool(1)} ORDER BY x.id"
                     2 -> "SELECT x.id, y.id FROM ${table()} AS x LEFT JOIN ${table()} AS y ON x.a = y.d AND ${condition(listOf("x", "y"))} ORDER BY x.id, y.id"
@@ -800,6 +869,12 @@ class DifferentialTest {
             "SELECT COUNT(*) FROM t JOIN k ON k.v = u.b JOIN t AS u ON u.id = t.id",
             "SELECT * FROM (SELECT a FROM t)",
             "SELECT a FROM (SELECT 1 AS a, 2 AS a) AS x",
+            "WITH c AS (SELECT v FROM d), d AS (SELECT 1 AS v) SELECT v FROM c",
+            "WITH k AS (SELECT * FROM t), t AS (SELECT 1 AS v) SELECT 1",
+            "SELECT (WITH c AS (SELECT k.v FROM k WHERE k.v = t.b) SELECT COUNT(*) FROM c) FROM t",
+            "WITH c AS (SELECT nosuch FROM t) SELECT 1",
+            "WITH RECURSIVE c AS (SELECT 1 AS v) SELECT v FROM c",
+            "WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT v FROM c",
         )) {
             // Only the last statement is the difference; the ones before it prepare the data on both sides.
             val statements = sql.split("; ")

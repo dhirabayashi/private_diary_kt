@@ -128,6 +128,16 @@ class Parser private constructor(private val sql: String) {
                 if (inner is Explain) fail("EXPLAIN cannot be nested", t)
                 Explain(inner)
             }
+            startsWith() -> {
+                val with = with()
+                when {
+                    isWord("select") -> select(with)
+                    isWord("insert") -> insert(with)
+                    isWord("update") -> update(with)
+                    isWord("delete") -> delete(with)
+                    else -> fail("expected SELECT, INSERT, UPDATE or DELETE after WITH but found $peek")
+                }
+            }
             isWord("select") -> select()
             isWord("insert") -> insert()
             isWord("update") -> update()
@@ -187,7 +197,34 @@ class Parser private constructor(private val sql: String) {
         return DerivedTable(query, alias, t.pos)
     }
 
-    private fun startsQuery() = isWord("select")
+    /** WITH is not [RESERVED], for the same reason as [JOIN_WORDS]: it is a name unless another name follows. */
+    private fun startsWith(): Boolean {
+        if (!isWord("with")) return false
+        val next = tokens[p + 1]
+        return next.kind == TokenKind.QUOTED || (next.kind == TokenKind.WORD && next.text.lowercase() !in RESERVED)
+    }
+
+    private fun startsQuery() = isWord("select") || startsWith()
+
+    /** The queries of a WITH clause; none if there is none. */
+    private fun with(): List<Cte> {
+        if (!startsWith()) return emptyList()
+        p++
+        val next = tokens[p + 1]
+        if (isWord("recursive") && (next.kind == TokenKind.QUOTED || (next.kind == TokenKind.WORD && next.text.lowercase() !in RESERVED))) {
+            fail("WITH RECURSIVE is not supported")
+        }
+        return commaList {
+            val t = peek
+            val name = identifier("name of a query")
+            val columns = if (accept("(")) commaList { identifier("column name") }.also { expect(")") } else null
+            expect("as")
+            if (isWord("materialized") || isWord("not")) fail("[NOT] MATERIALIZED is not supported")
+            expect("(")
+            if (!startsQuery()) fail("only a SELECT can be in WITH")
+            Cte(name, columns, subquery(), t.pos)
+        }
+    }
 
     /** The next join of a FROM clause, or null at its end. */
     private fun join(): Join? {
@@ -211,7 +248,7 @@ class Parser private constructor(private val sql: String) {
 
     private fun noCondition(): Expr? = if (isWord("on") || isWord("using")) fail("a cross join takes no condition; use JOIN") else null
 
-    private fun select(): Select {
+    private fun select(with: List<Cte> = with()): Select {
         expect("select")
         val distinct = accept("distinct")
         if (!distinct) accept("all")
@@ -242,7 +279,7 @@ class Parser private constructor(private val sql: String) {
             if (accept("offset")) offset = expr()
         }
         if (isWord("union") || isWord("intersect") || isWord("except")) fail("compound queries are not supported yet")
-        return Select(items, from, where, order, limit, offset, distinct, groupBy, having, joins = joins)
+        return Select(items, from, where, order, limit, offset, distinct, groupBy, having, joins, with)
     }
 
     private var nesting = 0
@@ -274,11 +311,13 @@ class Parser private constructor(private val sql: String) {
 
     private fun returning(): List<SelectItem>? = if (accept("returning")) commaList { selectItem() } else null
 
-    private fun insert(): Insert {
+    private fun insert(with: List<Cte> = emptyList()): Insert {
         expect("insert")
         if (accept("or")) fail("INSERT OR … is not supported")
         expect("into")
-        val table = tableRef()
+        val at = peek
+        val name = identifier("table name")
+        val table = TableRef(name, if (startsWith()) null else tableAlias(), at.pos)
         val columns = if (accept("(")) commaList { identifier("column name") }.also { expect(")") } else null
         val query = if (startsQuery()) select() else null
         val rows: List<List<Expr>> = when {
@@ -293,10 +332,10 @@ class Parser private constructor(private val sql: String) {
             else -> fail("expected VALUES or SELECT but found $peek")
         }
         if (isWord("on")) fail("UPSERT is not supported")
-        return Insert(table, columns, rows, returning(), query)
+        return Insert(table, columns, rows, returning(), query, with)
     }
 
-    private fun update(): Update {
+    private fun update(with: List<Cte> = emptyList()): Update {
         expect("update")
         if (accept("or")) fail("UPDATE OR … is not supported")
         val table = tableRef()
@@ -309,15 +348,15 @@ class Parser private constructor(private val sql: String) {
         }
         if (isWord("from")) fail("UPDATE … FROM is not supported")
         val where = if (accept("where")) expr() else null
-        return Update(table, assignments, where, returning())
+        return Update(table, assignments, where, returning(), with)
     }
 
-    private fun delete(): Delete {
+    private fun delete(with: List<Cte> = emptyList()): Delete {
         expect("delete")
         expect("from")
         val table = tableRef()
         val where = if (accept("where")) expr() else null
-        return Delete(table, where, returning())
+        return Delete(table, where, returning(), with)
     }
 
     private fun ifNotExists(): Boolean {

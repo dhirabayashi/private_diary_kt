@@ -87,6 +87,9 @@ enum class JoinKind { INNER, LEFT, CROSS }
 /** One more table for FROM, joined to everything before it. [on] is null exactly for CROSS (and a comma). */
 data class Join(val kind: JoinKind, val table: FromItem, val on: Expr?)
 
+/** `name (column, …) AS (SELECT …)` of WITH: a query that the statement reads by [name], like a table. */
+data class Cte(val name: String, val columns: List<String>?, val select: Select, val pos: Int = -1)
+
 data class Select(
     val items: List<SelectItem>,
     val from: FromItem?,
@@ -98,6 +101,7 @@ data class Select(
     val groupBy: List<Expr> = emptyList(),
     val having: Expr? = null,
     val joins: List<Join> = emptyList(),
+    val with: List<Cte> = emptyList(),
 ) : Statement()
 
 data class Insert(
@@ -108,6 +112,7 @@ data class Insert(
     val returning: List<SelectItem>? = null,
     /** `INSERT … SELECT`, in place of [rows]. */
     val query: Select? = null,
+    val with: List<Cte> = emptyList(),
 ) : Statement()
 
 data class Assignment(val column: String, val value: Expr, val pos: Int = -1)
@@ -117,12 +122,14 @@ data class Update(
     val assignments: List<Assignment>,
     val where: Expr? = null,
     val returning: List<SelectItem>? = null,
+    val with: List<Cte> = emptyList(),
 ) : Statement()
 
 data class Delete(
     val table: TableRef,
     val where: Expr? = null,
     val returning: List<SelectItem>? = null,
+    val with: List<Cte> = emptyList(),
 ) : Statement()
 
 // --- DDL ---

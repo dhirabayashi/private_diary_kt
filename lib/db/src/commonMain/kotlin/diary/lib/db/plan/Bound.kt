@@ -142,10 +142,14 @@ class StoredTable(val table: Table) : Source() {
 /**
  * The rows of a query in place of a table. [captures] are what it uses of the query around the one
  * whose FROM it is in (never the tables beside it), as in [BSubquery]. Without them the rows are the
- * same for the whole statement.
+ * same for the whole statement. A query of WITH ([cte] is its name) has none, and one instance for
+ * all the places that read it.
  */
-class QueryResult(val query: BoundSelect, val captures: List<BExpr>) : Source() {
-    override val columns = query.outputs.map { SourceColumn(it.name, it.expr.type) }
+class QueryResult(val query: BoundSelect, val captures: List<BExpr>, val cte: String? = null, names: List<String>? = null) : Source() {
+    override val columns = query.outputs.mapIndexed { i, o -> SourceColumn(names?.get(i) ?: o.name, o.expr.type) }
+
+    /** In how many places of the statement it is read. */
+    var readers = 0
 }
 
 /** A table of FROM. Its columns start at [offset] in the row; [label] is its name in the query. */

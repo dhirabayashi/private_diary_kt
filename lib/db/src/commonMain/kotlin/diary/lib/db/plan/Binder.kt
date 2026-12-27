@@ -27,6 +27,7 @@ import diary.lib.db.sql.SelectItem
 import diary.lib.db.sql.SqlFormatter
 import diary.lib.db.sql.Subquery
 import diary.lib.db.sql.TableRef
+import diary.lib.db.sql.Cte
 import diary.lib.db.sql.DerivedTable
 import diary.lib.db.sql.FromItem
 import diary.lib.db.sql.Unary
@@ -102,7 +103,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val out = ArrayList<BoundTable>()
         fun add(item: FromItem, leftJoin: Boolean, on: Expr?) {
             val t = source(item, parent, captures)
-            val label = item.alias ?: (t as StoredTable).table.name
+            val label = item.alias ?: (t as? StoredTable)?.table?.name ?: (t as QueryResult).cte!!
             if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
             val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
             out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain, parent, captures, aliases(s)), "ON"))
@@ -112,19 +113,60 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         return out
     }
 
+    /** The queries of one WITH by name; null for those that are not bound yet. */
+    private class Ctes(val byName: LinkedHashMap<String, QueryResult?>)
+
+    /**
+     * The WITH clauses around what is being bound, innermost last. Not in [Scope], as LIMIT and VALUES
+     * have none and can still read them in a subquery.
+     */
+    private val ctes = ArrayList<Ctes>()
+
+    /** Binds the queries of [with], then [body], which can read them. */
+    private fun <T> withCtes(with: List<Cte>, parent: Scope?, body: () -> T): T {
+        if (with.isEmpty()) return body()
+        val level = Ctes(LinkedHashMap())
+        for (w in with) {
+            if (norm(w.name) in level.byName) fail("WITH defines ${w.name} more than once")
+            level.byName[norm(w.name)] = null
+        }
+        ctes += level
+        for (w in with) {
+            val outer = ArrayList<BExpr>()
+            val query = bindSelect(w.select, parent?.let { Scope(emptyList(), it, ArrayList()) }, outer, emptyList())
+            if (outer.isNotEmpty()) {
+                val c = outer[0] as BCapture
+                fail("${w.name} in WITH uses ${c.table}.${c.name} of the query around it; put the query in FROM instead")
+            }
+            val names = w.columns
+            if (names != null && names.size != query.outputs.size) fail("${w.name} has ${names.size} column names for ${query.outputs.size} columns")
+            level.byName[norm(w.name)] = QueryResult(query, emptyList(), w.name, names)
+        }
+        return body().also { ctes.removeAt(ctes.size - 1) }
+    }
+
+    /** The query of WITH that [name] stands for, or null if it is not one: the innermost WITH decides. */
+    private fun cte(name: String): QueryResult? {
+        val level = ctes.lastOrNull { norm(name) in it.byName } ?: return null
+        return level.byName[norm(name)] ?: fail("$name is read in WITH before it is complete: a query can only read the ones before it")
+    }
+
     private fun source(item: FromItem, parent: Scope?, captures: MutableList<BExpr>): Source = when (item) {
-        is TableRef -> StoredTable(table(item))
+        is TableRef -> cte(item.name)?.also { it.readers++ } ?: StoredTable(table(item))
         is DerivedTable -> {
             // The scope in between has no tables: the query sees what is around this one, not the tables beside it.
             val own = ArrayList<BExpr>()
-            QueryResult(bindSelect(item.select, parent?.let { Scope(emptyList(), it, captures) }, own, emptyList()), own)
+            QueryResult(bindSelect(item.select, parent?.let { Scope(emptyList(), it, captures) }, own, emptyList()), own).also { it.readers++ }
         }
     }
 
     fun bindSelect(s: Select): BoundSelect = bindSelect(s, null, ArrayList(), emptyList())
 
     /** [expected] are the types that placeholders among the outputs get. */
-    private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
+    private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect =
+        withCtes(s.with, parent) { bindBody(s, parent, captures, expected) }
+
+    private fun bindBody(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
         val tables = tables(s, parent, captures)
         val noTables = tables.isEmpty() && parent == null
         val outputs = outputs(s.items, if (noTables) null else Scope(tables, parent, captures), Flags(aggregate = true), expected)
@@ -222,7 +264,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         return b
     }
 
-    fun bindInsert(s: Insert): BoundInsert {
+    fun bindInsert(s: Insert): BoundInsert = withCtes(s.with, null) { insert(s) }
+
+    private fun insert(s: Insert): BoundInsert {
         val table = writableTable(s.table)
         val targets: List<Int> = s.columns?.map { name ->
             table.column(name)?.position ?: fail("table ${table.name} has no column named $name")
@@ -251,7 +295,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         return BoundInsert(table, all, query, targets, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
-    fun bindUpdate(s: Update): BoundUpdate {
+    fun bindUpdate(s: Update): BoundUpdate = withCtes(s.with, null) { update(s) }
+
+    private fun update(s: Update): BoundUpdate {
         val table = writableTable(s.table)
         val scope = Scope(table, s.table.alias)
         val assignments = LinkedHashMap<Int, BExpr>()
@@ -266,7 +312,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         return BoundUpdate(table, assignments, filter, s.returning?.let { outputs(it, scope, Flags(subqueries = false)) })
     }
 
-    fun bindDelete(s: Delete): BoundDelete {
+    fun bindDelete(s: Delete): BoundDelete = withCtes(s.with, null) { delete(s) }
+
+    private fun delete(s: Delete): BoundDelete {
         val table = writableTable(s.table)
         val scope = Scope(table, s.table.alias)
         val filter = s.where?.let { condition(it, scope, "WHERE") }

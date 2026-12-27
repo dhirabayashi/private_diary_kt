@@ -127,7 +127,7 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     private fun reader(src: TreeSource, s: Step, first: Boolean, ev: Eval, catalog: Catalog): (Row) -> Sequence<Row> =
         when (val source = s.table.source) {
             is StoredTable -> { outer -> scan(src, s.access!!, ev, catalog, outer).map { it.second } }
-            is QueryResult -> ev.rowsOf(source, again = !first).let { rows -> { rows() } }
+            is QueryResult -> ev.rowsOf(source, again = !first || source.readers > 1).let { rows -> { rows() } }
         }
 
     /** [outer] joined with the rows of [s] that go with it. */

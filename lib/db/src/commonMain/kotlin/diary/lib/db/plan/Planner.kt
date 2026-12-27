@@ -254,14 +254,20 @@ class Explainer private constructor() {
         fun explain(s: BoundStatement): List<String> = Explainer().run { statement(s) + subqueries() }
     }
 
-    private class Part(val query: BoundSelect, val once: Boolean)
+    private class Part(val query: BoundSelect, val once: Boolean, val name: String)
 
     private val subqueries = ArrayList<Part>()
 
-    private fun number(query: BoundSelect, captures: List<BExpr>): String {
-        var at = subqueries.indexOfFirst { it.query === query }
-        if (at < 0) { at = subqueries.size; subqueries += Part(query, captures.isEmpty()) }
-        return "(SUBQUERY ${at + 1})"
+    private fun number(query: BoundSelect, captures: List<BExpr>, cte: String? = null): String {
+        val known = subqueries.firstOrNull { it.query === query }
+        if (known != null) return "(${known.name})"
+        // Different WITH clauses can use a name again.
+        val name = if (cte == null) "SUBQUERY ${subqueries.count { it.name.startsWith("SUBQUERY ") } + 1}" else {
+            val plain = "CTE ${SqlFormatter.quoteIdentifier(cte)}"
+            generateSequence(1) { it + 1 }.map { if (it == 1) plain else "$plain #$it" }.first { n -> subqueries.none { it.name == n } }
+        }
+        subqueries += Part(query, captures.isEmpty(), name)
+        return "($name)"
     }
 
     private fun number(e: BSubquery) = number(e.query, e.captures)
@@ -272,7 +278,7 @@ class Explainer private constructor() {
         var i = 0
         while (i < subqueries.size) {
             val s = subqueries[i++]
-            out += "SUBQUERY $i (${if (s.once) "ONCE" else "PER ROW"})"
+            out += "${s.name} (${if (s.once) "ONCE" else "PER ROW"})"
             out += select(s.query.plan).map { "  $it" }
         }
         return out
@@ -345,7 +351,8 @@ class Explainer private constructor() {
 
     private fun read(s: Step): String = when (val source = s.table.source) {
         is StoredTable -> access(s.access!!, s.table.label)
-        is QueryResult -> "SCAN ${number(source.query, source.captures)} AS ${SqlFormatter.quoteIdentifier(s.table.label)}"
+        is QueryResult -> "SCAN ${number(source.query, source.captures, source.cte)}" +
+            if (s.table.label == source.cte) "" else " AS ${SqlFormatter.quoteIdentifier(s.table.label)}"
     }
 
     private fun select(p: QueryPlan): List<String> {

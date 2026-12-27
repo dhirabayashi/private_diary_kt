@@ -778,4 +778,95 @@ class SqlTest {
             rows("SELECT x, (SELECT SUM(q.y) FROM a AS b JOIN (SELECT a.x AS y) q ON TRUE) FROM a ORDER BY x"),
         )
     }
+
+    @Test
+    fun withErrors() {
+        diarySchema()
+        for ((sql, part) in listOf(
+            "WITH a AS (SELECT id FROM a) SELECT 1" to "a is read in WITH before it is complete",
+            "WITH entries AS (SELECT id FROM entries) SELECT 1" to "entries is read in WITH before it is complete",
+            "WITH a AS (SELECT id FROM images), images AS (SELECT 1 AS id) SELECT 1" to "images is read in WITH before it is complete",
+            "WITH a AS (SELECT 1), A AS (SELECT 2) SELECT 1" to "defines A more than once",
+            "WITH a (x) AS (SELECT 1, 2) SELECT 1" to "a has 1 column names for 2 columns",
+            "WITH a (x, x) AS (SELECT 1, 2) SELECT x FROM a" to "ambiguous column name: x",
+            "SELECT (WITH a AS (SELECT version AS v) SELECT v FROM a) FROM entries" to "a in WITH uses entries.version of the query around it",
+            "SELECT 1 FROM (WITH a AS (SELECT 1 AS v) SELECT v FROM a) x, a" to "no such table: a",
+            "WITH a AS (SELECT 1 AS id) UPDATE a SET id = 2" to "no such table: a",
+            "WITH a AS (SELECT 1 AS id) SELECT entries.id FROM a" to "no such column: entries.id",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { c.execute(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        for ((sql, part) in listOf(
+            "WITH RECURSIVE a AS (SELECT 1) SELECT 1" to "WITH RECURSIVE is not supported",
+            "WITH a AS NOT MATERIALIZED (SELECT 1) SELECT 1" to "MATERIALIZED is not supported",
+            "WITH a AS (DELETE FROM entries) SELECT 1" to "only a SELECT",
+            "WITH a AS (SELECT 1) DROP TABLE entries" to "after WITH",
+        )) {
+            val e = assertFailsWith<SqlSyntaxException>(sql) { c.execute(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+    }
+
+    /** WITH is not reserved: the catalog stores such names without quotes. */
+    @Test
+    fun withIsStillAName() {
+        c.executeScript("CREATE TABLE with (id INTEGER PRIMARY KEY, with INTEGER, recursive INTEGER); INSERT INTO with (with, recursive) VALUES (4, 5)")
+        val sql = (c.queryList("SELECT sql FROM db_schema WHERE name = 'with'")[0][0] as SqlValue.Text).value
+        assertFalse('"' in sql, sql)
+        c.execute("ALTER TABLE with ADD COLUMN x INTEGER DEFAULT 2")
+        assertEquals(listOf(listOf(4L, 5L, 5L, true)), rows("SELECT with, (with + 1), (with) + 1, 4 IN (with, 9) FROM with"))
+        assertEquals(listOf(listOf(4L)), rows("WITH with AS (SELECT with FROM (SELECT 4 AS with) x) SELECT with FROM with"))
+        assertEquals(listOf(listOf(1L)), rows("WITH recursive AS (SELECT 1 AS v) SELECT v FROM recursive"))
+    }
+
+    /** One that is read twice is computed once, whoever reads it; one that is not read, never. */
+    @Test
+    fun queriesOfWithAreComputedOnce() {
+        diarySchema()
+        addEntry("2026-01-01", "a")
+        fun plan(sql: String) = c.queryList("EXPLAIN $sql").map { (it[0] as SqlValue.Text).value }
+        assertEquals(
+            listOf(
+                "PROJECT a.v, x.v, (SUBQUERY 1)",
+                "  NESTED LOOP",
+                "    SCAN (CTE a)",
+                "    SCAN (CTE a) AS x",
+                "SUBQUERY 1 (ONCE)",
+                "  PROJECT v",
+                "    SCAN (CTE a #2)",
+                "CTE a (ONCE)",
+                "  PROJECT id",
+                "    SCAN entries",
+                "CTE a #2 (ONCE)",
+                "  PROJECT 2",
+                "    ONE ROW",
+            ),
+            plan("WITH a AS (SELECT id AS v FROM entries) SELECT a.v, x.v, (WITH a AS (SELECT 2 AS v) SELECT v FROM a) FROM a, a AS x"),
+        )
+        val fails = "SELECT 9223372036854775807 + id AS v FROM entries"
+        assertEquals(listOf(listOf(1L)), rows("WITH a AS ($fails) SELECT 1"))
+        assertFailsWith<SqlExecutionException> { rows("WITH a AS ($fails) SELECT v FROM a") }
+        // 2^30 rows if every reader ran the query again; the binder must not repeat its work either.
+        val chain = (1..30).joinToString(", ") { "c$it AS (SELECT p.v + q.v AS v FROM c${it - 1} p JOIN c${it - 1} q ON TRUE)" }
+        assertEquals(listOf(listOf(1L shl 30)), rows("WITH c0 AS (SELECT 1 AS v), $chain SELECT v FROM c30"))
+        assertEquals(0, db.openSnapshots())
+    }
+
+    @Test
+    fun withInPreparedStatementsAndWrites() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, p INTEGER); INSERT INTO a VALUES (1, 1), (2, 2), (3, 3)")
+        val ps = c.prepare("WITH s AS (SELECT SUM(p) AS v FROM a WHERE x > ?) SELECT s.v, t.v FROM s, s AS t")
+        fun run() = ps.bindAll(1).query().use { r -> r.toList().single().map { plain(it) } }
+        assertEquals(listOf<Any?>(5L, 5L), run())
+        // Every row gets the value from the start of the statement.
+        c.execute("WITH s AS (SELECT SUM(p) AS v FROM a) UPDATE a SET p = p + (SELECT v FROM s)")
+        assertEquals(listOf(7L, 8L, 9L), rows("SELECT p FROM a ORDER BY x").map { it[0] })
+        assertEquals(listOf<Any?>(17L, 17L), run())
+        assertEquals(3, c.execute("WITH s AS (SELECT * FROM a) INSERT INTO a (p) SELECT p FROM s").rowsAffected)
+        assertEquals(listOf(listOf(7L, 4L)), rows("WITH s AS (SELECT MIN(x) + 3 AS v FROM a) INSERT INTO a (p) SELECT v FROM s RETURNING x, p"))
+        assertEquals(6, c.execute("WITH s AS (SELECT MAX(x) AS v FROM a) DELETE FROM a WHERE x < (SELECT v FROM s)").rowsAffected)
+        assertEquals(listOf(listOf(7L)), rows("SELECT x FROM a"))
+        assertEquals(0, db.openSnapshots())
+    }
 }

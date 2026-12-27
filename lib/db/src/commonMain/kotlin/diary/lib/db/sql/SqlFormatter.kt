@@ -45,7 +45,11 @@ object SqlFormatter {
     }
 
     fun select(s: Select): String {
-        val sb = StringBuilder("SELECT ")
+        val sb = StringBuilder()
+        if (s.with.isNotEmpty()) s.with.joinTo(sb, ", ", "WITH ", " ") { w ->
+            quoteIdentifier(w.name) + (w.columns?.joinToString(", ", " (", ")") { quoteIdentifier(it) } ?: "") + " AS (${select(w.select)})"
+        }
+        sb.append("SELECT ")
         if (s.distinct) sb.append("DISTINCT ")
         s.items.joinTo(sb, ", ") { item ->
             when (item) {
