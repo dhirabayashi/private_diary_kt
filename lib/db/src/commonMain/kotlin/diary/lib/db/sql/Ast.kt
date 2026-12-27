@@ -72,16 +72,24 @@ sealed class SelectItem {
 
 data class OrderItem(val expr: Expr, val descending: Boolean)
 
-data class TableRef(val name: String, val alias: String?, val pos: Int = -1)
+/** What FROM and a join read. */
+sealed class FromItem {
+    abstract val alias: String?
+}
+
+data class TableRef(val name: String, override val alias: String?, val pos: Int = -1) : FromItem()
+
+/** `(SELECT …) AS alias` in place of a table. */
+data class DerivedTable(val select: Select, override val alias: String, val pos: Int = -1) : FromItem()
 
 enum class JoinKind { INNER, LEFT, CROSS }
 
 /** One more table for FROM, joined to everything before it. [on] is null exactly for CROSS (and a comma). */
-data class Join(val kind: JoinKind, val table: TableRef, val on: Expr?)
+data class Join(val kind: JoinKind, val table: FromItem, val on: Expr?)
 
 data class Select(
     val items: List<SelectItem>,
-    val from: TableRef?,
+    val from: FromItem?,
     val where: Expr? = null,
     val orderBy: List<OrderItem> = emptyList(),
     val limit: Expr? = null,

@@ -41,9 +41,9 @@ class Access(
  * One level of the nested loops: for each row so far, the rows of [access], whose conditions may use
  * the columns of the tables before it. A [leftJoin] looks for partners with [on] and, if there are
  * none, goes on with NULLs in their place; [filters] are checked after that. All of [on] and of
- * [filters] must be true.
+ * [filters] must be true. [access] is null for the result of a query, which is always read whole.
  */
-class Step(val table: BoundTable, val access: Access, val on: List<BExpr>, val filters: List<BExpr>) {
+class Step(val table: BoundTable, val access: Access?, val on: List<BExpr>, val filters: List<BExpr>) {
     val leftJoin get() = table.leftJoin
 }
 
@@ -111,8 +111,11 @@ object Planner {
         val steps = s.tables.mapIndexed { i, t ->
             val filters = subqueriesLast(byTable[i].orEmpty())
             val on = if (t.leftJoin) subqueriesLast(conjuncts(t.on)) else emptyList()
-            val conditions = conditions(if (t.leftJoin) on else filters, t.offset, t.end)
-            val (access, inOrder) = chooseAccess(t.table, conditions, if (i == 0) orderBy else emptyList(), hasLimit && i == 0)
+            val order = if (i == 0) orderBy else emptyList()
+            val (access, inOrder) = when (val source = t.source) {
+                is StoredTable -> chooseAccess(source.table, conditions(if (t.leftJoin) on else filters, t.offset, t.end), order, hasLimit && i == 0)
+                is QueryResult -> null to order.isEmpty()
+            }
             if (i == 0) sorted = inOrder
             Step(t, access, on, filters)
         }
@@ -244,20 +247,24 @@ object Planner {
 
 /**
  * EXPLAIN output: the physical plan as indented lines, outermost first. Expressions call subqueries
- * by number; their plans follow.
+ * by number, and so does FROM; their plans follow.
  */
 class Explainer private constructor() {
     companion object {
         fun explain(s: BoundStatement): List<String> = Explainer().run { statement(s) + subqueries() }
     }
 
-    private val subqueries = ArrayList<BSubquery>()
+    private class Part(val query: BoundSelect, val once: Boolean)
 
-    private fun number(e: BSubquery): String {
-        var at = subqueries.indexOfFirst { it.query === e.query }
-        if (at < 0) { at = subqueries.size; subqueries += e }
+    private val subqueries = ArrayList<Part>()
+
+    private fun number(query: BoundSelect, captures: List<BExpr>): String {
+        var at = subqueries.indexOfFirst { it.query === query }
+        if (at < 0) { at = subqueries.size; subqueries += Part(query, captures.isEmpty()) }
         return "(SUBQUERY ${at + 1})"
     }
+
+    private fun number(e: BSubquery) = number(e.query, e.captures)
 
     /** The plans of the subqueries met so far, and of those in them. */
     private fun subqueries(): List<String> {
@@ -265,7 +272,7 @@ class Explainer private constructor() {
         var i = 0
         while (i < subqueries.size) {
             val s = subqueries[i++]
-            out += "SUBQUERY $i (${if (s.captures.isEmpty()) "ONCE" else "PER ROW"})"
+            out += "SUBQUERY $i (${if (s.once) "ONCE" else "PER ROW"})"
             out += select(s.query.plan).map { "  $it" }
         }
         return out
@@ -336,6 +343,11 @@ class Explainer private constructor() {
         return sb.toString()
     }
 
+    private fun read(s: Step): String = when (val source = s.table.source) {
+        is StoredTable -> access(s.access!!, s.table.label)
+        is QueryResult -> "SCAN ${number(source.query, source.captures)} AS ${SqlFormatter.quoteIdentifier(s.table.label)}"
+    }
+
     private fun select(p: QueryPlan): List<String> {
         val lines = ArrayList<String>()
         lines += "PROJECT " + p.outputs.joinToString(", ") { expr(it.expr) }
@@ -356,7 +368,7 @@ class Explainer private constructor() {
         if (filters.isNotEmpty()) lines += "FILTER " + all(filters)
         lines += when (p.steps.size) {
             0 -> "ONE ROW"
-            1 -> access(p.steps[0].access, p.steps[0].table.label)
+            1 -> read(p.steps[0])
             else -> "NESTED LOOP"
         }
         val out = lines.mapIndexed { i, s -> "  ".repeat(i) + s }
@@ -364,7 +376,7 @@ class Explainer private constructor() {
     }
 
     /** A table of a join, on one line: the tables are side by side, outermost first. */
-    private fun step(s: Step): String = (if (s.leftJoin) "LEFT " else "") + access(s.access, s.table.label) +
+    private fun step(s: Step): String = (if (s.leftJoin) "LEFT " else "") + read(s) +
         (if (s.on.isEmpty()) "" else " ON " + all(s.on)) + (if (s.filters.isEmpty()) "" else " FILTER " + all(s.filters))
 
     private fun all(parts: List<BExpr>): String = parts.singleOrNull()?.let { expr(it) } ?: parts.joinToString(" AND ") { sub(it) }

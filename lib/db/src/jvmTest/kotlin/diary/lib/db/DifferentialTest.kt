@@ -49,7 +49,7 @@ class DifferentialTest {
 
     private fun runOurs(sql: String): Outcome = try {
         val p = oc.prepare(sql)
-        Outcome(if (sql.trimStart().startsWith("SELECT", ignoreCase = true)) p.query().toList().map { r -> r.map { norm(it) } } else { p.execute(); emptyList() }, null)
+        Outcome(if (p.returnsRows) p.query().toList().map { r -> r.map { norm(it) } } else { p.execute(); emptyList() }, null)
     } catch (e: DbException) {
         Outcome(null, e.message)
     }
@@ -447,17 +447,41 @@ class DifferentialTest {
         }
     }
 
+    /**
+     * What to read in FROM: the tables of [joinTables] or, with [queries], also queries with the same
+     * columns. Their `id` is unique too, so an order by the ids of all tables stays total.
+     */
+    private inner class Sources(val rnd: Random, val queries: Boolean) {
+        /** [outer] is a column of a query around the one with this FROM, if there is one. */
+        fun next(outer: ((String) -> String)? = null, depth: Int = 2): String {
+            val table = listOf("t", "ti").random(rnd)
+            if (!queries || depth == 0 || rnd.nextInt(3) == 0) return table
+            val from = next(outer, depth - 1) + " AS p"
+            val g = Gen(rnd) { if (outer != null && rnd.nextInt(3) == 0) outer(it) else "p.$it" }
+            val where = if (rnd.nextInt(3) == 0) "" else " WHERE ${g.bool(1)}"
+            return when (rnd.nextInt(6)) {
+                0 -> "(SELECT * FROM $from$where)"
+                1 -> "(SELECT id, a, b, c, d FROM $from$where ORDER BY id${if (rnd.nextBoolean()) " DESC" else ""} LIMIT ${rnd.nextInt(1, 9)} OFFSET ${rnd.nextInt(0, 3)})"
+                2 -> "(SELECT d AS id, COUNT(*) AS a, MAX(b) AS b, MIN(c) AS c, SUM(a) AS d FROM $from$where GROUP BY d)"
+                3 -> "(SELECT DISTINCT d, c, b, a, id FROM $from$where)"
+                4 -> "(SELECT p.id, q.a, p.b, q.c, ${g.int(1)} AS d FROM $from LEFT JOIN ${next(outer, depth - 1)} AS q ON q.id = p.a$where)"
+                else -> "(SELECT id, ${g.int(1)} AS a, ${g.text(1)} AS b, ${g.bool(1)} AS c, d FROM $from$where)"
+            }
+        }
+    }
+
     /** Joins of two or three tables, with and without indexes, ordered by every table's id (so the order is total). */
-    private fun randomJoins(seed: Int) {
+    private fun randomJoins(seed: Int, queries: Boolean = false) {
         val rnd = Random(seed)
+        val sources = Sources(rnd, queries)
         joinTables(rnd)
         val names = listOf("x", "y", "z")
         repeat(3000) {
             val n = if (rnd.nextInt(3) == 0) 3 else 2
             fun gen(tables: Int) = Gen(rnd) { "${names[rnd.nextInt(tables)]}.$it" }
-            val from = StringBuilder("${listOf("t", "ti").random(rnd)} AS x")
+            val from = StringBuilder("${sources.next()} AS x")
             for (k in 1 until n) {
-                val table = "${listOf("t", "ti").random(rnd)} AS ${names[k]}"
+                val table = "${sources.next()} AS ${names[k]}"
                 val before = names[rnd.nextInt(k)]
                 val g = gen(k + 1)
                 val keys = listOf("id", "a", "d")
@@ -499,7 +523,7 @@ class DifferentialTest {
                 both("SELECT x.${key.substringBefore(' ')} FROM $from$where ORDER BY x.$key LIMIT 20")
             }
         }
-        assertTrue(comparedRows > 40_000, "compared only $comparedRows rows")
+        assertTrue(comparedRows > (if (queries) 15_000 else 40_000), "compared only $comparedRows rows")
         assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
         assertEquals(0, ours.openSnapshots())
     }
@@ -512,6 +536,63 @@ class DifferentialTest {
 
     @Test
     fun randomJoinsMatchSqlite3() = randomJoins(3)
+
+    @Test
+    fun randomJoinsOfQueriesMatchSqlite1() = randomJoins(4, queries = true)
+
+    @Test
+    fun randomJoinsOfQueriesMatchSqlite2() = randomJoins(5, queries = true)
+
+    @Test
+    fun queriesInFrom() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, d TEXT UNIQUE, n INTEGER);
+            CREATE TABLE i (id INTEGER PRIMARY KEY, eid INTEGER, f TEXT, n INTEGER);
+            SELECT * FROM (SELECT * FROM e) AS x;
+            SELECT COUNT(*), MAX(x.id) FROM (SELECT * FROM e) AS x;
+            INSERT INTO e (d, n) VALUES ('d1', 1), ('d2', NULL), ('d3', 3), ('d4', 1);
+            INSERT INTO i (eid, f, n) VALUES (1, 'a', 1), (1, 'b', NULL), (3, 'c', 1), (NULL, 'x', 3), (9, 'y', 2);
+            SELECT * FROM (SELECT * FROM e) AS x ORDER BY id;
+            SELECT x.n, m FROM (SELECT n, COUNT(*) AS m FROM e GROUP BY n) AS x ORDER BY m DESC, x.n;
+            SELECT COUNT(*) FROM (SELECT DISTINCT n FROM e) AS x;
+            SELECT COUNT(*) FROM (SELECT id FROM e WHERE id > 2) AS x;
+            SELECT MIN(id), COUNT(*) FROM (SELECT id FROM e ORDER BY id LIMIT 2 OFFSET 1) x;
+            SELECT MAX(id) FROM (SELECT id FROM e WHERE id < 3) x;
+            SELECT id FROM (SELECT id FROM e ORDER BY id DESC LIMIT 2) x ORDER BY id;
+            SELECT id FROM (SELECT id FROM e) x WHERE id > 1 ORDER BY id LIMIT 2;
+            SELECT e.id, m FROM e JOIN (SELECT eid, COUNT(*) AS m FROM i GROUP BY eid) AS x ON x.eid = e.id ORDER BY e.id;
+            SELECT e.id, m, x.eid IS NULL FROM e LEFT JOIN (SELECT eid, COUNT(*) AS m FROM i GROUP BY eid) AS x ON x.eid = e.id ORDER BY e.id;
+            SELECT e.id FROM e LEFT JOIN (SELECT eid FROM i) AS x ON x.eid = e.id WHERE x.eid IS NULL ORDER BY e.id;
+            SELECT x.id, y.id FROM (SELECT id, n FROM e) x, (SELECT id, n FROM i) y WHERE x.n = y.n ORDER BY 1, 2;
+            SELECT x.*, i.f FROM (SELECT id FROM e) x CROSS JOIN i ORDER BY 1, 2;
+            SELECT i.f, x.* FROM (SELECT n, id FROM e) x JOIN i ON i.id = x.id ORDER BY x.id;
+            SELECT * FROM (SELECT * FROM (SELECT id + 1 AS k FROM e) y WHERE k > 2) x ORDER BY k;
+            SELECT id, (SELECT SUM(k) FROM (SELECT i.n AS k FROM i WHERE i.eid = e.id) AS x) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM i JOIN (SELECT id AS k FROM i WHERE i.id > e.id) AS x ON x.k > i.id) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM i JOIN (SELECT MIN(id) AS k FROM i) AS x ON i.id >= x.k AND i.id >= e.id) FROM e ORDER BY id;
+            SELECT id FROM e WHERE EXISTS (SELECT 1 FROM (SELECT eid FROM i WHERE n = 1) x WHERE x.eid = e.id) ORDER BY id;
+            SELECT id FROM e WHERE id IN (SELECT k FROM (SELECT eid AS k, COUNT(*) AS m FROM i GROUP BY eid) x WHERE m > 1);
+            SELECT id, (SELECT k FROM (SELECT (SELECT e.n + 1) AS k) x) FROM e ORDER BY id;
+            SELECT v, v IS NULL, COALESCE(v, 'none') FROM (SELECT NULL AS v) x;
+            SELECT v + 1 FROM (SELECT NULL AS v) x;
+            SELECT * FROM (SELECT 1 AS a, 2 AS a) x;
+            SELECT x.a + x.b FROM (SELECT 1 AS a, 2 AS b) AS x;
+            SELECT "with it" FROM (SELECT 3 AS "with it") AS "x y";
+            SELECT * FROM e, (SELECT e.id) x;
+            SELECT * FROM e JOIN (SELECT id FROM i WHERE i.eid = e.id) x ON TRUE;
+            SELECT rowid FROM (SELECT id FROM e) x;
+            SELECT id FROM (SELECT n FROM e) x;
+            SELECT e.id FROM (SELECT id FROM e) x;
+            INSERT INTO i (eid, f) SELECT id, d FROM (SELECT * FROM e WHERE n = 1) x ORDER BY id;
+            SELECT * FROM i ORDER BY id;
+            UPDATE e SET n = (SELECT SUM(k) FROM (SELECT id AS k FROM i WHERE i.eid = e.id) x);
+            SELECT * FROM e ORDER BY id;
+            DELETE FROM i WHERE id IN (SELECT k FROM (SELECT MAX(id) AS k FROM i GROUP BY eid) x);
+            SELECT * FROM i ORDER BY id
+            """,
+        )
+    }
 
     @Test
     fun subqueries() {
@@ -607,11 +688,12 @@ class DifferentialTest {
         )
     }
 
-    private fun randomSubqueries(seed: Int) {
+    private fun randomSubqueries(seed: Int, queries: Boolean = false) {
         val rnd = Random(seed)
+        val sources = Sources(rnd, queries)
         joinTables(rnd)
         val keys = listOf("id", "a", "d")
-        fun table() = listOf("t", "ti").random(rnd)
+        fun table() = sources.next()
         fun not() = if (rnd.nextInt(3) == 0) "NOT " else ""
         /** A condition with a subquery on the next of [names]; the ones before may be used in it. */
         fun condition(names: List<String>): String {
@@ -624,12 +706,13 @@ class DifferentialTest {
             if (rnd.nextInt(4) != 0) parts += "$y.${keys.random(rnd)} ${if (rnd.nextInt(3) == 0) g.cmp() else "="} $x.${keys.random(rnd)}"
             if (rnd.nextInt(3) == 0) parts += (if (rnd.nextBoolean()) g else inner).bool(1)
             if (names.size < 3 && rnd.nextInt(4) == 0) parts += condition(all)
-            val from = StringBuilder("FROM ${table()} AS $y")
+            fun inside() = sources.next({ "${names.random(rnd)}.$it" })
+            val from = StringBuilder("FROM ${inside()} AS $y")
             if (rnd.nextInt(3) == 0) {
                 // A join in the subquery; its ON may use the tables outside too.
                 val j = "j$y"
                 val on = Gen(rnd) { "${(all + j).random(rnd)}.$it" }
-                from.append(if (rnd.nextBoolean()) " JOIN" else " LEFT JOIN").append(" ${table()} AS $j ON $j.${keys.random(rnd)} = $y.${keys.random(rnd)}")
+                from.append(if (rnd.nextBoolean()) " JOIN" else " LEFT JOIN").append(" ${inside()} AS $j ON $j.${keys.random(rnd)} = $y.${keys.random(rnd)}")
                 if (rnd.nextInt(3) != 0) from.append(" AND $j.${keys.random(rnd)} ${on.cmp()} $x.${keys.random(rnd)}")
                 if (rnd.nextInt(3) == 0) from.append(" AND ${on.bool(1)}")
                 if (rnd.nextInt(3) == 0) parts += "$j.${keys.random(rnd)} ${on.cmp()} ${(names + y).random(rnd)}.${keys.random(rnd)}"
@@ -662,7 +745,7 @@ class DifferentialTest {
                 },
             )
         }
-        assertTrue(comparedRows > 10_000, "compared only $comparedRows rows")
+        assertTrue(comparedRows > (if (queries) 7_000 else 10_000), "compared only $comparedRows rows")
         assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
         assertEquals(0, ours.openSnapshots())
     }
@@ -675,6 +758,9 @@ class DifferentialTest {
 
     @Test
     fun randomSubqueriesMatchSqlite3() = randomSubqueries(3)
+
+    @Test
+    fun randomSubqueriesOverQueriesMatchSqlite() = randomSubqueries(6, queries = true)
 
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
@@ -712,6 +798,8 @@ class DifferentialTest {
             "SELECT a AS n FROM t WHERE EXISTS (SELECT 1 FROM k WHERE n = 1)",
             "SELECT (SELECT k.v AS b FROM k WHERE b = 'x') FROM t",
             "SELECT COUNT(*) FROM t JOIN k ON k.v = u.b JOIN t AS u ON u.id = t.id",
+            "SELECT * FROM (SELECT a FROM t)",
+            "SELECT a FROM (SELECT 1 AS a, 2 AS a) AS x",
         )) {
             // Only the last statement is the difference; the ones before it prepare the data on both sides.
             val statements = sql.split("; ")

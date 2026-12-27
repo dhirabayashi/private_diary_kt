@@ -25,7 +25,9 @@ import diary.lib.db.plan.Grouping
 import diary.lib.db.plan.OutputColumn
 import diary.lib.db.plan.Planner
 import diary.lib.db.plan.QueryPlan
+import diary.lib.db.plan.QueryResult
 import diary.lib.db.plan.Step
+import diary.lib.db.plan.StoredTable
 import diary.lib.db.plan.WritePlan
 import diary.lib.db.sql.AddColumn
 import diary.lib.db.sql.CreateIndex
@@ -121,12 +123,19 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     /** The evaluator for one run of a statement on [src]. */
     fun evaluator(src: TreeSource, params: List<SqlValue>) = Eval(params, subqueries = Eval.Subqueries { plan, ev -> select(src, plan, ev) })
 
+    /** Reads the table of [s] for a row of the tables before it; [first] if there are none. */
+    private fun reader(src: TreeSource, s: Step, first: Boolean, ev: Eval, catalog: Catalog): (Row) -> Sequence<Row> =
+        when (val source = s.table.source) {
+            is StoredTable -> { outer -> scan(src, s.access!!, ev, catalog, outer).map { it.second } }
+            is QueryResult -> ev.rowsOf(source, again = !first).let { rows -> { rows() } }
+        }
+
     /** [outer] joined with the rows of [s] that go with it. */
-    private fun join(src: TreeSource, s: Step, outer: Row, ev: Eval, catalog: Catalog): Sequence<Row> {
-        var rows = scan(src, s.access, ev, catalog, outer).map { (_, r) -> if (outer.isEmpty()) r else outer + r }
+    private fun join(s: Step, read: (Row) -> Sequence<Row>, outer: Row, ev: Eval): Sequence<Row> {
+        var rows = read(outer).map { r -> if (outer.isEmpty()) r else outer + r }
         if (s.leftJoin) {
             rows = rows.filter { r -> s.on.all { ev.isTrue(it, r) } }
-                .ifEmpty { sequenceOf(outer + List(s.access.table.columns.size) { SqlValue.Null }) }
+                .ifEmpty { sequenceOf(outer + List(s.table.source.columns.size) { SqlValue.Null }) }
         }
         return if (s.filters.isEmpty()) rows else rows.filter { r -> s.filters.all { ev.isTrue(it, r) } }
     }
@@ -134,14 +143,17 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     fun select(src: TreeSource, plan: QueryPlan, ev: Eval): Sequence<Row> {
         val catalog = catalogOf(src)
         var rows: Sequence<Row> = sequenceOf(emptyList())
-        for (s in plan.steps) rows = rows.flatMap { join(src, s, it, ev, catalog) }
+        for ((i, s) in plan.steps.withIndex()) {
+            val read = reader(src, s, i == 0, ev, catalog)
+            rows = rows.flatMap { join(s, read, it, ev) }
+        }
         plan.filter?.let { f -> rows = rows.filter { ev.isTrue(f, it) } }
         plan.group?.let { g ->
             // COUNT(*) alone does not need the rows, which may be long and on pages of their own.
-            val only = plan.steps.singleOrNull()?.takeIf { it.access.isFullScan && it.filters.isEmpty() }
+            val only = plan.steps.singleOrNull()?.takeIf { it.filters.isEmpty() }?.access?.takeIf { it.isFullScan }
             val countOnly = only != null && g.keys.isEmpty() && g.aggregates.all { it.fn == AggregateFn.COUNT && it.arg == null }
             val groups = when {
-                countOnly -> SqlValue.Int(src.tree(only.access.table.treeId).count()).let { n -> listOf(g.aggregates.map { n }) }
+                countOnly -> SqlValue.Int(src.tree(only.table.treeId).count()).let { n -> listOf(g.aggregates.map { n }) }
                 else -> groups(rows, g, plan.firstValueOnly, ev)
             }
             rows = groups.asSequence().let { all -> if (g.having == null) all else all.filter { ev.isTrue(g.having, it) } }

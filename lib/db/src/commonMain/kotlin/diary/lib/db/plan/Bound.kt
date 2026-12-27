@@ -20,10 +20,10 @@ class BConst(val value: SqlValue) : BExpr() {
  * A column of the current row. In a join the row is the columns of all tables, one table after the
  * other, and [table] is what the query calls the column's table (null with a single table).
  */
-class BColumn(val index: Int, override val type: SqlType, val name: String, val table: String? = null) : BExpr()
+class BColumn(val index: Int, override val type: SqlType?, val name: String, val table: String? = null) : BExpr()
 
 /** In a subquery: a value from the row of the query around it, by position in [BSubquery.captures]. */
-class BCapture(val index: Int, override val type: SqlType, val name: String, val table: String) : BExpr()
+class BCapture(val index: Int, override val type: SqlType?, val name: String, val table: String) : BExpr()
 
 enum class SubqueryKind { VALUE, EXISTS, IN }
 
@@ -128,9 +128,29 @@ class Grouping(val keys: List<BExpr>, val aggregates: List<BAggregate>, val havi
 /** Statements after semantic analysis. */
 sealed class BoundStatement
 
+class SourceColumn(val name: String, val type: SqlType?)
+
+/** Where the rows of a table of FROM come from. */
+sealed class Source {
+    abstract val columns: List<SourceColumn>
+}
+
+class StoredTable(val table: Table) : Source() {
+    override val columns = table.columns.map { SourceColumn(it.name, it.type) }
+}
+
+/**
+ * The rows of a query in place of a table. [captures] are what it uses of the query around the one
+ * whose FROM it is in (never the tables beside it), as in [BSubquery]. Without them the rows are the
+ * same for the whole statement.
+ */
+class QueryResult(val query: BoundSelect, val captures: List<BExpr>) : Source() {
+    override val columns = query.outputs.map { SourceColumn(it.name, it.expr.type) }
+}
+
 /** A table of FROM. Its columns start at [offset] in the row; [label] is its name in the query. */
-class BoundTable(val table: Table, val label: String, val offset: Int, val leftJoin: Boolean, val on: BExpr?) {
-    val end get() = offset + table.columns.size
+class BoundTable(val source: Source, val label: String, val offset: Int, val leftJoin: Boolean, val on: BExpr?) {
+    val end get() = offset + source.columns.size
 }
 
 class BoundSelect(

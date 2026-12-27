@@ -131,4 +131,11 @@ class ParserTest {
             }
         }
     }
+
+    @Test
+    fun queriesInFromFormatBack() {
+        val sql = "SELECT x.a FROM (SELECT 1 AS a) AS x LEFT JOIN (SELECT id FROM t) AS y ON x.a = y.id"
+        val s = Parser.parse(sql).statement as Select
+        assertEquals(sql, SqlFormatter.select(s))
+    }
 }

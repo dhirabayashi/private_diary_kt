@@ -692,4 +692,90 @@ class SqlTest {
         assertTrue(rows("EXPLAIN UPDATE a SET p = (SELECT MAX(p) FROM a)").any { it[0] == "SUBQUERY 1 (ONCE)" })
         assertEquals(listOf(listOf("ok")), rows("PRAGMA integrity_check"))
     }
+
+    @Test
+    fun explainShowsQueriesInFrom() {
+        diarySchema()
+        fun plan(sql: String) = c.queryList("EXPLAIN $sql").map { (it[0] as SqlValue.Text).value }
+        assertEquals(
+            listOf(
+                "PROJECT e.id, x.n",
+                "  NESTED LOOP",
+                "    SCAN entries AS e",
+                "    LEFT SCAN (SUBQUERY 1) AS x ON x.entry_id = e.id",
+                "SUBQUERY 1 (ONCE)",
+                "  PROJECT entry_id, COUNT(*)",
+                "    GROUP BY entry_id AGGREGATE COUNT(*)",
+                "      SCAN images",
+            ),
+            plan("SELECT e.id, x.n FROM entries e LEFT JOIN (SELECT entry_id, COUNT(*) AS n FROM images GROUP BY entry_id) AS x ON x.entry_id = e.id"),
+        )
+        // The order of a query in FROM is not relied on, and neither is there a shortcut for MIN.
+        assertTrue(plan("SELECT id FROM (SELECT id FROM entries) x ORDER BY id LIMIT 1").any { it.trim() == "SORT id" })
+        assertTrue(plan("SELECT MIN(id) FROM (SELECT id FROM entries) x").none { "FIRST VALUE" in it })
+        val inner = plan("SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM images WHERE entry_id = entries.id) x) FROM entries")
+        assertTrue("SUBQUERY 1 (PER ROW)" in inner && "SUBQUERY 2 (PER ROW)" in inner, inner.joinToString("\n"))
+        // The table beside it can still be searched with its values.
+        assertTrue(plan("SELECT 1 FROM (SELECT 1 AS k) x JOIN entries e ON e.id = x.k").any { it.trim().startsWith("SEARCH entries AS e USING ROWID (id = x.k)") })
+    }
+
+    @Test
+    fun queryInFromErrors() {
+        diarySchema()
+        for ((sql, part) in listOf(
+            "SELECT a FROM (SELECT 1 AS a, 2 AS a) x" to "ambiguous column name: a",
+            "SELECT x.a FROM (SELECT 1 AS a, 2 AS A) x" to "ambiguous column name: x.a",
+            "SELECT 1 FROM entries e, (SELECT e.id) x" to "no such column: id",
+            "SELECT 1 FROM entries x, (SELECT 1) x" to "table name used more than once: x",
+            "SELECT * FROM (SELECT 'a' AS v) x WHERE v = 1" to "cannot compare TEXT with INTEGER",
+            "SELECT (SELECT y FROM (SELECT version AS y FROM entries WHERE y = 1) q) FROM (SELECT 1 AS y) o" to "write o.y",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { rows(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        for ((sql, part) in listOf(
+            "SELECT 1 FROM (SELECT 1)" to "needs a name",
+            "SELECT 1 FROM (SELECT 1) WHERE 1 = 1" to "needs a name",
+            "SELECT 1 FROM (entries)" to "only a query",
+            "SELECT 1 FROM (SELECT 1) AS x (a)" to "column names after an alias",
+            "SELECT 1 FROM " + "(SELECT 1 FROM ".repeat(33) + "entries" + ") x".repeat(33) to "nested too deeply",
+        )) {
+            val e = assertFailsWith<SqlSyntaxException>(sql) { rows(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        assertEquals(listOf(listOf(3L)), rows("SELECT a + ? FROM (SELECT ? + 1 AS a) x", 1, 1))
+        assertTrue("could not determine the type" in assertFailsWith<SqlSemanticException> { rows("SELECT a + 1 FROM (SELECT ? AS a) x", 1) }.message!!)
+    }
+
+    /** A query that fails on its third row shows how far it was read. */
+    @Test
+    fun queriesInFromAreReadOnlyAsFarAsNeeded() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2), (3)")
+        val fails = "(SELECT 9223372036854775805 + x AS y, x FROM a) AS q"
+        assertFailsWith<SqlExecutionException> { rows("SELECT x FROM $fails WHERE y > 0") }
+        assertEquals(listOf(listOf(1L), listOf(2L)), rows("SELECT x FROM $fails WHERE y > 0 LIMIT 2"))
+        // Nothing to join it with: never read.
+        assertEquals(0, rows("SELECT 1 FROM a JOIN $fails ON y > 0 WHERE a.x > 99").size)
+        c.prepare("SELECT * FROM (SELECT x FROM a) q").query().use { r ->
+            assertTrue(r.next())
+            assertEquals(1, db.openSnapshots())
+        }
+        c.prepare("SELECT * FROM a JOIN (SELECT x FROM a) q ON TRUE").query().use { r -> assertTrue(r.next()) }
+        assertEquals(0, db.openSnapshots())
+    }
+
+    /** Rows kept for one run of a statement, or of a subquery, must not be used in the next. */
+    @Test
+    fun rowsOfQueriesInFromAreKeptForOneRunOnly() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2)")
+        val ps = c.prepare("SELECT COUNT(*), SUM(q.x) FROM a JOIN (SELECT x FROM a) q ON TRUE")
+        fun run() = ps.query().use { r -> r.toList().single().map { plain(it) } }
+        assertEquals(listOf<Any?>(4L, 6L), run())
+        c.execute("INSERT INTO a VALUES (3)")
+        assertEquals(listOf<Any?>(9L, 18L), run())
+        assertEquals(
+            listOf(listOf(1L, 3L), listOf(2L, 6L), listOf(3L, 9L)),
+            rows("SELECT x, (SELECT SUM(q.y) FROM a AS b JOIN (SELECT a.x AS y) q ON TRUE) FROM a ORDER BY x"),
+        )
+    }
 }

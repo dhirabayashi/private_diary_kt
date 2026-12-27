@@ -167,14 +167,32 @@ class Parser private constructor(private val sql: String) {
     private fun tableRef(): TableRef {
         val t = peek
         val name = identifier("table name")
-        val alias = if (accept("as")) identifier("alias") else if (peek.kind == TokenKind.QUOTED || (peek.kind == TokenKind.WORD && peek.text.lowercase().let { it !in RESERVED && it !in JOIN_WORDS })) identifier("alias") else null
-        return TableRef(name, alias, t.pos)
+        return TableRef(name, tableAlias(), t.pos)
     }
+
+    private fun tableAlias(): String? = when {
+        accept("as") -> identifier("alias")
+        peek.kind == TokenKind.QUOTED || (peek.kind == TokenKind.WORD && peek.text.lowercase().let { it !in RESERVED && it !in JOIN_WORDS }) -> identifier("alias")
+        else -> null
+    }
+
+    /** A table or a query in parentheses, for FROM and joins. */
+    private fun fromItem(): FromItem {
+        val t = peek
+        if (!accept("(")) return tableRef()
+        if (!startsQuery()) fail("only a query can be in parentheses in FROM")
+        val query = subquery()
+        val alias = tableAlias() ?: fail("a query in FROM needs a name: (SELECT …) AS name")
+        if (isSymbol("(")) fail("column names after an alias are not supported; name the columns in the query")
+        return DerivedTable(query, alias, t.pos)
+    }
+
+    private fun startsQuery() = isWord("select")
 
     /** The next join of a FROM clause, or null at its end. */
     private fun join(): Join? {
         val kind = when {
-            accept(",") -> return Join(JoinKind.CROSS, tableRef(), noCondition())
+            accept(",") -> return Join(JoinKind.CROSS, fromItem(), noCondition())
             accept("cross") -> JoinKind.CROSS
             accept("inner") -> JoinKind.INNER
             accept("left") -> { accept("outer"); JoinKind.LEFT }
@@ -183,7 +201,7 @@ class Parser private constructor(private val sql: String) {
             else -> return null
         }
         expect("join")
-        val table = tableRef()
+        val table = fromItem()
         if (kind == JoinKind.CROSS) return Join(kind, table, noCondition())
         if (isWord("using")) fail("USING is not supported; use ON")
         if (!isWord("on")) fail("JOIN needs an ON condition; use CROSS JOIN for all combinations")
@@ -198,7 +216,7 @@ class Parser private constructor(private val sql: String) {
         val distinct = accept("distinct")
         if (!distinct) accept("all")
         val items = commaList { selectItem() }
-        val from = if (accept("from")) tableRef() else null
+        val from = if (accept("from")) fromItem() else null
         val joins = if (from == null) emptyList() else generateSequence { join() }.toList()
         val where = if (accept("where")) expr() else null
         val groupBy = if (accept("group")) { expect("by"); commaList { expr() } } else emptyList()
@@ -262,7 +280,7 @@ class Parser private constructor(private val sql: String) {
         expect("into")
         val table = tableRef()
         val columns = if (accept("(")) commaList { identifier("column name") }.also { expect(")") } else null
-        val query = if (isWord("select")) select() else null
+        val query = if (startsQuery()) select() else null
         val rows: List<List<Expr>> = when {
             query != null -> emptyList()
             accept("default") -> { expect("values"); emptyList() }
@@ -574,7 +592,7 @@ class Parser private constructor(private val sql: String) {
 
     private fun inList(l: Expr, negated: Boolean, t: Token): Expr {
         expect("(")
-        if (isWord("select")) return InSelect(l, subquery(), negated, t.pos)
+        if (startsQuery()) return InSelect(l, subquery(), negated, t.pos)
         val items = if (isSymbol(")")) emptyList() else commaList { expr() }
         expect(")")
         return InList(l, items, negated, t.pos)
@@ -687,7 +705,7 @@ class Parser private constructor(private val sql: String) {
             TokenKind.SYMBOL -> {
                 if (isSymbol("(")) {
                     p++
-                    if (isWord("select")) return Subquery(subquery(), t.pos)
+                    if (startsQuery()) return Subquery(subquery(), t.pos)
                     val e = expr()
                     if (isSymbol(",")) fail("row values are not supported")
                     expect(")")

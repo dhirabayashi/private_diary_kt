@@ -31,6 +31,7 @@ import diary.lib.db.plan.CompareOp
 import diary.lib.db.plan.Fn
 import diary.lib.db.plan.QueryPlan
 import diary.lib.db.plan.SubqueryKind
+import diary.lib.db.plan.QueryResult
 import diary.lib.db.storage.Row
 
 /**
@@ -53,6 +54,26 @@ class Eval(
     private class Members(rows: Iterator<Row>) {
         val values = HashSet<SqlValue>()
         init { while (rows.hasNext()) values += rows.next()[0] }
+    }
+
+    /**
+     * The rows of a query in FROM, for one run of the query around it (with [again], they are read more
+     * than once in it). They are computed when first needed, and kept unless they are read only once.
+     */
+    fun rowsOf(r: QueryResult, again: Boolean): () -> Sequence<Row> {
+        val runner = subqueries ?: throw IllegalStateException("a subquery where none is allowed")
+        fun run() = runner.run(r.query.plan, Eval(params, r.captures.map { eval(it, null) }, runner))
+        if (r.captures.isNotEmpty()) {
+            if (!again) return ::run
+            val rows by lazy(LazyThreadSafetyMode.NONE) { run().toList() }
+            return { rows.asSequence() }
+        }
+        // The same for the whole statement, in which a query with captures runs many times.
+        if (!again && captures.isEmpty()) return ::run
+        return {
+            @Suppress("UNCHECKED_CAST")
+            (runner.once[r.query] as List<Row>? ?: run().toList().also { runner.once[r.query] = it }).asSequence()
+        }
     }
 
     private fun subquery(e: BSubquery, row: Row?): SqlValue {

@@ -4,7 +4,6 @@ import diary.lib.db.SqlSemanticException
 import diary.lib.db.SqlType
 import diary.lib.db.SqlValue
 import diary.lib.db.catalog.Catalog
-import diary.lib.db.catalog.Column
 import diary.lib.db.catalog.Table
 import diary.lib.db.catalog.norm
 import diary.lib.db.sql.Between
@@ -28,6 +27,8 @@ import diary.lib.db.sql.SelectItem
 import diary.lib.db.sql.SqlFormatter
 import diary.lib.db.sql.Subquery
 import diary.lib.db.sql.TableRef
+import diary.lib.db.sql.DerivedTable
+import diary.lib.db.sql.FromItem
 import diary.lib.db.sql.Unary
 import diary.lib.db.sql.UnaryOp
 import diary.lib.db.sql.Update
@@ -54,12 +55,13 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val captures: MutableList<BExpr> = ArrayList(),
         val aliases: Set<String> = emptySet(),
     ) {
-        constructor(table: Table, alias: String?) : this(listOf(BoundTable(table, alias ?: table.name, 0, false, null)))
+        constructor(table: Table, alias: String?) : this(listOf(BoundTable(StoredTable(table), alias ?: table.name, 0, false, null)))
 
         /** The column [e] as seen from this query, and the name of its table; null if there is none. */
         fun find(e: ColumnRef): Pair<BExpr, String>? {
-            val found = tables.mapNotNull { t ->
-                if (e.table != null && norm(e.table) != norm(t.label)) null else t.table.column(e.column)?.let { column(t, it) to t.label }
+            val found = tables.filter { e.table == null || norm(e.table) == norm(it.label) }.flatMap { t ->
+                // The result of a query can have several columns of one name.
+                columns(t).filter { norm(it.name) == norm(e.column) }.map { it to t.label }
             }
             if (found.size > 1) throw SqlSemanticException("ambiguous column name: " + (if (e.table != null) "${e.table}." else "") + e.column)
             found.firstOrNull()?.let { return it }
@@ -70,12 +72,11 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             var at = captures.indexOfFirst { same(it, outer) }
             if (at < 0) { at = captures.size; captures += outer }
             val name = if (outer is BColumn) outer.name else (outer as BCapture).name
-            return BCapture(at, outer.type!!, name, label) to label
+            return BCapture(at, outer.type, name, label) to label
         }
 
-        fun hasColumn(name: String) = tables.any { it.table.column(name) != null }
-        fun columns(t: BoundTable) = t.table.columns.map { column(t, it) }
-        fun column(t: BoundTable, c: Column) = BColumn(t.offset + c.position, c.type, c.name, if (tables.size > 1) t.label else null)
+        fun hasColumn(name: String) = tables.any { t -> t.source.columns.any { norm(it.name) == norm(name) } }
+        fun columns(t: BoundTable) = t.source.columns.mapIndexed { i, c -> BColumn(t.offset + i, c.type, c.name, if (tables.size > 1) t.label else null) }
     }
 
     private class Flags(val params: Boolean = true, val aggregate: Boolean = false, val columns: Boolean = true, val subqueries: Boolean = true)
@@ -99,9 +100,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val first = s.from ?: return emptyList()
         if (s.joins.size >= MAX_TABLES) fail("too many tables in FROM: at most $MAX_TABLES")
         val out = ArrayList<BoundTable>()
-        fun add(ref: TableRef, leftJoin: Boolean, on: Expr?) {
-            val t = table(ref)
-            val label = ref.alias ?: t.name
+        fun add(item: FromItem, leftJoin: Boolean, on: Expr?) {
+            val t = source(item, parent, captures)
+            val label = item.alias ?: (t as StoredTable).table.name
             if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
             val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
             out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain, parent, captures, aliases(s)), "ON"))
@@ -109,6 +110,15 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         add(first, false, null)
         for (j in s.joins) add(j.table, j.kind == JoinKind.LEFT, j.on)
         return out
+    }
+
+    private fun source(item: FromItem, parent: Scope?, captures: MutableList<BExpr>): Source = when (item) {
+        is TableRef -> StoredTable(table(item))
+        is DerivedTable -> {
+            // The scope in between has no tables: the query sees what is around this one, not the tables beside it.
+            val own = ArrayList<BExpr>()
+            QueryResult(bindSelect(item.select, parent?.let { Scope(emptyList(), it, captures) }, own, emptyList()), own)
+        }
     }
 
     fun bindSelect(s: Select): BoundSelect = bindSelect(s, null, ArrayList(), emptyList())

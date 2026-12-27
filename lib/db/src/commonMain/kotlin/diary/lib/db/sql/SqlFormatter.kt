@@ -54,7 +54,10 @@ object SqlFormatter {
                 is SelectItem.Expression -> expr(item.expr) + (item.alias?.let { " AS " + quoteIdentifier(it) } ?: "")
             }
         }
-        fun table(t: TableRef) = quoteIdentifier(t.name) + (t.alias?.let { " AS " + quoteIdentifier(it) } ?: "")
+        fun table(t: FromItem) = when (t) {
+            is TableRef -> quoteIdentifier(t.name)
+            is DerivedTable -> "(${select(t.select)})"
+        } + (t.alias?.let { " AS " + quoteIdentifier(it) } ?: "")
         s.from?.let { sb.append(" FROM ").append(table(it)) }
         for (j in s.joins) {
             sb.append(if (j.kind == JoinKind.INNER) " JOIN " else " ${j.kind.name} JOIN ").append(table(j.table))
