@@ -16,8 +16,11 @@ class BConst(val value: SqlValue) : BExpr() {
     override val type: SqlType? get() = value.type
 }
 
-/** A column of the current row. */
-class BColumn(val index: Int, override val type: SqlType, val name: String) : BExpr()
+/**
+ * A column of the current row. In a join the row is the columns of all tables, one table after the
+ * other, and [table] is what the query calls the column's table (null with a single table).
+ */
+class BColumn(val index: Int, override val type: SqlType, val name: String, val table: String? = null) : BExpr()
 
 /** A placeholder; [index] is 1-based. Its type is inferred from where it is used. */
 class BParam(val index: Int, override val type: SqlType, val name: String?) : BExpr()
@@ -104,8 +107,14 @@ class Grouping(val keys: List<BExpr>, val aggregates: List<BAggregate>, val havi
 /** Statements after semantic analysis. */
 sealed class BoundStatement
 
+/** A table of FROM. Its columns start at [offset] in the row; [label] is its name in the query. */
+class BoundTable(val table: Table, val label: String, val offset: Int, val leftJoin: Boolean, val on: BExpr?) {
+    val end get() = offset + table.columns.size
+}
+
 class BoundSelect(
-    val table: Table?,
+    /** In the order of FROM; empty for a query without it. */
+    val tables: List<BoundTable>,
     val filter: BExpr?,
     val outputs: List<OutputColumn>,
     val orderBy: List<SortKey>,

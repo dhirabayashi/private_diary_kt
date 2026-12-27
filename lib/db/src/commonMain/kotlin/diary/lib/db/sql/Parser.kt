@@ -61,6 +61,13 @@ class Parser private constructor(private val sql: String) {
             "or", "order", "pragma", "primary", "references", "returning", "select", "set", "table", "true",
             "false", "union", "unique", "update", "values", "where",
         )
+
+        /**
+         * Words that go on with a FROM clause, so they are not an alias without AS. They are not
+         * [RESERVED]: the catalog stores names unquoted unless they are, so a DB with a column
+         * called `left` could no longer be opened.
+         */
+        private val JOIN_WORDS = setOf("cross", "full", "inner", "left", "natural", "outer", "right", "using")
     }
 
     private fun paramCount() = if (usedPositional) positional else named.size
@@ -158,20 +165,39 @@ class Parser private constructor(private val sql: String) {
     private fun tableRef(): TableRef {
         val t = peek
         val name = identifier("table name")
-        val alias = if (accept("as")) identifier("alias") else if (peek.kind == TokenKind.QUOTED || (peek.kind == TokenKind.WORD && peek.text.lowercase() !in RESERVED)) identifier("alias") else null
+        val alias = if (accept("as")) identifier("alias") else if (peek.kind == TokenKind.QUOTED || (peek.kind == TokenKind.WORD && peek.text.lowercase().let { it !in RESERVED && it !in JOIN_WORDS })) identifier("alias") else null
         return TableRef(name, alias, t.pos)
     }
+
+    /** The next join of a FROM clause, or null at its end. */
+    private fun join(): Join? {
+        val kind = when {
+            accept(",") -> return Join(JoinKind.CROSS, tableRef(), noCondition())
+            accept("cross") -> JoinKind.CROSS
+            accept("inner") -> JoinKind.INNER
+            accept("left") -> { accept("outer"); JoinKind.LEFT }
+            isWord("right") || isWord("full") || isWord("natural") -> fail("${peek.text.uppercase()} JOIN is not supported")
+            isWord("join") -> JoinKind.INNER
+            else -> return null
+        }
+        expect("join")
+        val table = tableRef()
+        if (kind == JoinKind.CROSS) return Join(kind, table, noCondition())
+        if (isWord("using")) fail("USING is not supported; use ON")
+        if (!isWord("on")) fail("JOIN needs an ON condition; use CROSS JOIN for all combinations")
+        p++
+        return Join(kind, table, expr())
+    }
+
+    private fun noCondition(): Expr? = if (isWord("on") || isWord("using")) fail("a cross join takes no condition; use JOIN") else null
 
     private fun select(): Select {
         expect("select")
         val distinct = accept("distinct")
         if (!distinct) accept("all")
         val items = commaList { selectItem() }
-        val from = if (accept("from")) {
-            val ref = tableRef()
-            if (isSymbol(",") || isWord("join") || isWord("inner") || isWord("left") || isWord("cross")) fail("joins are not supported yet")
-            ref
-        } else null
+        val from = if (accept("from")) tableRef() else null
+        val joins = if (from == null) emptyList() else generateSequence { join() }.toList()
         val where = if (accept("where")) expr() else null
         val groupBy = if (accept("group")) { expect("by"); commaList { expr() } } else emptyList()
         val having = if (accept("having")) expr() else null
@@ -196,15 +222,15 @@ class Parser private constructor(private val sql: String) {
             if (accept("offset")) offset = expr()
         }
         if (isWord("union") || isWord("intersect") || isWord("except")) fail("compound queries are not supported yet")
-        return Select(items, from, where, order, limit, offset, distinct, groupBy, having)
+        return Select(items, from, where, order, limit, offset, distinct, groupBy, having, joins = joins)
     }
 
     private fun selectItem(): SelectItem {
         if (accept("*")) return SelectItem.Star
-        // table.* is the same as * with one table.
         if ((peek.kind == TokenKind.WORD || peek.kind == TokenKind.QUOTED) && isSymbol(".", tokens[p + 1]) && isSymbol("*", tokens[p + 2])) {
-            p += 3
-            return SelectItem.Star
+            val table = identifier("table name")
+            p += 2
+            return SelectItem.TableStar(table)
         }
         val e = expr()
         val alias = when {

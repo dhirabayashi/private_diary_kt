@@ -473,4 +473,79 @@ class SqlTest {
         assertEquals("SCAN entries", plan("SELECT MIN(entry_date), MAX(entry_date) FROM entries").last())
         assertEquals("AGGREGATE MAX(body)", plan("SELECT MAX(body) FROM entries")[1])
     }
+
+    @Test
+    fun joinsUseIndexesAndTheOuterOrder() {
+        diarySchema()
+        fun plan(sql: String) = c.queryList("EXPLAIN $sql").map { (it[0] as SqlValue.Text).value.trim() }
+        val byDate = "SELECT e.id, i.filename FROM entries AS e LEFT JOIN images AS i ON i.entry_id = e.id AND i.sort_order > e.version WHERE e.entry_date >= '2026' AND i.id IS NULL ORDER BY e.entry_date"
+        c.execute("CREATE INDEX images_entry ON images (entry_id, sort_order)")
+        assertEquals(
+            listOf(
+                "PROJECT e.id, i.filename",
+                "NESTED LOOP",
+                "SEARCH entries AS e USING INDEX db_autoindex_entries_1 (entry_date >= '2026') FILTER e.entry_date >= '2026'",
+                "LEFT SEARCH images AS i USING INDEX images_entry (entry_id = e.id AND sort_order > e.version) ON (i.entry_id = e.id) AND (i.sort_order > e.version) FILTER i.id IS NULL",
+            ),
+            plan(byDate),
+        )
+        // WHERE on the right table of a LEFT JOIN is not used to search for partners.
+        assertEquals("LEFT SCAN images ON images.filename = entries.body FILTER images.entry_id = 3", plan("SELECT entries.id FROM entries LEFT JOIN images ON images.filename = entries.body WHERE images.entry_id = 3").last())
+        assertTrue(plan("SELECT entries.id FROM entries JOIN images ON images.filename = entries.body WHERE images.entry_id = 3").last().startsWith("SEARCH images USING INDEX images_entry (entry_id = 3)"))
+        assertTrue(plan("SELECT i.id FROM images i JOIN entries e ON i.entry_id = e.id ORDER BY i.id").none { it.startsWith("SORT") })
+        assertTrue(plan("SELECT i.id FROM images i JOIN entries e ON i.entry_id = e.id ORDER BY e.id").any { it.startsWith("SORT") })
+        assertTrue(plan("SELECT i.id FROM images i JOIN entries e ON i.entry_id = e.id ORDER BY i.id, e.id").any { it.startsWith("SORT") })
+    }
+
+    @Test
+    fun joinErrors() {
+        diarySchema()
+        for ((sql, part) in listOf(
+            "SELECT id FROM entries JOIN images ON entry_id = entries.id" to "ambiguous column name: id",
+            "SELECT 1 FROM entries, entries" to "table name used more than once: entries",
+            "SELECT 1 FROM entries JOIN images ON i.id = 1 JOIN images i ON TRUE" to "no such column: i.id",
+            "SELECT x.* FROM entries" to "no such table: x",
+            "SELECT entries.* FROM entries e" to "no such table: entries",
+            "SELECT 1 FROM entries JOIN images ON 1" to "ON must be BOOLEAN",
+            "SELECT 1 FROM entries e0" + (1..64).joinToString("") { ", entries e$it" } to "too many tables",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { rows(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        for ((sql, part) in listOf(
+            "SELECT 1 FROM entries JOIN images" to "needs an ON condition",
+            "SELECT 1 FROM entries JOIN images USING (id)" to "USING is not supported",
+            "SELECT 1 FROM entries CROSS JOIN images ON TRUE" to "takes no condition",
+            "SELECT 1 FROM entries NATURAL JOIN images" to "NATURAL JOIN is not supported",
+            "SELECT 1 FROM entries FULL JOIN images ON TRUE" to "FULL JOIN is not supported",
+        )) {
+            val e = assertFailsWith<SqlSyntaxException>(sql) { rows(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+    }
+
+    @Test
+    fun joinPlaceholdersNamesAndEarlyClose() {
+        diarySchema()
+        for (i in 1..3) addEntry("2026-01-0$i", "b$i")
+        c.execute("INSERT INTO images (entry_id, filename, original_name, created_at) VALUES (2, 'f', 'o', 't')")
+        assertEquals(listOf(listOf(2L, "f")), rows("SELECT e.id, filename FROM entries e JOIN images i ON i.entry_id = e.id AND i.filename = ? WHERE e.entry_date > ?", "f", "2026"))
+        c.prepare("SELECT e.*, i.id FROM entries e, images i").query().use { r ->
+            assertEquals(listOf("id", "entry_date", "body", "version", "created_at", "updated_at", "id"), r.columns)
+            assertTrue(r.next())
+            assertEquals(1, db.openSnapshots())
+        }
+        assertEquals(0, db.openSnapshots())
+    }
+
+    /** The words of a join are not reserved: the catalog stores such names without quotes. */
+    @Test
+    fun joinWordsAreStillNames() {
+        c.executeScript("CREATE TABLE left (id INTEGER PRIMARY KEY, inner TEXT, cross INTEGER, using INTEGER); INSERT INTO left (inner, cross) VALUES ('v', 1)")
+        val sql = (c.queryList("SELECT sql FROM db_schema WHERE name = 'left'")[0][0] as SqlValue.Text).value
+        assertFalse('"' in sql, sql)
+        c.execute("ALTER TABLE left ADD COLUMN right INTEGER DEFAULT 2")
+        assertEquals(listOf(listOf("v", 1L, 2L)), rows("SELECT inner, left.cross, right FROM left"))
+        assertEquals(listOf(listOf(1L, 1L)), rows("SELECT left.id, l.id FROM left LEFT JOIN left AS l ON l.id = left.id"))
+    }
 }

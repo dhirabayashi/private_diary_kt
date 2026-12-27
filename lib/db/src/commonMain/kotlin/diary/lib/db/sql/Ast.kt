@@ -57,12 +57,19 @@ data class FunctionCall(
 
 sealed class SelectItem {
     data object Star : SelectItem()
+    /** `table.*`; [table] is the table's alias, or its name if it has none. */
+    data class TableStar(val table: String) : SelectItem()
     data class Expression(val expr: Expr, val alias: String?) : SelectItem()
 }
 
 data class OrderItem(val expr: Expr, val descending: Boolean)
 
 data class TableRef(val name: String, val alias: String?, val pos: Int = -1)
+
+enum class JoinKind { INNER, LEFT, CROSS }
+
+/** One more table for FROM, joined to everything before it. [on] is null exactly for CROSS (and a comma). */
+data class Join(val kind: JoinKind, val table: TableRef, val on: Expr?)
 
 data class Select(
     val items: List<SelectItem>,
@@ -74,6 +81,7 @@ data class Select(
     val distinct: Boolean = false,
     val groupBy: List<Expr> = emptyList(),
     val having: Expr? = null,
+    val joins: List<Join> = emptyList(),
 ) : Statement()
 
 data class Insert(

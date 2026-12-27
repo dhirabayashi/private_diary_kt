@@ -37,8 +37,19 @@ class Access(
     }
 }
 
+/**
+ * One level of the nested loops: for each row so far, the rows of [access], whose conditions may use
+ * the columns of the tables before it. A [leftJoin] looks for partners with [on] and, if there are
+ * none, goes on with NULLs in their place; [filters] are checked after that.
+ */
+class Step(val table: BoundTable, val access: Access, val on: BExpr?, val filters: List<BExpr>) {
+    val leftJoin get() = table.leftJoin
+}
+
 class QueryPlan(
-    val access: Access?,
+    /** Outermost first; empty for a query without FROM. */
+    val steps: List<Step>,
+    /** The WHERE clause of a query without FROM; otherwise it is in [steps]. */
     val filter: BExpr?,
     /** Null when the access order already satisfies ORDER BY. */
     val sort: List<SortKey>?,
@@ -56,30 +67,56 @@ class QueryPlan(
  * skips the sort when the access order matches ORDER BY, and leaves LIMIT to stop the iteration early.
  * The whole WHERE clause is still checked on every row, so the access path only has to narrow the
  * rows down, never to be exact.
+ *
+ * Joins are nested loops in the order they are written. WHERE and the ON of inner joins are split at
+ * their ANDs, and each part is checked as soon as its tables are there. For a LEFT JOIN that is after
+ * the NULLs are filled in, and only its own ON chooses the access to its table. (A comparison in
+ * WHERE would be safe too, as it also drops the NULLs; other conditions, like IS NULL, are not.)
  */
 object Planner {
+    /** `column op value`, with the column's position in its table. */
     private class Condition(val column: Int, val op: CompareOp, val value: BExpr)
 
     fun planSelect(s: BoundSelect): QueryPlan {
-        fun plan(access: Access?, sorted: Boolean, firstValueOnly: Boolean = false) = QueryPlan(
-            access, s.filter, if (sorted || s.orderBy.isEmpty()) null else s.orderBy, s.limit, s.offset, s.outputs, s.group, firstValueOnly, s.distinct,
+        fun plan(steps: List<Step>, sorted: Boolean, firstValueOnly: Boolean = false) = QueryPlan(
+            steps, if (steps.isEmpty()) s.filter else null, if (sorted || s.orderBy.isEmpty()) null else s.orderBy,
+            s.limit, s.offset, s.outputs, s.group, firstValueOnly, s.distinct,
         )
-        val table = s.table ?: return plan(null, sorted = false)
+        if (s.tables.isEmpty()) return plan(emptyList(), sorted = false)
         if (s.group == null) {
-            val (access, sorted) = chooseAccess(table, s.filter, s.orderBy, hasLimit = s.limit != null)
-            return plan(access, sorted)
+            val (steps, sorted) = steps(s, s.orderBy, hasLimit = s.limit != null)
+            return plan(steps, sorted)
         }
         // ORDER BY is about the groups, so the rows need no order, except for a lone MIN or MAX.
-        val extreme = s.group.aggregates.singleOrNull()?.takeIf { s.group.keys.isEmpty() && it.arg is BColumn && (it.fn == AggregateFn.MIN || it.fn == AggregateFn.MAX) }
-        if (extreme != null) {
-            val (access, sorted) = chooseAccess(table, s.filter, listOf(SortKey(extreme.arg!!, extreme.fn == AggregateFn.MAX)), hasLimit = true)
-            if (sorted) return plan(access, sorted = false, firstValueOnly = true)
+        val extreme = s.group.aggregates.singleOrNull()?.takeIf {
+            s.tables.size == 1 && s.group.keys.isEmpty() && it.arg is BColumn && (it.fn == AggregateFn.MIN || it.fn == AggregateFn.MAX)
         }
-        return plan(chooseAccess(table, s.filter, emptyList(), hasLimit = false).first, sorted = false)
+        if (extreme != null) {
+            val (steps, sorted) = steps(s, listOf(SortKey(extreme.arg!!, extreme.fn == AggregateFn.MAX)), hasLimit = true)
+            if (sorted) return plan(steps, sorted = false, firstValueOnly = true)
+        }
+        return plan(steps(s, emptyList(), hasLimit = false).first, sorted = false)
+    }
+
+    /** The nested loops of [s], and whether their rows come in the order of [orderBy]: they do if the first table's do. */
+    private fun steps(s: BoundSelect, orderBy: List<SortKey>, hasLimit: Boolean): Pair<List<Step>, Boolean> {
+        val parts = s.tables.filter { !it.leftJoin }.flatMap { conjuncts(it.on) } + conjuncts(s.filter)
+        // The table that completes each part; one without columns is checked at the first.
+        val byTable = parts.groupBy { part -> lastColumn(part).let { last -> s.tables.indexOfFirst { last < it.end } } }
+        var sorted = false
+        val steps = s.tables.mapIndexed { i, t ->
+            val filters = byTable[i].orEmpty()
+            val conditions = conditions(if (t.leftJoin) conjuncts(t.on) else filters, t.offset, t.end)
+            val (access, inOrder) = chooseAccess(t.table, conditions, if (i == 0) orderBy else emptyList(), hasLimit && i == 0)
+            if (i == 0) sorted = inOrder
+            Step(t, access, if (t.leftJoin) t.on else null, filters)
+        }
+        return steps to sorted
     }
 
     /** The rows an UPDATE or DELETE touches. */
-    fun planWrite(table: Table, filter: BExpr?): Access = chooseAccess(table, filter, emptyList(), hasLimit = false).first
+    fun planWrite(table: Table, filter: BExpr?): Access =
+        chooseAccess(table, conditions(conjuncts(filter), 0, table.columns.size), emptyList(), hasLimit = false).first
 
     private fun conjuncts(e: BExpr?, out: MutableList<BExpr> = ArrayList()): List<BExpr> {
         when (e) {
@@ -90,29 +127,25 @@ object Planner {
         return out
     }
 
-    /** True if [e] does not depend on the row (so it can be evaluated once to find a key). */
-    private fun isRowIndependent(e: BExpr): Boolean = when (e) {
-        is BColumn, is BSlot, is BAggregate -> false
-        else -> Binder.children(e).all { isRowIndependent(it) }
-    }
+    /** The position of the last column that [e] uses, or -1. */
+    private fun lastColumn(e: BExpr): Int = if (e is BColumn) e.index else Binder.children(e).maxOfOrNull { lastColumn(it) } ?: -1
 
-    private fun conditions(filter: BExpr?): List<Condition> {
+    /** Conditions among [parts] on the table at [start] until [end] whose value is known from the tables before it. */
+    private fun conditions(parts: List<BExpr>, start: Int, end: Int): List<Condition> {
         val out = ArrayList<Condition>()
-        for (c in conjuncts(filter)) {
+        fun own(e: BExpr) = e is BColumn && e.index in start until end
+        fun known(e: BExpr) = lastColumn(e) < start
+        fun add(column: BExpr, op: CompareOp, value: BExpr) { out += Condition((column as BColumn).index - start, op, value) }
+        for (c in parts) {
             when (c) {
-                is BCompare -> {
-                    val l = c.left
-                    val r = c.right
-                    if (c.op == CompareOp.NE) continue
-                    if (l is BColumn && isRowIndependent(r)) out += Condition(l.index, c.op, r)
-                    else if (r is BColumn && isRowIndependent(l)) out += Condition(r.index, flip(c.op), l)
+                is BCompare -> when {
+                    c.op == CompareOp.NE -> Unit
+                    own(c.left) && known(c.right) -> add(c.left, c.op, c.right)
+                    own(c.right) && known(c.left) -> add(c.right, flip(c.op), c.left)
                 }
-                is BBetween -> {
-                    val x = c.operand
-                    if (!c.negated && x is BColumn && isRowIndependent(c.low) && isRowIndependent(c.high)) {
-                        out += Condition(x.index, CompareOp.GE, c.low)
-                        out += Condition(x.index, CompareOp.LE, c.high)
-                    }
+                is BBetween -> if (!c.negated && own(c.operand) && known(c.low) && known(c.high)) {
+                    add(c.operand, CompareOp.GE, c.low)
+                    add(c.operand, CompareOp.LE, c.high)
                 }
                 else -> Unit
             }
@@ -130,8 +163,7 @@ object Planner {
 
     private class Candidate(val access: Access, val score: Int, val sorted: Boolean)
 
-    private fun chooseAccess(table: Table, filter: BExpr?, orderBy: List<SortKey>, hasLimit: Boolean): Pair<Access, Boolean> {
-        val conds = conditions(filter)
+    private fun chooseAccess(table: Table, conds: List<Condition>, orderBy: List<SortKey>, hasLimit: Boolean): Pair<Access, Boolean> {
         val candidates = ArrayList<Candidate>()
         for (index in listOf<Index?>(null) + table.indexes) {
             val keyCols = Access.keyColumnsOf(table, index)
@@ -208,7 +240,7 @@ object Planner {
 object Explainer {
     fun expr(e: BExpr): String = when (e) {
         is BConst -> SqlFormatter.literal(e.value)
-        is BColumn -> SqlFormatter.quoteIdentifier(e.name)
+        is BColumn -> (if (e.table != null) SqlFormatter.quoteIdentifier(e.table) + "." else "") + SqlFormatter.quoteIdentifier(e.name)
         is BParam -> if (e.name != null) ":${e.name}" else "?${e.index}"
         is BNot -> "NOT ${sub(e.operand)}"
         is BNeg -> "${UnaryOp.NEG.sql}${sub(e.operand)}"
@@ -233,9 +265,10 @@ object Explainer {
         else -> "(${expr(e)})"
     }
 
-    fun access(a: Access): String {
+    fun access(a: Access, label: String = a.table.name): String {
         val sb = StringBuilder()
         sb.append(if (a.isFullScan) "SCAN " else "SEARCH ").append(SqlFormatter.quoteIdentifier(a.table.name))
+        if (label != a.table.name) sb.append(" AS ").append(SqlFormatter.quoteIdentifier(label))
         if (a.index != null) sb.append(" USING INDEX ").append(SqlFormatter.quoteIdentifier(a.index.name))
         else if (!a.isFullScan) sb.append(" USING ROWID")
         if (!a.isFullScan) {
@@ -267,10 +300,22 @@ object Explainer {
                 else -> "GROUP BY " + g.keys.joinToString(", ") { expr(it) } + if (aggregates.isEmpty()) "" else " AGGREGATE $aggregates"
             }
         }
-        p.filter?.let { lines += "FILTER " + expr(it) }
-        lines += p.access?.let { access(it) } ?: "ONE ROW"
-        return lines.mapIndexed { i, s -> "  ".repeat(i) + s }
+        val filters = p.steps.singleOrNull()?.filters ?: listOfNotNull(p.filter)
+        if (filters.isNotEmpty()) lines += "FILTER " + all(filters)
+        lines += when (p.steps.size) {
+            0 -> "ONE ROW"
+            1 -> access(p.steps[0].access, p.steps[0].table.label)
+            else -> "NESTED LOOP"
+        }
+        val out = lines.mapIndexed { i, s -> "  ".repeat(i) + s }
+        return if (p.steps.size < 2) out else out + p.steps.map { "  ".repeat(lines.size) + step(it) }
     }
+
+    /** A table of a join, on one line: the tables are side by side, outermost first. */
+    private fun step(s: Step): String = (if (s.leftJoin) "LEFT " else "") + access(s.access, s.table.label) +
+        (s.on?.let { " ON " + expr(it) } ?: "") + (if (s.filters.isEmpty()) "" else " FILTER " + all(s.filters))
+
+    private fun all(parts: List<BExpr>): String = parts.singleOrNull()?.let { expr(it) } ?: parts.joinToString(" AND ") { sub(it) }
 
     fun write(head: String, access: Access, filter: BExpr?): List<String> {
         val lines = arrayListOf(head)

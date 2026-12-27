@@ -4,6 +4,7 @@ import diary.lib.db.SqlSemanticException
 import diary.lib.db.SqlType
 import diary.lib.db.SqlValue
 import diary.lib.db.catalog.Catalog
+import diary.lib.db.catalog.Column
 import diary.lib.db.catalog.Table
 import diary.lib.db.catalog.norm
 import diary.lib.db.sql.Between
@@ -16,6 +17,7 @@ import diary.lib.db.sql.FunctionCall
 import diary.lib.db.sql.InList
 import diary.lib.db.sql.Insert
 import diary.lib.db.sql.IsNull
+import diary.lib.db.sql.JoinKind
 import diary.lib.db.sql.Like
 import diary.lib.db.sql.Literal
 import diary.lib.db.sql.Param
@@ -38,7 +40,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     /** The inferred type of each placeholder, indexed from 1 (index 0 is unused). */
     fun parameterTypes(): List<SqlType?> = paramTypes.toList()
 
-    private class Scope(val table: Table, val alias: String?)
+    /** The tables whose columns can be used, in the order of the row. */
+    private class Scope(val tables: List<BoundTable>) {
+        constructor(table: Table, alias: String?) : this(listOf(BoundTable(table, alias ?: table.name, 0, false, null)))
+
+        fun hasColumn(name: String) = tables.any { it.table.column(name) != null }
+        fun columns(t: BoundTable) = t.table.columns.map { column(t, it) }
+        fun column(t: BoundTable, c: Column) = BColumn(t.offset + c.position, c.type, c.name, if (tables.size > 1) t.label else null)
+    }
 
     private class Flags(val params: Boolean = true, val aggregate: Boolean = false, val columns: Boolean = true)
 
@@ -54,9 +63,26 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
     // --- statements ---
 
+    /** The tables of FROM. An ON condition sees the tables up to its own. */
+    private fun tables(s: Select): List<BoundTable> {
+        val first = s.from ?: return emptyList()
+        if (s.joins.size >= MAX_TABLES) fail("too many tables in FROM: at most $MAX_TABLES")
+        val out = ArrayList<BoundTable>()
+        fun add(ref: TableRef, leftJoin: Boolean, on: Expr?) {
+            val t = table(ref)
+            val label = ref.alias ?: t.name
+            if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
+            val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
+            out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain), "ON"))
+        }
+        add(first, false, null)
+        for (j in s.joins) add(j.table, j.kind == JoinKind.LEFT, j.on)
+        return out
+    }
+
     fun bindSelect(s: Select): BoundSelect {
-        val table = s.from?.let { table(it) }
-        val scope = table?.let { Scope(it, s.from.alias) }
+        val tables = tables(s)
+        val scope = if (tables.isEmpty()) null else Scope(tables)
         val outputs = outputs(s.items, scope, allowAggregate = true)
         val filter = s.where?.let { condition(it, scope, "WHERE") }
         val order = s.orderBy.map { item ->
@@ -65,7 +91,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         }
         val keys = s.groupBy.map { e ->
             // Unlike in ORDER BY, a column of the table comes before an alias of the same name (as in SQLite).
-            val isColumn = e is ColumnRef && scope?.table?.column(e.column) != null
+            val isColumn = e is ColumnRef && scope?.hasColumn(e.column) == true
             val b = (if (isColumn) null else byAlias(e, s.items, outputs, scope)) ?: byPosition(e, outputs, "GROUP BY") ?: bind(e, scope, null, Flags())
             if (containsAggregate(b)) fail("aggregates are not allowed in GROUP BY")
             b
@@ -76,13 +102,13 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val aggregated = keys.isNotEmpty() || (outputs.map { it.expr } + listOfNotNull(having)).any { containsAggregate(it) }
         if (!aggregated && order.any { containsAggregate(it.expr) }) fail("an aggregate in ORDER BY needs GROUP BY or a selected aggregate")
         if (having != null && !aggregated) fail("HAVING needs GROUP BY or an aggregate")
-        val query = if (!aggregated) BoundSelect(table, filter, outputs, order, limit, offset, null, s.distinct) else {
+        val query = if (!aggregated) BoundSelect(tables, filter, outputs, order, limit, offset, null, s.distinct) else {
             val aggregates = ArrayList<BAggregate>()
             fun ofGroup(b: BExpr) = groupValue(b, keys, aggregates)
             val out = outputs.map { OutputColumn(it.name, ofGroup(it.expr)) }
             val sort = order.map { SortKey(ofGroup(it.expr), it.descending) }
             val cond = having?.let { ofGroup(it) }
-            BoundSelect(table, filter, out, sort, limit, offset, Grouping(keys, aggregates, cond), s.distinct)
+            BoundSelect(tables, filter, out, sort, limit, offset, Grouping(keys, aggregates, cond), s.distinct)
         }
         if (s.distinct) for (k in query.orderBy) {
             if (query.outputs.none { same(it.expr, k.expr) }) fail("with SELECT DISTINCT, ORDER BY can only use the selected expressions")
@@ -120,10 +146,16 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     }
 
     /** Position in the expanded output list of the select item at [itemIndex] (a `*` expands to all columns). */
-    private fun outputIndex(items: List<SelectItem>, itemIndex: Int, scope: Scope?): Int {
-        var n = 0
-        for (i in 0 until itemIndex) n += if (items[i] is SelectItem.Star) scope?.table?.columns?.size ?: 0 else 1
-        return n
+    private fun outputIndex(items: List<SelectItem>, itemIndex: Int, scope: Scope?): Int =
+        items.take(itemIndex).sumOf { if (it is SelectItem.Expression) 1 else starColumns(it, scope).size }
+
+    private fun starColumns(item: SelectItem, scope: Scope?): List<BColumn> {
+        if (scope == null) fail("no tables specified")
+        val from = when (item) {
+            is SelectItem.TableStar -> scope.tables.filter { norm(it.label) == norm(item.table) }.ifEmpty { fail("no such table: ${item.table}") }
+            else -> scope.tables
+        }
+        return from.flatMap { scope.columns(it) }
     }
 
     private fun integer(e: Expr, what: String): BExpr {
@@ -202,15 +234,10 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val out = ArrayList<OutputColumn>()
         for (item in items) {
             when (item) {
-                SelectItem.Star -> {
-                    val t = scope?.table ?: fail("no tables specified")
-                    for (c in t.columns) out += OutputColumn(c.name, BColumn(c.position, c.type, c.name))
-                }
+                SelectItem.Star, is SelectItem.TableStar -> for (c in starColumns(item, scope)) out += OutputColumn(c.name, c)
                 is SelectItem.Expression -> {
                     val b = bind(item.expr, scope, null, Flags(aggregate = allowAggregate))
-                    val name = item.alias ?: (item.expr as? ColumnRef)?.let { ref ->
-                        scope?.table?.column(ref.column)?.name ?: ref.column
-                    } ?: SqlFormatter.expr(item.expr)
+                    val name = item.alias ?: (b as? BColumn)?.takeIf { item.expr is ColumnRef }?.name ?: SqlFormatter.expr(item.expr)
                     out += OutputColumn(name, b)
                 }
             }
@@ -252,9 +279,12 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             if (!f.columns || scope == null) {
                 fail(if (scope == null && f.columns) "no such column: ${e.column}" else "column references are not allowed here: ${e.column}")
             }
-            if (e.table != null && norm(e.table) != norm(scope.alias ?: scope.table.name)) fail("no such column: ${e.table}.${e.column}")
-            val c = scope.table.column(e.column) ?: fail("no such column: ${e.column}")
-            BColumn(c.position, c.type, c.name)
+            val name = (if (e.table != null) "${e.table}." else "") + e.column
+            val found = scope.tables.mapNotNull { t ->
+                if (e.table != null && norm(e.table) != norm(t.label)) null else t.table.column(e.column)?.let { scope.column(t, it) }
+            }
+            if (found.size > 1) fail("ambiguous column name: $name")
+            found.firstOrNull() ?: fail("no such column: $name")
         }
         is Unary -> when (e.op) {
             UnaryOp.NOT -> BNot(typed(e.operand, scope, SqlType.BOOLEAN, f, "operand of NOT"))
@@ -406,6 +436,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     }
 
     companion object {
+        /** As in SQLite. */
+        const val MAX_TABLES = 64
+
         fun children(b: BExpr): List<BExpr> = when (b) {
             is BConst, is BColumn, is BParam, is BSlot -> emptyList()
             is BAggregate -> listOfNotNull(b.arg)

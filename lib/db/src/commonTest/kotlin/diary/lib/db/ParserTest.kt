@@ -86,7 +86,7 @@ class ParserTest {
         assertFailsWith<SqlSyntaxException> { Parser.parse("SELECT a FROM t; SELECT b FROM t") }
         assertFailsWith<SqlSyntaxException> { Parser.parse("CREATE TABLE t (a VARCHAR)") }
         assertFailsWith<SqlSyntaxException> { Parser.parse("CREATE TABLE t (select INTEGER)") }
-        assertFailsWith<SqlSyntaxException> { Parser.parse("SELECT a FROM t JOIN u") }
+        assertFailsWith<SqlSyntaxException> { Parser.parse("SELECT a FROM t RIGHT JOIN u ON t.a = u.a") }
         assertFailsWith<SqlSyntaxException> { Parser.parse("SELECT 99999999999999999999") }
         assertFailsWith<SqlSyntaxException> { Parser.parse("SELECT /* open") }
     }

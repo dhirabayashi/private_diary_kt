@@ -237,11 +237,11 @@ class DifferentialTest {
 
     private fun lit(s: String) = "'" + s.replace("'", "''") + "'"
 
-    private inner class Gen(val rnd: Random) {
+    private inner class Gen(val rnd: Random, val col: (String) -> String = { it }) {
         fun int(depth: Int): String = when (if (depth <= 0) rnd.nextInt(3) else rnd.nextInt(9)) {
-            0 -> "a"
+            0 -> col("a")
             1 -> "${rnd.nextInt(-6, 7)}"
-            2 -> if (rnd.nextInt(4) == 0) "NULL" else "d"
+            2 -> if (rnd.nextInt(4) == 0) "NULL" else col("d")
             3 -> "(${int(depth - 1)} + ${int(depth - 1)})"
             4 -> "(${int(depth - 1)} - ${int(depth - 1)})"
             5 -> "(${int(depth - 1)} * ${int(depth - 1)})"
@@ -251,7 +251,7 @@ class DifferentialTest {
         }
 
         fun text(depth: Int): String = when (if (depth <= 0) rnd.nextInt(2) else rnd.nextInt(7)) {
-            0 -> "b"
+            0 -> col("b")
             1 -> lit(rnd.text(3))
             2 -> "LOWER(${text(depth - 1)})"
             3 -> "UPPER(${text(depth - 1)})"
@@ -261,21 +261,21 @@ class DifferentialTest {
         }
 
         fun bool(depth: Int): String = when (if (depth <= 0) rnd.nextInt(4) else rnd.nextInt(16)) {
-            0 -> "c"
-            1 -> "(a ${cmp()} ${rnd.nextInt(-6, 7)})"
-            2 -> "(b ${cmp()} ${lit(rnd.text(2))})"
+            0 -> col("c")
+            1 -> "(${col("a")} ${cmp()} ${rnd.nextInt(-6, 7)})"
+            2 -> "(${col("b")} ${cmp()} ${lit(rnd.text(2))})"
             3 -> listOf("TRUE", "FALSE", "NULL")[rnd.nextInt(3)]
             4 -> "(${int(depth - 1)} ${cmp()} ${int(depth - 1)})"
             5 -> "(${text(depth - 1)} ${cmp()} ${text(depth - 1)})"
             6 -> "(NOT ${bool(depth - 1)})"
             7, 8 -> "(${bool(depth - 1)} ${if (rnd.nextBoolean()) "AND" else "OR"} ${bool(depth - 1)})"
-            9 -> "(${listOf("a", "b", "c", "d").random(rnd)} IS ${if (rnd.nextBoolean()) "NOT " else ""}NULL)"
+            9 -> "(${col(listOf("a", "b", "c", "d").random(rnd))} IS ${if (rnd.nextBoolean()) "NOT " else ""}NULL)"
             10 -> "(${int(depth - 1)} ${if (rnd.nextBoolean()) "NOT " else ""}BETWEEN ${int(depth - 1)} AND ${int(depth - 1)})"
             11 -> "(${text(depth - 1)} ${if (rnd.nextBoolean()) "NOT " else ""}LIKE ${lit(rnd.text(4))}${if (rnd.nextInt(3) == 0) " ESCAPE '!'" else ""})"
             12 -> "(${int(depth - 1)} IS ${if (rnd.nextBoolean()) "NOT " else ""}${int(depth - 1)})"
             13 -> "(${int(depth - 1)} ${if (rnd.nextBoolean()) "NOT " else ""}IN (${List(rnd.nextInt(0, 4)) { int(depth - 1) }.joinToString(", ")}))"
-            14 -> "(b ${if (rnd.nextBoolean()) "NOT " else ""}IN (${List(rnd.nextInt(1, 4)) { lit(rnd.text(1)) }.joinToString(", ")}))"
-            else -> "(c ${if (rnd.nextBoolean()) "=" else "<>"} ${if (rnd.nextBoolean()) "TRUE" else "FALSE"})"
+            14 -> "(${col("b")} ${if (rnd.nextBoolean()) "NOT " else ""}IN (${List(rnd.nextInt(1, 4)) { lit(rnd.text(1)) }.joinToString(", ")}))"
+            else -> "(${col("c")} ${if (rnd.nextBoolean()) "=" else "<>"} ${if (rnd.nextBoolean()) "TRUE" else "FALSE"})"
         }
 
         private fun aggregate(depth: Int): String {
@@ -377,6 +377,142 @@ class DifferentialTest {
         assertTrue(comparedErrors < 100, "$comparedErrors statements failed on both sides")
     }
 
+    @Test
+    fun joins() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, d TEXT UNIQUE, n INTEGER);
+            CREATE TABLE i (id INTEGER PRIMARY KEY, eid INTEGER, f TEXT, n INTEGER);
+            SELECT * FROM e LEFT JOIN i ON e.id = i.eid;
+            SELECT COUNT(*), MAX(i.id) FROM e, i;
+            INSERT INTO e (d, n) VALUES ('d1', 1), ('d2', NULL), ('d3', 3), ('d4', 1);
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid ORDER BY e.id;
+            INSERT INTO i (eid, f, n) VALUES (1, 'a', 1), (1, 'b', NULL), (3, 'c', 1), (NULL, 'x', 3), (9, 'y', 2);
+            SELECT * FROM e JOIN i ON e.id = i.eid ORDER BY e.id, i.id;
+            SELECT * FROM e INNER JOIN i ON i.eid = e.id AND i.n = e.n ORDER BY 1, 4;
+            SELECT * FROM i JOIN e ON e.id = i.eid ORDER BY i.id;
+            SELECT i.*, e.d FROM e LEFT OUTER JOIN i ON e.id = i.eid ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid AND e.n = 3 ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid WHERE e.n = 3 ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid AND i.n = 1 ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid WHERE i.n = 1 ORDER BY e.id, i.id;
+            SELECT e.id FROM e LEFT JOIN i ON e.id = i.eid WHERE i.id IS NULL ORDER BY e.id;
+            SELECT i.id FROM i LEFT JOIN e ON e.id = i.eid WHERE e.id IS NULL ORDER BY i.id;
+            SELECT i.id, COALESCE(e.d, 'none') FROM i LEFT JOIN e ON e.id = i.eid ORDER BY i.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON 1 = 0 ORDER BY e.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON NULL ORDER BY e.id;
+            SELECT e.id, i.id FROM e, i WHERE e.n = i.n ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e CROSS JOIN i ORDER BY e.id DESC, i.id LIMIT 7 OFFSET 2;
+            SELECT p.id, q.id FROM e AS p JOIN e q ON p.n = q.n AND p.id < q.id ORDER BY p.id, q.id;
+            SELECT p.id, q.id, r.id FROM e p LEFT JOIN i q ON q.eid = p.id LEFT JOIN e r ON r.n = q.n ORDER BY 1, 2, 3;
+            SELECT p.id, q.id, r.id FROM e p LEFT JOIN i q ON q.eid = p.id JOIN e r ON r.n = q.n ORDER BY 1, 2, 3;
+            SELECT p.id, q.id, r.id FROM e p LEFT JOIN i q ON q.eid = p.id JOIN e r ON q.id IS NULL ORDER BY 1, 2, 3;
+            SELECT p.id, r.id FROM e p, i q JOIN e r ON r.id = p.id AND q.n = r.n ORDER BY 1, 2, q.id;
+            SELECT e.d, COUNT(i.id), COUNT(*), SUM(i.n) FROM e LEFT JOIN i ON e.id = i.eid GROUP BY e.id, e.d ORDER BY e.d;
+            SELECT i.n, COUNT(*) FROM e JOIN i ON e.id = i.eid GROUP BY i.n HAVING COUNT(*) > 1;
+            SELECT DISTINCT e.n FROM e JOIN i ON e.id >= i.n ORDER BY e.n;
+            SELECT MIN(i.id), MAX(e.d) FROM e JOIN i ON e.id = i.eid;
+            SELECT MAX(e.id) FROM e JOIN i ON e.id = i.eid;
+            SELECT COUNT(*) FROM e, i;
+            SELECT d, f FROM e JOIN i ON e.id = eid ORDER BY f;
+            SELECT e.n AS n FROM e JOIN i ON e.id = i.eid ORDER BY n, i.id;
+            SELECT e.n AS n FROM e JOIN i ON e.id = i.eid GROUP BY n;
+            SELECT n FROM e JOIN i ON e.id = i.eid;
+            SELECT id FROM e, i;
+            SELECT e.id FROM e AS p JOIN i ON p.id = i.eid;
+            SELECT z.* FROM e JOIN i ON e.id = i.eid;
+            SELECT e.f FROM e JOIN i ON e.id = i.eid;
+            SELECT COUNT(*) FROM e JOIN i ON COUNT(*) > 1;
+            SELECT COUNT(*) FROM e LEFT JOIN i ON i.eid = p.id JOIN e p ON p.id = e.id;
+            CREATE INDEX i_eid ON i (eid, n DESC);
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid AND i.n >= e.n ORDER BY e.id, i.id;
+            SELECT e.id FROM e LEFT JOIN i ON e.id = i.eid WHERE i.eid IS NULL ORDER BY e.id;
+            SELECT e.id, i.id FROM e LEFT JOIN i ON e.id = i.eid WHERE i.eid = 1 ORDER BY e.id, i.id;
+            SELECT e.id, i.id FROM e JOIN i ON i.eid BETWEEN e.id AND e.id + 1 ORDER BY e.id, i.id
+            """,
+        )
+    }
+
+    private fun joinTables(rnd: Random) {
+        for (t in listOf("t", "ti")) both("CREATE TABLE $t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c BOOLEAN, d INTEGER NOT NULL DEFAULT 0)")
+        both("CREATE INDEX ti_a ON ti (a)")
+        both("CREATE INDEX ti_bd ON ti (b, d DESC)")
+        both("CREATE INDEX ti_d ON ti (d DESC, a)")
+        repeat(11) {
+            val a = if (rnd.nextInt(5) == 0) "NULL" else "${rnd.nextInt(-3, 5)}"
+            val b = if (rnd.nextInt(5) == 0) "NULL" else lit(rnd.text(1))
+            val c = listOf("TRUE", "FALSE", "NULL")[rnd.nextInt(3)]
+            for (t in listOf("t", "ti")) both("INSERT INTO $t (a, b, c, d) VALUES ($a, $b, $c, ${rnd.nextInt(0, 4)})")
+        }
+    }
+
+    /** Joins of two or three tables, with and without indexes, ordered by every table's id (so the order is total). */
+    private fun randomJoins(seed: Int) {
+        val rnd = Random(seed)
+        joinTables(rnd)
+        val names = listOf("x", "y", "z")
+        repeat(3000) {
+            val n = if (rnd.nextInt(3) == 0) 3 else 2
+            fun gen(tables: Int) = Gen(rnd) { "${names[rnd.nextInt(tables)]}.$it" }
+            val from = StringBuilder("${listOf("t", "ti").random(rnd)} AS x")
+            for (k in 1 until n) {
+                val table = "${listOf("t", "ti").random(rnd)} AS ${names[k]}"
+                val before = names[rnd.nextInt(k)]
+                val g = gen(k + 1)
+                val keys = listOf("id", "a", "d")
+                val match = when (rnd.nextInt(6)) {
+                    0 -> "${names[k]}.b = $before.b"
+                    1 -> "${names[k]}.${keys.random(rnd)} ${g.cmp()} $before.${keys.random(rnd)}"
+                    2 -> g.bool(1)
+                    else -> "$before.${keys.random(rnd)} = ${names[k]}.${keys.random(rnd)}"
+                }
+                val on = if (rnd.nextInt(3) == 0) "$match AND ${g.bool(1)}" else match
+                from.append(
+                    when (rnd.nextInt(8)) {
+                        0 -> ", $table"
+                        1 -> " CROSS JOIN $table"
+                        2, 3, 4 -> " JOIN $table ON $on"
+                        else -> " LEFT JOIN $table ON $on"
+                    },
+                )
+            }
+            val g = gen(n)
+            val where = when (rnd.nextInt(4)) {
+                0 -> ""
+                1 -> " WHERE ${names[rnd.nextInt(n)]}.id IS NULL"
+                2 -> " WHERE ${g.bool(1)} AND ${g.bool(1)}"
+                else -> " WHERE ${g.bool(2)}"
+            }
+            val ids = names.take(n).map { "$it.id" }
+            val lead = if (rnd.nextBoolean()) "" else "${names[rnd.nextInt(n)]}.${listOf("a", "b", "d").random(rnd)}${if (rnd.nextBoolean()) " DESC" else ""}, "
+            val order = lead + ids.joinToString(", ") { it + if (rnd.nextInt(4) == 0) " DESC" else "" }
+            val limit = if (rnd.nextInt(3) == 0) " LIMIT ${rnd.nextInt(1, 9)} OFFSET ${rnd.nextInt(0, 4)}" else ""
+            when (rnd.nextInt(5)) {
+                0 -> both("SELECT ${ids[0]}, COUNT(*), COUNT(${ids.last()}), SUM(${names[n - 1]}.a) FROM $from$where GROUP BY ${ids[0]} ORDER BY 1")
+                1 -> both("SELECT * FROM $from$where ORDER BY $order$limit")
+                else -> both("SELECT ${ids.joinToString(", ")}, ${g.int(1)}, ${g.text(1)} FROM $from$where ORDER BY $order$limit")
+            }
+            // One key only: this is where the sort may be left out, and the order among equal keys is free.
+            if (it % 3 == 0) {
+                val key = "${listOf("a", "b", "d", "id").random(rnd)}${if (rnd.nextBoolean()) " DESC" else ""}"
+                both("SELECT x.${key.substringBefore(' ')} FROM $from$where ORDER BY x.$key LIMIT 20")
+            }
+        }
+        assertTrue(comparedRows > 40_000, "compared only $comparedRows rows")
+        assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
+        assertEquals(0, ours.openSnapshots())
+    }
+
+    @Test
+    fun randomJoinsMatchSqlite1() = randomJoins(1)
+
+    @Test
+    fun randomJoinsMatchSqlite2() = randomJoins(2)
+
+    @Test
+    fun randomJoinsMatchSqlite3() = randomJoins(3)
+
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
      * no floating point, no silent conversion on overflow, no bare columns next to an aggregate, a limit on key sizes.
@@ -403,6 +539,12 @@ class DifferentialTest {
             "CREATE TABLE f (x VARCHAR(10))",
             "CREATE TABLE g (x TEXT PRIMARY KEY); INSERT INTO g VALUES (NULL)",
             "INSERT INTO k VALUES ('${"x".repeat(1000)}')",
+            "SELECT COUNT(*) FROM t JOIN k",
+            "SELECT COUNT(*) FROM t LEFT JOIN k",
+            "SELECT COUNT(*) FROM t CROSS JOIN k ON t.b = k.v",
+            "SELECT COUNT(*) FROM t, k ON t.b = k.v",
+            "SELECT COUNT(*) FROM t CROSS JOIN t",
+            "SELECT COUNT(*) FROM t JOIN k ON k.v = u.b JOIN t AS u ON u.id = t.id",
         )) {
             assertTrue(runLite(sql.substringAfterLast("; ")).let { it.error == null } || sql.contains(";"), "SQLite rejects: $sql")
             val ours = runCatching { oc.executeScript(sql) }.exceptionOrNull()

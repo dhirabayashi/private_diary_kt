@@ -25,6 +25,7 @@ import diary.lib.db.plan.Grouping
 import diary.lib.db.plan.OutputColumn
 import diary.lib.db.plan.Planner
 import diary.lib.db.plan.QueryPlan
+import diary.lib.db.plan.Step
 import diary.lib.db.sql.AddColumn
 import diary.lib.db.sql.CreateIndex
 import diary.lib.db.sql.CreateTable
@@ -76,11 +77,11 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
     private fun pad(table: Table, row: Row, catalog: Catalog): Row =
         if (row.size >= table.columns.size) row else table.pad(row) { defaults(table, catalog)[it.position] }
 
-    /** Rows of [a]'s range as (rowid, full row). */
-    fun scan(src: TreeSource, a: Access, ev: Eval, catalog: Catalog): Sequence<Pair<Long, Row>> {
-        val eq = a.eq.map { ev.eval(it, null) }
-        val lo = a.lower?.let { ev.eval(it.expr, null) }
-        val hi = a.upper?.let { ev.eval(it.expr, null) }
+    /** Rows of [a]'s range as (rowid, full row). In a join, the range may depend on [outer], the row of the tables before. */
+    fun scan(src: TreeSource, a: Access, ev: Eval, catalog: Catalog, outer: Row? = null): Sequence<Pair<Long, Row>> {
+        val eq = a.eq.map { ev.eval(it, outer) }
+        val lo = a.lower?.let { ev.eval(it.expr, outer) }
+        val hi = a.upper?.let { ev.eval(it.expr, outer) }
         // A NULL key value can match nothing: "col = NULL" and "col > NULL" are never true.
         if (eq.any { it.isNull } || lo?.isNull == true || hi?.isNull == true) return emptySequence()
         val dirs = a.descending
@@ -116,16 +117,27 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         }
     }
 
+    /** [outer] joined with the rows of [s] that go with it. */
+    private fun join(src: TreeSource, s: Step, outer: Row, ev: Eval, catalog: Catalog): Sequence<Row> {
+        var rows = scan(src, s.access, ev, catalog, outer).map { (_, r) -> if (outer.isEmpty()) r else outer + r }
+        if (s.leftJoin) {
+            rows = rows.filter { s.on == null || ev.isTrue(s.on, it) }
+                .ifEmpty { sequenceOf(outer + List(s.access.table.columns.size) { SqlValue.Null }) }
+        }
+        return if (s.filters.isEmpty()) rows else rows.filter { r -> s.filters.all { ev.isTrue(it, r) } }
+    }
+
     fun select(src: TreeSource, plan: QueryPlan, ev: Eval): Sequence<Row> {
         val catalog = catalogOf(src)
-        var rows: Sequence<Row> = plan.access?.let { a -> scan(src, a, ev, catalog).map { it.second } } ?: sequenceOf(emptyList())
+        var rows: Sequence<Row> = sequenceOf(emptyList())
+        for (s in plan.steps) rows = rows.flatMap { join(src, s, it, ev, catalog) }
         plan.filter?.let { f -> rows = rows.filter { ev.isTrue(f, it) } }
         plan.group?.let { g ->
             // COUNT(*) alone does not need the rows, which may be long and on pages of their own.
-            val a = plan.access
-            val countOnly = a != null && a.isFullScan && plan.filter == null && g.keys.isEmpty() && g.aggregates.all { it.fn == AggregateFn.COUNT && it.arg == null }
+            val only = plan.steps.singleOrNull()?.takeIf { it.access.isFullScan && it.filters.isEmpty() }
+            val countOnly = only != null && g.keys.isEmpty() && g.aggregates.all { it.fn == AggregateFn.COUNT && it.arg == null }
             val groups = when {
-                countOnly -> SqlValue.Int(src.tree(a.table.treeId).count()).let { n -> listOf(g.aggregates.map { n }) }
+                countOnly -> SqlValue.Int(src.tree(only.access.table.treeId).count()).let { n -> listOf(g.aggregates.map { n }) }
                 else -> groups(rows, g, plan.firstValueOnly, ev)
             }
             rows = groups.asSequence().let { all -> if (g.having == null) all else all.filter { ev.isTrue(g.having, it) } }
