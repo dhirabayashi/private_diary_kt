@@ -198,6 +198,9 @@ class ImportService(
                         if (ImageFormat.detect(data) != format) null else ImageCleaner.clean(format, data)
                     } catch (_: InvalidImageException) {
                         null
+                    } catch (_: ZipException) { // damaged data, or a compression method we cannot read
+                        imageProblems += c.index to (c.entry.name to "unreadable")
+                        continue
                     }
                     if (clean == null) { imageProblems += c.index to (c.entry.name to "unsupported_format"); continue }
                     written += files.save(clean, extension(c.name)) to c.name

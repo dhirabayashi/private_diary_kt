@@ -91,11 +91,11 @@ class AppFuzzTest {
         seed("POST /api/auth/login", body = """{"password":"correct horse battery"}""".encodeToByteArray()),
         seed("POST /api/auth/logout"),
         seed("GET /2024-03-15"),
-        seed("GET /api/entries", "Forwarded: for=203.0.113.5;proto=https;host=diary.example, for=\"[2001:db8::1]:4711\"\nCookie: a=b; c"),
+        seed("GET /api/entries", "X-Forwarded-For: 203.0.113.5, [2001:db8::1]:4711\nCookie: a=b; c"),
     )
 
     private val tokens = listOf(
-        "\n", "Cookie: ", "X-CSRF-Token: ", "Origin: https://diary.example", "Sec-Fetch-Site: cross-site", "Forwarded: ", "for=\"[::1]:80\";proto=https;host=",
+        "\n", "Cookie: ", "X-CSRF-Token: ", "Origin: https://diary.example", "Sec-Fetch-Site: cross-site", "[::1]:80",
         "X-Forwarded-For: ", "X-Forwarded-Proto: http", "Content-Type: text/plain", "Expect: 100-continue",
         "/api/entries/", "/api/images/", "?page=", "&page_size=", "&q=", "&from=", "&to=", "%", "%ff", "%E6", "+", "../", "//",
         "\"date\":", "\"body\":", "\"version\":", "null", "1e400", "-9223372036854775809", "\\u0000", "\"2024-02-30\"", "\"0000-01-01\"",

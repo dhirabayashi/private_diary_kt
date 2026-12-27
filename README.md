@@ -107,7 +107,7 @@ diary
 
 #### `proxy` モード
 
-プロキシからの `X-Forwarded-For`・`X-Forwarded-Proto`・`X-Forwarded-Host`（または `Forwarded`）は、信頼するプロキシからの接続のときだけ使います。プロキシが HTTPS を伝えてこないリクエストは断ります。
+プロキシからの `X-Forwarded-For`・`X-Forwarded-Proto`・`X-Forwarded-Host` は、信頼するプロキシからの接続のときだけ使います。プロキシが HTTPS を伝えてこないリクエストは断ります。`Forwarded` ヘッダーは使いません（Caddy も nginx も設定せず、外から送られた値を通すことがあるため）。
 
 Caddy（Unix ドメインソケットで。Caddy は転送用のヘッダーを既定で付けます）:
 
@@ -168,7 +168,7 @@ Unix ドメインソケットのファイルは実行ユーザーだけが使え
 | `DIARY_TRUSTED_PROXIES` | なし | 信頼するプロキシのアドレス（IP か CIDR。カンマ区切り） |
 | `DIARY_SESSION_IDLE_MINUTES` | `30` | 操作がないとログインが切れるまでの分 |
 | `DIARY_SESSION_MAX_HOURS` | `12` | ログインしてから切れるまでの時間 |
-| `DIARY_ZIP_MAX_BYTES` | 2GB | ZIP のインポートの上限 |
+| `DIARY_ZIP_MAX_BYTES` | 2GB | ZIP のインポートの上限（展開後の合計は、この設定によらず 8GB まで） |
 | `DIARY_ZIP_MAX_ENTRIES` | `100000` | ZIP のエントリ数の上限 |
 
 ログインに 5 回失敗すると、そのアドレスからは 15 分ログインできなくなります。全体で 15 分に 50 回失敗したときも同じです（サーバーを起動し直すと解けます）。確認コードの誤りも、パスワードの誤りと同じく数えます。

@@ -25,13 +25,13 @@ import diary.framework.ui.span
 import diary.framework.ui.text
 
 const val MAX_TEXT_BYTES = 10L * 1024 * 1024
-const val MAX_ZIP_BYTES = 2L * 1024 * 1024 * 1024
 
 /** Why an image of a ZIP was not imported (PLAN.md 2.6), in words. */
 fun imageReason(code: String) = when (code) {
     "entry_skipped" -> "日記がすでにあるため、その日の画像は取り込みませんでした"
     "no_entry" -> "同じ日付のテキストがありません"
     "unsupported_format" -> "対応していない画像形式です"
+    "unreadable" -> "画像を読み込めません（データが壊れているか、対応していない圧縮方式です）"
     "too_large" -> "ファイルサイズが大きすぎます（上限20MB）"
     "invalid_path" -> "画像の置き場所が images/yyyyMMdd/ の形ではありません"
     else -> code
@@ -68,7 +68,7 @@ fun Ui.importPage(api: EntriesApi) {
     fun chooseZip(f: FileRef) {
         when {
             !f.name.lowercase().endsWith(".zip") -> toast.show(".zip ファイルのみ対応しています", error = true)
-            f.size > MAX_ZIP_BYTES -> toast.show("ファイルサイズが大きすぎます（上限2GB）", error = true)
+            // No size check here: the limit is a setting of the server (DIARY_ZIP_MAX_BYTES), which answers 413.
             else -> { zipFile.set(f); zipResult.set(null) }
         }
     }
@@ -142,14 +142,17 @@ fun Ui.importPage(api: EntriesApi) {
                         show({ res().skipped.isNotEmpty() }) {
                             div(cls("warning")) {
                                 p(cls("warning-title")) { text("以下の日付はスキップされました（既に日記が存在します）") }
-                                el("ul") { each({ res().skipped }, key = { it }) { d -> el("li") { text { d() } } } }
+                                el("ul") { each({ res().skipped.distinct() }, key = { it }) { d -> el("li") { text { d() } } } }
                             }
                         }
                         show({ res().imagesSkipped.isNotEmpty() }) {
                             div(cls("warning")) {
                                 p(cls("warning-title")) { text("取り込まなかった画像") }
                                 el("ul") {
-                                    each({ res().imagesSkipped }, key = { it.first }) { s -> el("li") { el("code") { text { s().first } }; text { "：" + imageReason(s().second) } } }
+                                    // By position: an archive can hold the same path twice.
+                                    each({ res().imagesSkipped.withIndex().toList() }, key = { it.index }) { s ->
+                                        el("li") { el("code") { text { s().value.first } }; text { "：" + imageReason(s().value.second) } }
+                                    }
                                 }
                             }
                         }

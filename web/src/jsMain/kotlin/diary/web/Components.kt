@@ -23,6 +23,7 @@ import diary.framework.ui.router
 import diary.framework.ui.show
 import diary.framework.ui.signal
 import diary.framework.ui.span
+import diary.framework.ui.switch
 import diary.framework.ui.text
 import diary.shared.EntryDto
 
@@ -119,8 +120,9 @@ fun imageUrl(filename: String) = "/data/images/" + diary.lib.text.PercentEncodin
 fun Ui.entryCard(entry: () -> EntryDto) {
     val e = entry()
     link("/" + e.date, cls("card")) {
-        e.images.firstOrNull()?.let { img ->
-            el("img", cls("thumb"), attr("src", imageUrl(img.filename)), attr("alt", img.originalName), attr("loading", "lazy"))
+        // Follows the entry: a list shown from the cache gets its new images when the refetch arrives.
+        switch({ entry().images.firstOrNull()?.let { it.filename to it.originalName } }) { img ->
+            if (img != null) el("img", cls("thumb"), attr("src", imageUrl(img.first)), attr("alt", img.second), attr("loading", "lazy"))
         }
         div(cls("card-text")) {
             p(cls("card-date")) { text { formatDate(entry().date) } }

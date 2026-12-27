@@ -27,6 +27,7 @@ class FakeServer {
     private var nextId = 1L
     private var nextImage = 1L
     var pastFails = false
+    var zipResult = """{"data":{"imported":2,"skipped":[{"date":"2024-01-05","reason":"already_exists"}],"images_imported":1,"images_skipped":[{"path":"images/20240109/x.png","reason":"no_entry"}]}}"""
 
     fun add(date: String, body: String, version: Long = 1): EntryDto {
         val e = EntryDto(nextId++, date, body, version, "", emptyList(), "2024-03-01T00:00:00+09:00", "2024-03-01T00:00:00+09:00")
@@ -128,7 +129,7 @@ class FakeServer {
                 }
             }
             r.method == "POST" && path == "/api/import/zip" ->
-                200 to """{"data":{"imported":2,"skipped":[{"date":"2024-01-05","reason":"already_exists"}],"images_imported":1,"images_skipped":[{"path":"images/20240109/x.png","reason":"no_entry"}]}}"""
+                200 to zipResult
             r.method == "POST" && path.startsWith("/api/entries/") && path.endsWith("/images") -> {
                 val d = path.removePrefix("/api/entries/").removeSuffix("/images")
                 val e = entries[d] ?: return err(404, "NOT_FOUND", "日記が見つかりません")
@@ -880,6 +881,87 @@ class WebTest {
         assertTrue(t.find(".logout").isEmpty())
         assertTrue(t.find("a").none { it.text.trim() == "設定" }, "and no settings")
         assertTrue(t.find("form.login-form").isEmpty())
+    }
+
+    // --- found by a review (2026-12-27) ---
+
+    /** An editor in conflict: "元" was opened, another tab saved "別のタブ". */
+    private fun conflicted(): TestApp {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit")
+        otherTabSaves("2024-03-10", "別のタブ")
+        t.type(t.first("#body"), "自分の")
+        t.timers.advance(30_000)
+        assertTrue(t.text.contains("他のタブ/端末"))
+        return t
+    }
+
+    @Test
+    fun forcingSavesEvenTheTextFromBeforeTheEdit() {
+        val t = conflicted()
+        t.type(t.first("#body"), "元")
+        t.dialogs.answers += true
+        t.click(t.first("button.force"))
+        assertEquals("元", server.entries.getValue("2024-03-10").body)
+        assertFalse(t.text.contains("他のタブ/端末"))
+        t.type(t.first("#body"), "元＋追記")
+        t.timers.advance(30_000)
+        assertEquals("元＋追記", server.entries.getValue("2024-03-10").body, "autosave works again")
+    }
+
+    @Test
+    fun aForcedSaveThatFailsIsSentAgain() {
+        val t = conflicted()
+        t.type(t.first("#body"), "元")
+        val answer = t.http.auto
+        t.http.auto = { 500 to "" }
+        t.dialogs.answers += true
+        t.click(t.first("button.force"))
+        assertEquals("別のタブ", server.entries.getValue("2024-03-10").body)
+        t.http.auto = answer
+        t.timers.advance(30_000)
+        assertEquals("元", server.entries.getValue("2024-03-10").body)
+    }
+
+    @Test
+    fun forcingAnEmptyTextAsksForOneAndKeepsTheConflict() {
+        val t = conflicted()
+        t.type(t.first("#body"), " ")
+        t.click(t.first("button.force"))
+        assertTrue(t.dialogs.asked.isEmpty())
+        assertTrue(t.text.contains("本文を入力してください"))
+        t.type(t.first("#body"), "書き直し")
+        t.dialogs.answers += true
+        t.click(t.first("button.force"))
+        assertEquals("書き直し", server.entries.getValue("2024-03-10").body)
+    }
+
+    @Test
+    fun aCachedListGetsItsThumbnailsWhenTheRefetchArrives() {
+        server.add("2024-03-10", "x")
+        val t = app("/", manual = true)
+        fun answerAll() { while (t.http.open.isNotEmpty()) t.http.open.first().answer(server) }
+        answerAll()
+        t.click(t.first("a.card")); answerAll()
+        t.first("label.dropzone").dispatch(TestEvent("drop", files = listOf(file("a.png")))); answerAll()
+        t.click(t.byText("一覧", "a"))
+        assertTrue(t.find("img.thumb").isEmpty(), "the cached list")
+        answerAll()
+        assertEquals(listOf<String?>("a.png"), t.find("img.thumb").map { it.attributes["alt"] })
+    }
+
+    @Test
+    fun aZipWithTheSameDateOrPathTwiceIsReported() {
+        val skipped = """{"date":"2024-01-05","reason":"already_exists"}"""
+        val image = """{"path":"images/x.png","reason":"unreadable"}"""
+        server.zipResult = """{"data":{"imported":1,"skipped":[$skipped,$skipped],"images_imported":0,"images_skipped":[$image,$image]}}"""
+        val t = app("/import")
+        // Larger than the server's default limit: the page leaves the decision to the server.
+        t.find("label.dropzone")[0].dispatch(TestEvent("drop", files = listOf(file("backup.zip", "application/zip", 3L shl 30))))
+        t.click(t.byText("一括インポートする", "button"))
+        assertEquals(listOf("1件インポートしました"), t.toasts())
+        assertEquals(1, t.text.split("2024-01-05").size - 1)
+        assertEquals(2, t.text.split("images/x.png：画像を読み込めません").size - 1)
     }
 }
 

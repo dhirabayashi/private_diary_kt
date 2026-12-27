@@ -156,11 +156,18 @@ class AutoSave(
         }
     }
 
-    /** "Save mine anyway": adopts the server's version and saves the current text over it. */
+    /**
+     * "Save mine anyway": adopts the server's version and saves the current text over it. An empty
+     * text cannot be saved, so then the conflict stays.
+     */
     fun forceSave(): Task<Unit> {
         val v = conflictVersion ?: return Task.failed(IllegalStateException("競合状態ではありません"))
+        if (body().isBlank()) return Task.failed(IllegalStateException("本文が空です"))
         version = v
         conflictVersion = null
+        // The server has another text now, so ours must be sent even if it equals the last one saved
+        // here; and again by the next autosave, should this request fail.
+        savedBody.set(null)
         return save()
     }
 }

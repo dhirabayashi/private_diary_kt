@@ -92,6 +92,7 @@ fun Ui.entryForm(api: EntriesApi, o: EntryFormOptions): AutoSave {
     }
 
     fun force() {
+        if (!body.check()) return
         if (!dialogs.confirm("サーバー上の他の変更を上書きして保存します。よろしいですか？")) return
         // A second conflict shows the banner again; other failures show in the status line.
         auto.forceSave()

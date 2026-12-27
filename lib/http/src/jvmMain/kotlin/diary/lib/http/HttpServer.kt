@@ -71,8 +71,14 @@ class HttpServer(
     /** The bound address (useful with port 0). */
     val localAddress: SocketAddress get() = server.localAddress
 
+    /** Throws an [IOException] that names the address when it cannot be listened on (a port in use, say). */
     fun start(): HttpServer {
-        server.bind(config.address, 128)
+        try {
+            server.bind(config.address, 128)
+        } catch (e: IOException) {
+            server.close()
+            throw IOException("cannot listen on ${describe(config.address)}: ${e.message}", e)
+        }
         acceptThread = Thread.ofPlatform().name("http-accept").daemon(false).start(::acceptLoop)
         reaperThread = Thread.ofVirtual().name("http-reaper").start(::reapLoop)
         log.info("listening", "address" to describe(server.localAddress), "tls" to (config.tls != null))
@@ -134,6 +140,10 @@ class HttpServer(
     fun stop(grace: Duration = 10.seconds) {
         if (!draining.compareAndSet(false, true)) return
         server.close()
+        if (!::reaperThread.isInitialized) { // never started: nothing to wait for, and the socket file is not ours
+            stopped.set(true)
+            return
+        }
         (config.address as? UnixDomainSocketAddress)?.let { try { java.nio.file.Files.deleteIfExists(it.path) } catch (_: IOException) {} }
         acceptThread.interrupt()
         val end = System.nanoTime() + grace.inWholeNanoseconds

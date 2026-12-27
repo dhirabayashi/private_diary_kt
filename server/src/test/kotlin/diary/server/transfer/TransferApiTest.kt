@@ -232,4 +232,50 @@ class TransferApiTest {
         gate.exports.release()
         assertEquals(200, c.get("/api/export").status)
     }
+
+    /** An archive of STORED entries, so that a changed byte breaks one entry's CRC and nothing else. */
+    private fun storedZip(vararg entries: Pair<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { z ->
+            z.setMethod(ZipOutputStream.STORED)
+            for ((n, d) in entries) {
+                z.putNextEntry(java.util.zip.ZipEntry(n).also { e -> e.size = d.size.toLong(); e.crc = java.util.zip.CRC32().also { it.update(d) }.value })
+                z.write(d)
+                z.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    @Test
+    fun aDamagedImageDoesNotStopTheImport() {
+        val image = png(1)
+        val archive = storedZip("20240101.txt" to "a".toByteArray(), "20240102.txt" to "b".toByteArray(), "20240103.txt" to "c".toByteArray(),
+            "images/20240102/bad.png" to image, "images/20240102/good.png" to png(2))
+        val at = (0..archive.size - image.size).first { i -> image.indices.all { archive[i + it] == image[it] } } + image.size / 2
+        archive[at] = (archive[at] + 1).toByte()
+        val r = importZip(archive)
+        assertEquals("""{"data":{"imported":3,"skipped":[],"images_imported":1,"images_skipped":[{"path":"images/20240102/bad.png","reason":"unreadable"}]}}""", r.text.trim())
+    }
+
+    /** Random numbers with leading zeros too (1 in 16), or the next start would not know the file. */
+    @Test
+    fun temporaryNamesAlwaysHave16Digits() {
+        val files = TempFiles(createTempDirectory("names"))
+        repeat(500) {
+            val name = files.create("upload-", ".zip").fileName.toString()
+            assertTrue(Regex("upload-[0-9a-f]{16}\\.zip").matches(name), name)
+        }
+    }
+
+    @Test
+    fun startingRemovesOnlyItsOwnTemporaryFiles() {
+        val dir = createTempDirectory("own-tmp")
+        val left = TempFiles(dir).let { listOf(it.create("upload-", ".zip"), it.create("export-", ".zip")) }
+        val mine = listOf("note.txt", "upload-photos.zip", "upload-1.zip", "export-20240101.zip", "export-20240101123456.zip").map { Files.writeString(dir.resolve(it), "x") }
+        val folder = Files.createDirectories(dir.resolve("sub/deep"))
+        TempFiles(dir)
+        assertTrue(left.none { Files.exists(it) }, "left over from a crash")
+        assertTrue((mine + listOf(folder)).all { Files.exists(it) }, "the user's own")
+    }
 }

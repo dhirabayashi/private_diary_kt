@@ -13,6 +13,7 @@ import diary.lib.log.LogSink
 import diary.lib.log.Logger
 import diary.shared.AppInfo
 import diary.server.auth.AuthService
+import java.io.IOException
 import kotlin.system.exitProcess
 
 private object StdoutSink : LogSink {
@@ -99,5 +100,12 @@ fun main(args: Array<String>) {
             try { redirect?.stop() } finally { listeners.watcher?.close(); container.close() }
         },
     )
-    server.runUntilShutdown()
+    try {
+        server.runUntilShutdown()
+    } catch (e: IOException) {
+        // The main or the redirect port cannot be listened on. Exiting runs the shutdown hook, which stops
+        // the other server and closes the database.
+        log.error("cannot start", "error" to e.message)
+        exitProcess(1)
+    }
 }

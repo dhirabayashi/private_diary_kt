@@ -206,4 +206,22 @@ class AppFrameworkTest {
         assertEquals(1, t.find("a").size)
         assertEquals("noopener noreferrer", t.first("a").attributes["rel"])
     }
+
+    @Test
+    fun aQueryInvalidatedDuringItsFetchIsFetchedAgain() {
+        val t = TestApp()
+        val client = QueryClient(now = { t.timers.now })
+        t.render {
+            val q = client.query({ listOf("e") }) { t.http.send(HttpRequest("GET", "/e")).map { it.body } }
+            p { text { q.data() ?: "" } }
+        }
+        client.invalidate(listOf("e"))
+        client.invalidate(listOf("e"))
+        assertEquals(1, t.http.requests.size, "not two at once")
+        t.http.last().respond(200, "before the change")
+        assertEquals(2, t.http.requests.size)
+        t.http.last().respond(200, "after it")
+        assertEquals("after it", t.text)
+        assertEquals(2, t.http.requests.size, "once is enough")
+    }
 }

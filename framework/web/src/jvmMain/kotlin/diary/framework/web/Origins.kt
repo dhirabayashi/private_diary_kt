@@ -50,10 +50,12 @@ internal fun parseIp(s: String): InetAddress? {
 }
 
 /**
- * Where a request really came from (PLAN.md 2.4 `proxy` mode). Forwarding headers (`Forwarded`, else
- * `X-Forwarded-For` / `-Proto` / `-Host`) are believed only from a connection by a trusted proxy (a
+ * Where a request really came from (PLAN.md 2.4 `proxy` mode). Forwarding headers
+ * (`X-Forwarded-For` / `-Proto` / `-Host`) are believed only from a connection by a trusted proxy (a
  * Unix domain socket counts as one); from anyone else they are ignored. The client is the rightmost
  * forwarded address that is not a trusted proxy.
+ *
+ * `Forwarded` (RFC 7239) is not read: Caddy and nginx do not set it, and pass on what a client sent.
  *
  * Without [trusted], the client is the peer and the scheme is [scheme] (`https` behind our own TLS).
  */
@@ -77,28 +79,16 @@ class Forwarding(private val scheme: String, private val trusted: List<IpRange>?
         val fromProxy = trusted != null && (unix || (peer != null && trusted.any { it.contains(peer) }))
         if (!fromProxy) return Info(peerText, scheme, call.headers["Host"], viaProxy = false)
 
-        val forwarded = call.headers.getAll("Forwarded")
-        val hops: List<Map<String, String>> = if (forwarded.isNotEmpty()) {
-            forwarded.flatMap { parseForwarded(it) }
-        } else {
-            val fors = call.headers.getAll("X-Forwarded-For").flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }
-            val last = buildMap {
-                call.headers.getAll("X-Forwarded-Proto").flatMap { it.split(',') }.lastOrNull()?.trim()?.let { put("proto", it) }
-                call.headers.getAll("X-Forwarded-Host").flatMap { it.split(',') }.lastOrNull()?.trim()?.let { put("host", it) }
-            }
-            fors.mapIndexed { i, f -> if (i == fors.lastIndex) last + ("for" to f) else mapOf("for" to f) }.ifEmpty { listOf(last) }
-        }
-        // The hop the trusted proxy added is the last one: its proto and host are the ones it saw.
-        val nearest = hops.lastOrNull() ?: emptyMap()
+        fun values(name: String) = call.headers.getAll(name).flatMap { it.split(',') }.map { it.trim() }
         var client = peerText
-        for (hop in hops.asReversed()) {
-            val f = hop["for"] ?: break
-            val addr = stripPort(f)
-            client = addr
-            val ip = parseIp(addr)
+        for (f in values("X-Forwarded-For").filter { it.isNotEmpty() }.asReversed()) {
+            client = stripPort(f)
+            val ip = parseIp(client)
             if (ip == null || trusted.none { it.contains(ip) }) break
         }
-        return Info(client, nearest["proto"]?.lowercase() ?: "http", nearest["host"] ?: call.headers["Host"], viaProxy = true)
+        // The last values are the ones the trusted proxy added: what it saw itself.
+        return Info(client, values("X-Forwarded-Proto").lastOrNull()?.lowercase() ?: "http",
+            values("X-Forwarded-Host").lastOrNull() ?: call.headers["Host"], viaProxy = true)
     }
 
     internal companion object {
@@ -110,37 +100,6 @@ class Forwarding(private val scheme: String, private val trusted: List<IpRange>?
             s.count { it == ':' } == 1 -> s.substringBefore(':')
             s.count { it == ':' } > 1 && parseIp(s) == null -> s.substringBeforeLast(':')
             else -> s
-        }
-
-        /** RFC 7239: `for=1.2.3.4;proto=https, for="[::1]:80"` → one map per element. */
-        fun parseForwarded(value: String): List<Map<String, String>> {
-            val out = ArrayList<Map<String, String>>()
-            var current = HashMap<String, String>()
-            var i = 0
-            fun finishPair(pair: String) {
-                val eq = pair.indexOf('=')
-                if (eq > 0) current.putIfAbsent(pair.substring(0, eq).trim().lowercase(), pair.substring(eq + 1).trim())
-            }
-            val pair = StringBuilder()
-            while (i < value.length) {
-                val c = value[i]
-                when {
-                    c == '"' -> {
-                        i++
-                        while (i < value.length && value[i] != '"') {
-                            if (value[i] == '\\' && i + 1 < value.length) i++
-                            pair.append(value[i]); i++
-                        }
-                    }
-                    c == ';' -> { finishPair(pair.toString()); pair.clear() }
-                    c == ',' -> { finishPair(pair.toString()); pair.clear(); out += current; current = HashMap() }
-                    else -> pair.append(c)
-                }
-                i++
-            }
-            finishPair(pair.toString())
-            out += current
-            return out
         }
     }
 }

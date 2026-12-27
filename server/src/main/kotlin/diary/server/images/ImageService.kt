@@ -1,8 +1,6 @@
 package diary.server.images
 
 import diary.framework.data.DataStore
-import diary.framework.data.Session
-import diary.framework.data.asc
 import diary.framework.data.eq
 import diary.framework.data.select
 import diary.framework.web.ApiException
@@ -77,10 +75,6 @@ class ImageService(
         }
         files.delete(filename)
     }
-
-    /** The files of an entry's images, for removing them after the entry. */
-    fun Session.filesOf(entryId: Long): List<String> =
-        list(Images.select(Images.filename).where(Images.entryId eq entryId).orderBy(Images.id.asc())) { it[Images.filename] }
 
     private fun invalidImage() = ApiException(400, "INVALID_IMAGE", "対応していない画像形式です")
 }

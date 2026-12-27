@@ -154,16 +154,16 @@ class SecurityTest {
         assertEquals("https", app.send("GET", "/who", "8.8.8.8:1", "Host" to "diary.example", "X-Forwarded-For" to "1.1.1.1", *https).text().trim(),
             "an untrusted peer's headers are ignored, so it is not HTTPS")
         assertEquals("2001:db8::1 https diary.example", who("[::ffff:127.0.0.1]:4000",
-            "Forwarded" to "for=192.0.2.60;proto=http, for=\"[2001:db8::1]:4711\";proto=https;host=diary.example"))
+            "X-Forwarded-For" to "192.0.2.60, [2001:db8::1]:4711", "X-Forwarded-Proto" to "http, https", "X-Forwarded-Host" to "diary.example"))
+        assertEquals("203.0.113.9 https diary.example", who("127.0.0.1:4000", "X-Forwarded-For" to "203.0.113.9", *https,
+            "Forwarded" to "for=1.2.3.4;proto=https;host=diary.example"), "Forwarded may be the client's own claim, passed on by the proxy")
         assertEquals("unix https diary.example", who("unix", *https), "a Unix socket's peer is the proxy, and no client was named")
         assertEquals("https", app.send("GET", "/who", "127.0.0.1:4000", "Host" to "diary.example", "X-Forwarded-Proto" to "http").text().trim())
         assertEquals(400, app.send("GET", "/who", "127.0.0.1:4000", "Host" to "evil.example", "X-Forwarded-Proto" to "https", "X-Forwarded-Host" to "evil.example").status)
     }
 
     @Test
-    fun forwardedHeadersParse() {
-        assertEquals(listOf(mapOf("for" to "a", "proto" to "https"), mapOf("for" to "[::1]:80", "by" to "x;y")),
-            Forwarding.parseForwarded("For=a;proto=https, for=\"[::1]:80\";by=\"x;y\""))
+    fun portsAreStrippedFromAddresses() {
         assertEquals("1.2.3.4", Forwarding.stripPort("1.2.3.4:5"))
         assertEquals("::1", Forwarding.stripPort("[::1]:5"))
         assertEquals("::1", Forwarding.stripPort("::1"))

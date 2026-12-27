@@ -169,4 +169,14 @@ class HttpServerTest {
             assertTrue(s.readToEnd().endsWith("hi\n"))
         }
     }
+
+    @Test
+    fun aPortInUseIsNamedAndStoppingIsHarmless() {
+        java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { taken ->
+            val s = HttpServer(HttpServerConfig(InetSocketAddress(InetAddress.getLoopbackAddress(), taken.localPort)), hello, Logger("test", MemoryLogSink()))
+            val e = kotlin.test.assertFailsWith<java.io.IOException> { s.start() }
+            assertTrue(e.message!!.startsWith("cannot listen on 127.0.0.1:${taken.localPort}: "), e.message)
+            s.stop()
+        }
+    }
 }

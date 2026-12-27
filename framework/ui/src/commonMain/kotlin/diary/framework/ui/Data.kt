@@ -1,7 +1,7 @@
 package diary.framework.ui
 
 /*
- * Data fetching (PLAN.md 2.5): cached queries with explicit invalidation, and mutations.
+ * Data fetching (PLAN.md 2.5): cached queries with explicit invalidation.
  *
  * There is no refetch when the window regains focus, and none in the background at all: a query
  * fetches when a component first needs data it does not have (or has had longer than the cache's
@@ -35,7 +35,8 @@ class QueryClient(private val now: () -> Long, private val freshMillis: Long = 3
         var subscribers = 0
 
         fun load() {
-            if (inFlight != null) return
+            if (inFlight != null) return // if it was marked stale meanwhile, it loads again when done
+            stale = false
             fetching.set(true)
             val t = fetch()
             inFlight = t
@@ -48,7 +49,8 @@ class QueryClient(private val now: () -> Long, private val freshMillis: Long = 3
                     fetching.set(false)
                 }
                 fetchedAt = now()
-                stale = false
+                // Invalidated during the fetch: the answer may be from before the change.
+                if (stale && subscribers > 0) load()
             }
         }
 
@@ -111,14 +113,3 @@ class QueryClient(private val now: () -> Long, private val freshMillis: Long = 3
 val QUERY_CLIENT = ContextKey<QueryClient>("query client")
 
 fun queryClient(): QueryClient = inject(QUERY_CLIENT)
-
-/** A write operation with its pending state, for buttons that must not be pressed twice. */
-class Mutation<A, T>(private val run: (A) -> Task<T>) {
-    private val running = signal(0)
-    val pending: ReadSignal<Boolean> = memo { running() > 0 }
-
-    operator fun invoke(arg: A): Task<T> {
-        running.update { it + 1 }
-        return run(arg).onDone { running.update { it - 1 } }
-    }
-}
