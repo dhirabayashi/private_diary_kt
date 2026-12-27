@@ -101,11 +101,20 @@ fun Ui.entryForm(api: EntriesApi, o: EntryFormOptions): AutoSave {
         div(cls("field")) {
             label(attr("for", "date"), cls("label")) { text("日付"); span(cls("required")) { text("*") } }
             val readOnly = { o.dateReadOnly || auto.creating() || auto.autoCreated() }
+            var accepted = date.value.peek()
             input(
                 attr("id", "date"), attr("type", "date"), attr("max") { today() }, cls("input"), classIf("readonly") { readOnly() },
                 prop("readOnly") { readOnly() },
                 bind(date),
-                on("input") { e -> o.onDateChange(e.targetValue ?: "") },
+                on("input") { e ->
+                    // A calendar opened before the input became read-only can still pick a date (Chrome): put it back.
+                    if (readOnly()) {
+                        date.set(accepted)
+                    } else {
+                        accepted = e.targetValue ?: ""
+                        o.onDateChange(accepted)
+                    }
+                },
             )
             p(cls("field-error")) { text { date.error() ?: "" } }
         }

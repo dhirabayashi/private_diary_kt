@@ -495,6 +495,27 @@ class WebTest {
         assertEquals(true, t.first("#date").properties["readOnly"])
     }
 
+    /** Chrome: a calendar left open still picks a date after the input became read-only. */
+    @Test
+    fun aDatePickedWhileTheDateIsFixedIsPutBack() {
+        server.add("2024-03-13", "別の日")
+        val t = app("/new", manual = true)
+        t.http.open.single().answer(server)
+        t.type(t.first("#date"), "2024-03-14")
+        t.http.open.single().answer(server)
+        t.type(t.first("#body"), "本文")
+        t.timers.advance(30_000)
+        t.type(t.first("#date"), "2024-03-13") // while the entry is being created
+        assertEquals("2024-03-14", t.first("#date").properties["value"])
+        t.http.open.single().answer(server) // only the save: the other date was not asked for
+        t.type(t.first("#date"), "2024-03-13") // and after it was created
+        assertEquals("2024-03-14", t.first("#date").properties["value"])
+        assertTrue(t.http.open.isEmpty())
+        assertEquals("/new", t.navigation.location, "the other entry's editor does not open")
+        assertEquals("本文", server.entries.getValue("2024-03-14").body)
+        assertEquals("別の日", server.entries.getValue("2024-03-13").body)
+    }
+
     @Test
     fun aDeletedEntryCanBeWrittenAgain() {
         server.add("2024-03-15", "消した本文")
