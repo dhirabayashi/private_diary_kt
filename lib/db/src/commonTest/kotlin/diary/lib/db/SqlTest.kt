@@ -803,7 +803,6 @@ class SqlTest {
             assertTrue(part in e.message!!, "$sql: ${e.message}")
         }
         for ((sql, part) in listOf(
-            "WITH RECURSIVE a AS (SELECT 1) SELECT 1" to "WITH RECURSIVE is not supported",
             "WITH a AS NOT MATERIALIZED (SELECT 1) SELECT 1" to "MATERIALIZED is not supported",
             "WITH a AS (DELETE FROM entries) SELECT 1" to "only a SELECT",
             "WITH a AS (SELECT 1) DROP TABLE entries" to "after WITH",
@@ -823,6 +822,8 @@ class SqlTest {
         assertEquals(listOf(listOf(4L, 5L, 5L, true)), rows("SELECT with, (with + 1), (with) + 1, 4 IN (with, 9) FROM with"))
         assertEquals(listOf(listOf(4L)), rows("WITH with AS (SELECT with FROM (SELECT 4 AS with) x) SELECT with FROM with"))
         assertEquals(listOf(listOf(1L)), rows("WITH recursive AS (SELECT 1 AS v) SELECT v FROM recursive"))
+        assertEquals(listOf(listOf(1L)), rows("WITH recursive (v) AS (SELECT 1) SELECT v FROM recursive"))
+        assertEquals(listOf(1L, 2L), rows("WITH RECURSIVE recursive (v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM recursive WHERE v < 2) SELECT v FROM recursive").map { it[0] })
     }
 
     /** One that is read twice is computed once, whoever reads it; one that is not read, never. */
@@ -905,6 +906,12 @@ class SqlTest {
         assertEquals(1, reads("SELECT (SELECT COUNT(*) FROM (SELECT y FROM b) q WHERE q.y = x) FROM a"))
         assertEquals(1, reads("SELECT (WITH q AS (SELECT y FROM b) SELECT COUNT(*) FROM q WHERE q.y = x) FROM a"))
         assertEquals(3, reads("SELECT (SELECT COUNT(*) FROM (SELECT y FROM b WHERE y = x) q) FROM a"))
+        // In a SELECT that runs for each row of a recursion.
+        val numbers = "r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN"
+        assertEquals(1, reads("WITH RECURSIVE q AS (SELECT y FROM b), $numbers q ON y = 1 WHERE n < 9) SELECT n FROM r"))
+        assertEquals(1, reads("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT y FROM b) q JOIN r ON y = 1 WHERE n < 9) SELECT n FROM r"))
+        assertEquals(1, reads("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + (SELECT MIN(y) FROM b) FROM r WHERE n < 9) SELECT n FROM r"))
+        assertEquals(1, reads("WITH RECURSIVE r (n) AS (SELECT y FROM b UNION ALL SELECT n + 1 FROM r WHERE n < 9) SELECT p.n FROM r p JOIN r q ON TRUE"))
         assertEquals(3, reads("SELECT (SELECT COUNT(*) FROM a AS p JOIN (SELECT y FROM b WHERE y = a.x) q ON TRUE) FROM a"))
     }
 
@@ -1057,5 +1064,126 @@ class SqlTest {
             val deep = (1..n).joinToString(", ") { "c$it AS (SELECT v FROM c${it - 1} $op SELECT 0 $op SELECT 0)" }.replace("FROM c0", "FROM (SELECT 1 AS v) z")
             assertEquals(if (op == "UNION") 2L else 1L, rows("WITH ${deep.replace("c1 AS (SELECT v FROM (SELECT 1 AS v) z", "c1 AS (SELECT 1 AS v")} SELECT COUNT(*) FROM c$n")[0][0])
         }
+    }
+
+    private val numbers = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r"
+
+    @Test
+    fun recursiveQueries() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, p INTEGER); INSERT INTO a VALUES (1, NULL), (2, 1), (3, 1), (4, 2)")
+        assertEquals(listOf(1L, 2L, 3L), rows("$numbers WHERE n < 3) SELECT n FROM r ORDER BY n").map { it[0] })
+        val ps = c.prepare("WITH RECURSIVE r (x, depth) AS (SELECT x, 0 FROM a WHERE x = ? UNION ALL SELECT a.x, depth + 1 FROM r JOIN a ON a.p = r.x) SELECT COUNT(*), MAX(depth) FROM r")
+        fun run() = ps.bindAll(1).query().use { r -> r.toList().single().map { plain(it) } }
+        assertEquals(listOf<Any?>(4L, 2L), run())
+        c.execute("INSERT INTO a VALUES (5, 4)")
+        assertEquals(listOf<Any?>(5L, 3L), run())
+        // A cycle: UNION ends, as it knows the first rows too, and NULL equals NULL.
+        c.execute("UPDATE a SET p = 5 WHERE x = 1")
+        assertEquals(5L, rows("WITH RECURSIVE r (x, z) AS (SELECT 1, p FROM a WHERE p = 99 UNION SELECT 1, NULL UNION SELECT a.x, NULL FROM r JOIN a ON a.p = r.x) SELECT COUNT(*) FROM r")[0][0])
+        // It reads what was there at the start.
+        assertEquals(5, c.execute("WITH RECURSIVE r (x) AS (SELECT 1 UNION SELECT a.x FROM r JOIN a ON a.p = r.x) INSERT INTO a (p) SELECT x FROM r").rowsAffected)
+        assertEquals(listOf(7L, 8L), rows("WITH RECURSIVE r (n) AS (SELECT 7 UNION ALL SELECT ? FROM r WHERE n = 7) SELECT n FROM r ORDER BY n", 8).map { it[0] })
+        assertEquals(0, db.openSnapshots())
+    }
+
+    /** Nothing in a recursion may call itself for each row, and each of its rows is read once. */
+    @Test
+    fun recursionCanBeLong() {
+        assertEquals(listOf(listOf(100_000L, 100_000L)), rows("$numbers WHERE n < 100000) SELECT COUNT(*), MAX(n) FROM r"))
+    }
+
+    @Test
+    fun recursiveQueriesRunOnlyAsFarAsNeeded() {
+        assertEquals(listOf(1L, 2L, 3L), rows("$numbers) SELECT n FROM r LIMIT 3").map { it[0] })
+        assertEquals(3L, rows("$numbers LIMIT 3) SELECT COUNT(*) FROM r p JOIN r q ON p.n = q.n")[0][0])
+        assertEquals(listOf(listOf<Any?>(true)), rows("$numbers) SELECT EXISTS (SELECT 1 FROM r WHERE n = 50)"))
+        // The third row fails.
+        val fails = "WITH RECURSIVE r (n) AS (SELECT 9223372036854775806 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r"
+        assertEquals(2, rows("$fails LIMIT 2").size)
+        assertFailsWith<SqlExecutionException> { rows("$fails LIMIT 3") }
+        // Nor are the rows of one turn computed before they are asked for.
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2), (3)")
+        for (turn in listOf("SELECT 9223372036854775805 + x FROM a UNION ALL SELECT n FROM r", "SELECT 0 UNION ALL SELECT 9223372036854775805 + x FROM r JOIN a ON TRUE")) {
+            val most = if ("SELECT 0" in turn) 3 else 2
+            assertEquals(most, rows("WITH RECURSIVE r (n) AS ($turn) SELECT n FROM r LIMIT $most").size)
+            assertFailsWith<SqlExecutionException> { rows("WITH RECURSIVE r (n) AS ($turn) SELECT n FROM r LIMIT ${most + 1}") }
+        }
+        c.prepare("$numbers) SELECT n FROM r").query().use { r -> assertTrue(r.next()) }
+        assertEquals(0, db.openSnapshots())
+    }
+
+    @Test
+    fun recursionsHaveALimit() {
+        Database.inMemory(DatabaseOptions(maxRecursiveRows = 10, maxRecursiveText = 31)).use { small ->
+            small.withConnection { c ->
+                fun count(sql: String) = c.queryList(sql).size
+                assertEquals(10, count("$numbers WHERE n < 10) SELECT n FROM r"))
+                assertEquals(10, count("$numbers) SELECT n FROM r LIMIT 10"))
+                for (sql in listOf("$numbers WHERE n < 11) SELECT n FROM r", "$numbers) SELECT n FROM r LIMIT 11", "$numbers LIMIT 3 OFFSET 8) SELECT n FROM r")) {
+                    assertTrue("more than 10 rows" in assertFailsWith<SqlExecutionException>(sql) { count(sql) }.message!!)
+                }
+                // Rows that are left out do not count.
+                assertEquals(10, count("WITH RECURSIVE r (n) AS (SELECT 0 UNION SELECT (n + m) % 10 FROM r, (SELECT 1 AS m UNION SELECT 2 UNION SELECT 3) q) SELECT n FROM r"))
+                // 1 + 2 + 4 + 8 + 16 = 31 characters.
+                val doubling = "WITH RECURSIVE r (n, t) AS (SELECT 1, 'x' UNION ALL SELECT n + 1, t || t FROM r WHERE n < ?) SELECT n FROM r"
+                assertEquals(5, c.prepare(doubling).bindAll(5).query().use { it.toList().size })
+                val e = assertFailsWith<SqlExecutionException> { c.prepare(doubling).bindAll(6).query().use { it.toList() } }
+                assertTrue("more than 31 characters" in e.message!!, e.message)
+                assertFailsWith<SqlExecutionException> { count("WITH RECURSIVE r (n, t) AS (SELECT 1, X'${"00".repeat(16)}' UNION ALL SELECT n + 1, t FROM r WHERE n < 2) SELECT n FROM r") }
+            }
+            assertEquals(0, small.openSnapshots())
+        }
+    }
+
+    @Test
+    fun recursiveQueryErrors() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, y TEXT)")
+        val onlyThere = "only in the FROM of its last SELECT"
+        for ((query, part) in listOf(
+            "SELECT n FROM r" to onlyThere,
+            "SELECT n FROM r UNION ALL SELECT 1" to onlyThere,
+            "SELECT 1 UNION ALL SELECT n FROM r UNION ALL SELECT n FROM r" to onlyThere,
+            "SELECT 1 INTERSECT SELECT n FROM r" to onlyThere,
+            "SELECT 1 EXCEPT SELECT n FROM r" to onlyThere,
+            "SELECT 1 UNION ALL SELECT (SELECT n FROM r)" to onlyThere,
+            "SELECT 1 UNION ALL SELECT n FROM r WHERE EXISTS (SELECT 1 FROM r)" to onlyThere,
+            "SELECT 1 UNION ALL SELECT n FROM (SELECT n FROM r) q" to onlyThere,
+            "SELECT 1 UNION ALL SELECT p.n FROM r p, r q" to "only once",
+            "SELECT 1 UNION ALL SELECT x FROM a LEFT JOIN r ON n = x" to "right of a LEFT JOIN",
+            "SELECT 1 UNION ALL SELECT MAX(n) FROM r" to "aggregates or GROUP BY",
+            "SELECT 1 UNION ALL SELECT n FROM r GROUP BY n" to "aggregates or GROUP BY",
+            "SELECT 1 UNION ALL SELECT DISTINCT n FROM r" to "DISTINCT",
+            "SELECT 1 UNION ALL SELECT n FROM r ORDER BY 1" to "ORDER BY",
+            "SELECT 1 UNION ALL SELECT n, 1 FROM r" to "have 1 and 2 columns",
+            "SELECT 1 UNION ALL SELECT 'a' FROM r" to "is INTEGER and TEXT",
+            "SELECT NULL UNION ALL SELECT 1 FROM r" to "column 1 (n) of r is always NULL in its first SELECT",
+            "SELECT 1, 2 UNION ALL SELECT n, n FROM r" to "r has 1 column names for 2 columns",
+            "SELECT 1 UNION ALL SELECT n FROM s" to "a query can only read the ones before it",
+        )) {
+            val sql = "WITH RECURSIVE r (n) AS ($query), s AS (SELECT 1 AS n) SELECT n FROM r"
+            val e = assertFailsWith<SqlSemanticException>(sql) { rows(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        for ((sql, part) in listOf(
+            "WITH r (n) AS (SELECT 1 UNION ALL SELECT n FROM r) SELECT 1" to "needs WITH RECURSIVE",
+            "SELECT (WITH RECURSIVE r (n) AS (SELECT x UNION ALL SELECT n FROM r) SELECT 1 FROM r) FROM a" to "r in WITH uses a.x",
+        )) {
+            assertTrue(part in assertFailsWith<SqlSemanticException>(sql) { rows(sql) }.message!!)
+        }
+        // A query of the same name further in is not itself.
+        assertEquals(listOf(1L, 7L), rows("WITH RECURSIVE r (n) AS (WITH r AS (SELECT 7 AS n) SELECT 1 UNION ALL SELECT n FROM r) SELECT n FROM r ORDER BY n").map { it[0] })
+    }
+
+    @Test
+    fun explainShowsRecursion() {
+        c.execute("CREATE TABLE a (x INTEGER PRIMARY KEY, p INTEGER)")
+        c.execute("CREATE INDEX a_p ON a (p)")
+        assertEquals(
+            listOf(
+                "PROJECT x", "  SCAN (CTE r)", "CTE r (ONCE)", "  PROJECT x", "    LIMIT 9", "      RECURSIVE UNION", "        PROJECT 1", "          ONE ROW",
+                "        PROJECT a.x", "          NESTED LOOP", "            SCAN (PREVIOUS ROW) AS q", "            SEARCH a USING INDEX a_p (p = q.x) FILTER a.p = q.x",
+            ),
+            c.queryList("EXPLAIN WITH RECURSIVE r (x) AS (SELECT 1 AS x UNION SELECT a.x FROM r AS q JOIN a ON a.p = q.x LIMIT 9) SELECT x FROM r").map { plain(it[0]) },
+        )
     }
 }

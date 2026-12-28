@@ -44,7 +44,12 @@ class Eval(
     /** The values of [BSubquery.captures] while a subquery runs. */
     private val captures: List<SqlValue> = emptyList(),
     private val subqueries: Subqueries? = null,
+    /** In the SELECT of a query of WITH RECURSIVE that reads itself: the row it runs for. */
+    val previous: Row? = null,
 ) {
+    /** This one, for a run of a SELECT that reads [row] as its [previous]. */
+    fun withPrevious(row: Row) = Eval(params, captures, subqueries, row)
+
     /** Runs subqueries, and keeps the results of those that are the same for the whole statement. */
     class Subqueries(val run: (QueryPlan, Eval) -> Sequence<Row>) {
         val once = HashMap<BoundSelect, Any>()
@@ -68,8 +73,8 @@ class Eval(
             val rows by lazy(LazyThreadSafetyMode.NONE) { run().toList() }
             return { rows.asSequence() }
         }
-        // The same for the whole statement, in which a query with captures runs many times.
-        if (!again && captures.isEmpty()) return ::run
+        // The same for the whole statement, in which a query with captures or a previous row runs many times.
+        if (!again && captures.isEmpty() && previous == null) return ::run
         return {
             @Suppress("UNCHECKED_CAST")
             (runner.once[r.query] as List<Row>? ?: run().toList().also { runner.once[r.query] = it }).asSequence()

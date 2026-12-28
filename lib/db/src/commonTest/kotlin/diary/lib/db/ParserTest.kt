@@ -138,6 +138,7 @@ class ParserTest {
         val with = "WITH a (x) AS (SELECT 1), b AS (WITH c AS (SELECT 2 AS y) SELECT y FROM c) SELECT x FROM a CROSS JOIN b"
         val combined = "WITH a AS (SELECT 1 UNION SELECT 2) SELECT DISTINCT x FROM a WHERE x > 0 UNION ALL SELECT 3 INTERSECT SELECT id FROM t GROUP BY id HAVING COUNT(*) > 1 " +
             "EXCEPT SELECT 4 ORDER BY 1 DESC LIMIT 5 OFFSET 6"
-        for (q in listOf(sql, with, combined)) assertEquals(q, SqlFormatter.select(Parser.parse(q).statement as Select))
+        val recursive = "WITH RECURSIVE a (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM a), b AS (SELECT 2) SELECT x FROM a"
+        for (q in listOf(sql, with, combined, recursive)) assertEquals(q, SqlFormatter.select(Parser.parse(q).statement as Select))
     }
 }

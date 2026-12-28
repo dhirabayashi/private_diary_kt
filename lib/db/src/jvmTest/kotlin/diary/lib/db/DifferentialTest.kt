@@ -931,6 +931,110 @@ class DifferentialTest {
     @Test
     fun randomCombinedQueriesMatchSqlite2() = randomCombined(2)
 
+    @Test
+    fun recursiveQueries() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, p INTEGER, d TEXT);
+            CREATE TABLE g (a INTEGER, b INTEGER);
+            WITH RECURSIVE r (id) AS (SELECT id FROM e UNION ALL SELECT e.id FROM r JOIN e ON e.p = r.id) SELECT * FROM r;
+            INSERT INTO e VALUES (1, NULL, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 2, 'd'), (5, 4, 'e'), (6, NULL, 'f'), (7, 6, 'g');
+            INSERT INTO g VALUES (1, 2), (2, 3), (3, 1), (3, 4), (4, 4), (5, 6), (NULL, 1), (6, NULL);
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 4;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 4) SELECT COUNT(*), SUM(n) FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 9 LIMIT 3 OFFSET 2) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 9 LIMIT 0) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT -1 OFFSET 1) SELECT * FROM r LIMIT 2;
+            WITH RECURSIVE r (id, k) AS (SELECT id, 0 FROM e WHERE p IS NULL UNION ALL SELECT e.id, k + 1 FROM r JOIN e ON e.p = r.id) SELECT * FROM r ORDER BY id;
+            WITH RECURSIVE r (id, k) AS (SELECT id, 0 FROM e WHERE p IS NULL UNION ALL SELECT e.id, k + 1 FROM e JOIN r ON e.p = r.id) SELECT * FROM r ORDER BY id;
+            WITH RECURSIVE r (id, path) AS (SELECT id, d FROM e WHERE p IS NULL UNION ALL SELECT e.id, path || '/' || d FROM r, e WHERE e.p = r.id) SELECT path FROM r ORDER BY path;
+            WITH RECURSIVE r (id) AS (SELECT 5 UNION ALL SELECT p FROM e JOIN r ON e.id = r.id) SELECT * FROM r ORDER BY id;
+            WITH RECURSIVE r (id) AS (SELECT 5 UNION ALL SELECT e.p FROM r LEFT JOIN e ON e.id = r.id WHERE r.id IS NOT NULL) SELECT * FROM r ORDER BY id;
+            WITH RECURSIVE r (v) AS (SELECT 1 UNION SELECT b FROM r JOIN g ON g.a = v) SELECT * FROM r ORDER BY v;
+            WITH RECURSIVE r (v) AS (SELECT 5 UNION SELECT b FROM r JOIN g ON g.a IS v) SELECT * FROM r ORDER BY v;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT 1 UNION SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT id FROM e EXCEPT SELECT 1 UNION ALL SELECT n + 10 FROM r WHERE n < 20) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT COUNT(*) FROM e UNION ALL SELECT n - 1 FROM r WHERE n > 0) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE b (n) AS (SELECT 2), r (n) AS (SELECT n FROM b UNION ALL SELECT r.n + b.n FROM r JOIN b ON TRUE WHERE r.n < 9) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT r.n + q.n FROM (SELECT MAX(id) AS n FROM e) q, r WHERE r.n < 30) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3), s (n) AS (SELECT 10 UNION ALL SELECT s.n + 1 FROM s JOIN r ON s.n = r.n + 9) SELECT * FROM s ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + (SELECT MAX(id) FROM e WHERE id <= r.n) FROM r WHERE n < 30) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE EXISTS (SELECT 1 FROM e WHERE p = r.n)) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n IN (SELECT p FROM e) LIMIT 9) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT (WITH r (n) AS (SELECT 7) SELECT n FROM r) FROM r WHERE n < 3) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT p.n, q.n FROM r p JOIN r q ON p.n < q.n ORDER BY 1, 2;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 9) SELECT n FROM r LEFT JOIN e ON e.id = n WHERE e.id IS NULL ORDER BY n;
+            WITH RECURSIVE e (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM e WHERE id < 3) SELECT id FROM e ORDER BY id;
+            WITH RECURSIVE r (n, z) AS (SELECT 1, NULL UNION ALL SELECT n + 1, NULL FROM r WHERE n < 3) SELECT * FROM r ORDER BY n;
+            WITH RECURSIVE r (n, z) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, NULL FROM r WHERE n < 3) SELECT * FROM r ORDER BY n;
+            SELECT id, (WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT SUM(n) FROM r WHERE n <= e.id) FROM e ORDER BY id;
+            SELECT id FROM e WHERE id IN (WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n * 2 FROM r WHERE n < 99) SELECT n FROM r) ORDER BY id;
+            SELECT * FROM (WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r) x ORDER BY n;
+            WITH RECURSIVE r (n) AS (SELECT n FROM r) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT MAX(n) FROM r) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n FROM (SELECT n FROM r) x) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT x.n FROM r x, r y) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n FROM s), s (n) AS (SELECT n FROM r) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n, 2 FROM r) SELECT * FROM r;
+            WITH RECURSIVE r (n) AS (SELECT 20 UNION ALL SELECT n + 1 FROM r WHERE n < 23) INSERT INTO e (id, p) SELECT n, n - 1 FROM r;
+            SELECT * FROM e ORDER BY id;
+            WITH RECURSIVE r (id) AS (SELECT 21 UNION ALL SELECT e.id FROM r JOIN e ON e.p = r.id) UPDATE e SET d = 'under' WHERE id IN (SELECT id FROM r);
+            SELECT * FROM e ORDER BY id;
+            WITH RECURSIVE r (id) AS (SELECT 1 UNION ALL SELECT e.id FROM r JOIN e ON e.p = r.id) DELETE FROM e WHERE id IN (SELECT id FROM r);
+            SELECT * FROM e ORDER BY id
+            """,
+        )
+    }
+
+    /** Recursions that end: with UNION over the values of the tables, or with a number that counts up. */
+    private fun randomRecursive(seed: Int) {
+        val rnd = Random(seed)
+        val sources = Sources(rnd, queries = true, combined = true)
+        joinTables(rnd)
+        val keys = listOf("id", "a", "d")
+        repeat(3000) {
+            val with = sources.with()
+            val g = Gen(rnd) { if (rnd.nextInt(3) == 0 && it in keys) "r.v" else "p.$it" }
+            val counted = rnd.nextBoolean()
+            val op = if (counted && rnd.nextBoolean()) "UNION ALL" else "UNION"
+            val k = if (counted) ", 0" else ""
+            // Adding 0 gives it a type also where the column is always NULL, which is an intended difference.
+            val start = List(rnd.nextInt(1, 3)) { "SELECT q.${keys.random(rnd)} + 0$k FROM ${sources.next(null, 1)} AS q" + if (rnd.nextBoolean()) " WHERE ${Gen(rnd) { c -> "q.$c" }.bool(1)}" else "" }
+                .reduce { a, b -> "$a ${setOp(rnd)} $b" }
+            val table = "${sources.next(null, 1)} AS p"
+            val on = "p.${keys.random(rnd)} ${if (rnd.nextInt(4) == 0) "IS" else "="} r.v" + if (rnd.nextInt(3) == 0) " AND ${g.bool(1)}" else ""
+            val from = when (rnd.nextInt(4)) { 0 -> "$table JOIN r ON $on"; 1 -> "r LEFT JOIN $table ON $on"; 2 -> "r, $table"; else -> "r JOIN $table ON $on" }
+            val where = listOfNotNull(
+                if (counted) "r.k < 2" else null,
+                if (", " in from) on else null,
+                if (rnd.nextInt(3) == 0) g.bool(1) else null,
+                if (rnd.nextInt(4) == 0) "${if (rnd.nextBoolean()) "NOT " else ""}EXISTS (SELECT 1 FROM t AS s WHERE s.a = r.v)" else null,
+            )
+            val next = "SELECT p.${keys.random(rnd)}${if (counted) ", r.k + 1" else ""} FROM $from" + if (where.isEmpty()) "" else " WHERE ${where.joinToString(" AND ") { "($it)" }}"
+            val r = "r (v${if (counted) ", k" else ""}) AS ($start $op $next)"
+            val sql = if (with.isEmpty()) "WITH RECURSIVE $r " else with.replaceFirst("WITH ", "WITH RECURSIVE ").trimEnd() + ", $r "
+            // With UNION ALL there can be thousands of rows: rather count the equal ones.
+            when (rnd.nextInt(4)) {
+                0 -> both("${sql}SELECT x.id, (SELECT COUNT(*) FROM r WHERE r.v = x.a) FROM t AS x ORDER BY x.id")
+                1 -> both("${sql}SELECT DISTINCT m.v, n.v FROM r AS m JOIN (SELECT DISTINCT v FROM r) AS n ON m.v < n.v ORDER BY 1, 2 LIMIT 20")
+                else -> both("${sql}SELECT v${if (counted) ", k" else ""}, COUNT(*) FROM r GROUP BY v${if (counted) ", k" else ""} ORDER BY 1${if (counted) ", 2" else ""}")
+            }
+        }
+        assertTrue(comparedRows > 10_000, "compared only $comparedRows rows")
+        assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
+        assertEquals(0, ours.openSnapshots())
+    }
+
+    @Test
+    fun randomRecursiveQueriesMatchSqlite1() = randomRecursive(1)
+
+    @Test
+    fun randomRecursiveQueriesMatchSqlite2() = randomRecursive(2)
+
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
      * no floating point, no silent conversion on overflow, no bare columns next to an aggregate, a limit on key sizes.
@@ -973,7 +1077,13 @@ class DifferentialTest {
             "WITH k AS (SELECT * FROM t), t AS (SELECT 1 AS v) SELECT 1",
             "SELECT (WITH c AS (SELECT k.v FROM k WHERE k.v = t.b) SELECT COUNT(*) FROM c) FROM t",
             "WITH c AS (SELECT nosuch FROM t) SELECT 1",
-            "WITH RECURSIVE c AS (SELECT 1 AS v) SELECT v FROM c",
+            "WITH c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
+            "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 UNION ALL SELECT n + 5 FROM c WHERE n < 3) SELECT n FROM c",
+            "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
+            "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT t.id FROM t LEFT JOIN c ON c.n = t.id WHERE t.id > 99) SELECT n FROM c",
+            "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 ORDER BY 1) SELECT n FROM c",
+            "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT 'x' FROM c WHERE n = 1) SELECT n FROM c",
+            "WITH RECURSIVE c (n) AS (SELECT NULL UNION ALL SELECT 1 FROM c WHERE n IS NULL) SELECT n FROM c",
             "WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT v FROM c",
             "SELECT 1 UNION SELECT 'a'",
             "SELECT 1 AS v, 2 AS v UNION SELECT 1, 2 ORDER BY v",

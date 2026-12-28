@@ -2,6 +2,7 @@ package diary.lib.db.exec
 
 import diary.lib.db.ConstraintException
 import diary.lib.db.ConstraintKind
+import diary.lib.db.DatabaseOptions
 import diary.lib.db.DbCorruptException
 import diary.lib.db.DbException
 import diary.lib.db.SqlExecutionException
@@ -26,8 +27,10 @@ import diary.lib.db.plan.BoundUpdate
 import diary.lib.db.plan.Grouping
 import diary.lib.db.plan.OutputColumn
 import diary.lib.db.plan.Planner
+import diary.lib.db.plan.PreviousRow
 import diary.lib.db.plan.QueryPlan
 import diary.lib.db.plan.QueryResult
+import diary.lib.db.plan.Recursive
 import diary.lib.db.plan.Step
 import diary.lib.db.plan.StoredTable
 import diary.lib.db.plan.WritePlan
@@ -59,7 +62,7 @@ private fun keyColumn(key: Key, i: Int): SqlValue = key.getOrNull(i) ?: throw Db
  * stops the scan). Writes keep every index in step with the table and enforce NOT NULL, CHECK,
  * UNIQUE / PRIMARY KEY and FOREIGN KEY (with ON DELETE CASCADE) row by row.
  */
-class Executor(private val catalogOf: (TreeSource) -> Catalog) {
+class Executor(private val options: DatabaseOptions = DatabaseOptions(), private val catalogOf: (TreeSource) -> Catalog) {
 
     // --- reading ---
 
@@ -133,7 +136,32 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
             is QueryResult -> ev.rowsOf(source, again = !first || source.readers > 1).let { rows -> { rows() } }
             // A sort or a group is computed as soon as the query is set up: not before its turn.
             is Combined -> { _ -> Sequence { combine(source) { Sequence { select(src, it.plan, ev).iterator() } }.iterator() } }
+            is Recursive -> { _ -> recurse(source) { q, previous -> select(src, q.plan, if (previous == null) ev else ev.withPrevious(previous)) } }
+            is PreviousRow -> { _ -> sequenceOf(ev.previous!!) }
         }
+
+    /**
+     * The rows of [r], as they are found. Rows wait in a queue for their turn, so the calls do not nest
+     * however long the recursion is. Nothing else could stop one that has no end: hence the limits.
+     */
+    private fun recurse(r: Recursive, run: (BoundSelect, Row?) -> Sequence<Row>): Sequence<Row> = sequence {
+        val waiting = ArrayDeque<Row>()
+        val seen = if (r.op == SetOp.UNION) HashSet<Row>() else null
+        var count = 0
+        var text = 0L
+        var rows = run(r.first, null)
+        while (true) {
+            for (row in rows) {
+                if (seen?.add(row) == false) continue
+                if (++count > options.maxRecursiveRows) throw SqlExecutionException("a recursive query returned more than ${options.maxRecursiveRows} rows; does it end?")
+                for (v in row) text += when (v) { is SqlValue.Text -> v.value.length; is SqlValue.Blob -> v.size; else -> 0 }
+                if (text > options.maxRecursiveText) throw SqlExecutionException("the rows of a recursive query have more than ${options.maxRecursiveText} characters; does it end?")
+                waiting.addLast(row)
+                yield(row)
+            }
+            rows = run(r.next, waiting.removeFirstOrNull() ?: break)
+        }
+    }
 
     /**
      * The rows of [c], from left to right. The queries of UNION and UNION ALL are only run when their

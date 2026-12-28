@@ -87,8 +87,11 @@ enum class JoinKind { INNER, LEFT, CROSS }
 /** One more table for FROM, joined to everything before it. [on] is null exactly for CROSS (and a comma). */
 data class Join(val kind: JoinKind, val table: FromItem, val on: Expr?)
 
-/** `name (column, …) AS (SELECT …)` of WITH: a query that the statement reads by [name], like a table. */
-data class Cte(val name: String, val columns: List<String>?, val select: Select, val pos: Int = -1)
+/**
+ * `name (column, …) AS (SELECT …)` of WITH: a query that the statement reads by [name], like a table.
+ * In a WITH RECURSIVE all are [recursive]: they may read themselves, but need not.
+ */
+data class Cte(val name: String, val columns: List<String>?, val select: Select, val pos: Int = -1, val recursive: Boolean = false)
 
 enum class SetOp(val sql: String) { UNION("UNION"), UNION_ALL("UNION ALL"), INTERSECT("INTERSECT"), EXCEPT("EXCEPT") }
 

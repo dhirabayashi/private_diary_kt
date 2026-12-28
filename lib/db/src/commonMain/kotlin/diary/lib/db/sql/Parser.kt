@@ -214,9 +214,9 @@ class Parser private constructor(private val sql: String) {
         if (!startsWith()) return emptyList()
         p++
         val next = tokens[p + 1]
-        if (isWord("recursive") && (next.kind == TokenKind.QUOTED || (next.kind == TokenKind.WORD && next.text.lowercase() !in RESERVED))) {
-            fail("WITH RECURSIVE is not supported")
-        }
+        // RECURSIVE is not reserved either: `WITH recursive AS (…)` defines a query of that name.
+        val recursive = isWord("recursive") && (next.kind == TokenKind.QUOTED || (next.kind == TokenKind.WORD && next.text.lowercase() !in RESERVED))
+        if (recursive) p++
         return commaList {
             val t = peek
             val name = identifier("name of a query")
@@ -225,7 +225,7 @@ class Parser private constructor(private val sql: String) {
             if (isWord("materialized") || isWord("not")) fail("[NOT] MATERIALIZED is not supported")
             expect("(")
             if (!startsQuery()) fail("only a SELECT can be in WITH")
-            Cte(name, columns, subquery(), t.pos)
+            Cte(name, columns, subquery(), t.pos, recursive)
         }
     }
 

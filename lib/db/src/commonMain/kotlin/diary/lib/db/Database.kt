@@ -17,6 +17,10 @@ class DatabaseOptions(
     val checkpointWalBytes: Long = 4L * 1024 * 1024,
     /** Storage v2 keeps up to this many pages (4 KiB each) of the files in memory. */
     val bufferPoolPages: Int = 2_000,
+    /** A query of WITH RECURSIVE fails when it returns more rows than this: it may have no end. */
+    val maxRecursiveRows: Int = 1_000_000,
+    /** The same for the characters (and bytes of BLOBs) in its rows together, as a few rows can double their length each time. */
+    val maxRecursiveText: Long = 100_000_000,
 )
 
 /**
@@ -28,7 +32,7 @@ class Database internal constructor(internal val store: StorageEngine, val optio
     private val catalogCache = AtomicRef<Pair<Any, Catalog>?>(null)
     private val parseCache = AtomicRef<Map<String, ParsedStatement>>(emptyMap())
 
-    internal val executor = Executor(::catalog)
+    internal val executor = Executor(options, ::catalog)
 
     /** The schema as of [src]; reparsed only when the schema tree changed. */
     internal fun catalog(src: TreeSource): Catalog {

@@ -161,6 +161,17 @@ class BoundTerm(val op: SetOp, val query: BoundSelect)
  */
 class Combined(val first: BoundSelect, val terms: List<BoundTerm>, override val columns: List<SourceColumn>) : Source()
 
+/**
+ * A query of WITH RECURSIVE that reads itself. Starting with the rows of [first], [next] runs for
+ * every row of the result, reading it as its [PreviousRow], and adds its rows to the result. [op] is
+ * UNION, which leaves out rows that are there already, or UNION ALL. Like [Combined] it is the only
+ * table of the query that stands for the whole.
+ */
+class Recursive(val first: BoundSelect, val op: SetOp, val next: BoundSelect, override val columns: List<SourceColumn>) : Source()
+
+/** Where a query of WITH RECURSIVE reads itself, by its [name]: the one row it is running for. */
+class PreviousRow(val name: String, override val columns: List<SourceColumn>) : Source()
+
 /** A table of FROM. Its columns start at [offset] in the row; [label] is its name in the query. */
 class BoundTable(val source: Source, val label: String, val offset: Int, val leftJoin: Boolean, val on: BExpr?) {
     val end get() = offset + source.columns.size

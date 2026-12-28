@@ -24,6 +24,8 @@ import diary.lib.db.sql.Literal
 import diary.lib.db.sql.Param
 import diary.lib.db.sql.Select
 import diary.lib.db.sql.SelectItem
+import diary.lib.db.sql.SetOp
+import diary.lib.db.sql.SetTerm
 import diary.lib.db.sql.SqlFormatter
 import diary.lib.db.sql.Subquery
 import diary.lib.db.sql.TableRef
@@ -96,14 +98,23 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
     private fun aliases(s: Select): Set<String> = s.items.mapNotNullTo(HashSet()) { i -> (i as? SelectItem.Expression)?.alias?.let { norm(it) } }
 
-    /** The tables of FROM. An ON condition sees the tables up to its own. */
-    private fun tables(s: Select, parent: Scope?, captures: MutableList<BExpr>): List<BoundTable> {
+    /** The tables of FROM. An ON condition sees the tables up to its own. With [self], this is the part of its query that reads it. */
+    private fun tables(s: Select, parent: Scope?, captures: MutableList<BExpr>, self: Self? = null, previous: PreviousRow? = null): List<BoundTable> {
         val first = s.from ?: return emptyList()
         if (s.joins.size >= MAX_TABLES) fail("too many tables in FROM: at most $MAX_TABLES")
         val out = ArrayList<BoundTable>()
         fun add(item: FromItem, leftJoin: Boolean, on: Expr?) {
-            val t = source(item, parent, captures)
-            val label = item.alias ?: (t as? StoredTable)?.table?.name ?: (t as QueryResult).cte!!
+            val t = if (self != null && isSelf(item, self)) {
+                if (leftJoin) fail("${self.name} cannot read itself on the right of a LEFT JOIN")
+                if (out.any { it.source === previous }) fail("${self.name} can read itself only once")
+                previous!!
+            } else source(item, parent, captures)
+            val label = item.alias ?: when (t) {
+                is StoredTable -> t.table.name
+                is QueryResult -> t.cte!!
+                is PreviousRow -> t.name
+                is Combined, is Recursive -> throw IllegalStateException("not a table of FROM")
+            }
             if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
             val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
             if (plain.end > MAX_COLUMNS) fail("too many columns in FROM: at most $MAX_COLUMNS")
@@ -114,8 +125,15 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         return out
     }
 
-    /** The queries of one WITH by name; null for those that are not bound yet. */
-    private class Ctes(val byName: LinkedHashMap<String, QueryResult?>)
+    /** The queries of one WITH by name; null for those that are not bound yet. [binding] is the one that is being bound. */
+    private class Ctes(val byName: LinkedHashMap<String, QueryResult?>, var binding: Cte? = null)
+
+    /** A query of WITH RECURSIVE while it is bound: one that may read itself. */
+    private class Self(val level: Ctes, val name: String, val columns: List<String>?)
+
+    /** Whether [item] is [self], and not a query of that name in a WITH further in. */
+    private fun isSelf(item: FromItem, self: Self) =
+        item is TableRef && norm(item.name) == norm(self.name) && ctes.last { norm(item.name) in it.byName } === self.level
 
     /**
      * The WITH clauses around what is being bound, innermost last. Not in [Scope], as LIMIT and VALUES
@@ -143,7 +161,10 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val outer = ArrayList<BExpr>()
             val before = depth
             depth = 0
-            val query = bindSelect(w.select, parent?.let { Scope(emptyList(), it, ArrayList()) }, outer, emptyList())
+            level.binding = w
+            val self = if (w.recursive) Self(level, w.name, w.columns) else null
+            val query = bindSelect(w.select, parent?.let { Scope(emptyList(), it, ArrayList()) }, outer, emptyList(), self)
+            level.binding = null
             if (outer.isNotEmpty()) {
                 val c = outer[0] as BCapture
                 fail("${w.name} in WITH uses ${c.table}.${c.name} of the query around it; put the query in FROM instead")
@@ -160,7 +181,13 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     /** The query of WITH that [name] stands for, or null if it is not one: the innermost WITH decides. */
     private fun cte(name: String): QueryResult? {
         val level = ctes.lastOrNull { norm(name) in it.byName } ?: return null
-        return level.byName[norm(name)] ?: fail("$name is read in WITH before it is complete: a query can only read the ones before it")
+        level.byName[norm(name)]?.let { return it }
+        val self = level.binding?.takeIf { norm(it.name) == norm(name) }
+        fail("$name is read in WITH before it is complete: " + when {
+            self == null -> "a query can only read the ones before it"
+            self.recursive -> "it can read itself only in the FROM of its last SELECT, after UNION or UNION ALL, and not in a subquery"
+            else -> "to read itself it needs WITH RECURSIVE"
+        })
     }
 
     private fun source(item: FromItem, parent: Scope?, captures: MutableList<BExpr>): Source = when (item) {
@@ -175,34 +202,51 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     fun bindSelect(s: Select): BoundSelect = bindSelect(s, null, ArrayList(), emptyList())
 
     /** [expected] are the types that placeholders among the outputs get. */
-    private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect =
+    private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>, self: Self? = null): BoundSelect =
         withCtes(s.with, parent) {
             val before = depth
             depth = 0
-            val query = bindBody(s, parent, captures, expected)
+            val query = if (s.terms.isEmpty()) bindBody(s, parent, captures, expected) else combined(s, parent, captures, expected, self)
             if (++depth > MAX_DEPTH) fail("too many queries that read each other: at most $MAX_DEPTH deep")
             depth = maxOf(depth, before)
             query
         }
 
     /** A query with UNION and the like: its parts, read as the only table of a query that orders and limits them. */
-    private fun combined(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
+    private fun combined(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>, self: Self?): BoundSelect {
         if (s.terms.size >= MAX_TERMS) fail("too many queries combined with UNION and the like: at most $MAX_TERMS")
         val first = bindBody(s.copy(orderBy = emptyList(), limit = null, offset = null, with = emptyList(), terms = emptyList()), parent, captures, expected)
         val types = first.outputs.mapTo(ArrayList()) { it.expr.type }
-        val terms = s.terms.map { t ->
-            val q = bindBody(t.select, parent, captures, types.mapIndexed { i, known -> known ?: expected.getOrNull(i) })
+        fun term(t: SetTerm, previous: PreviousRow? = null): BoundTerm {
+            val q = bindBody(t.select, parent, captures, types.mapIndexed { i, known -> known ?: expected.getOrNull(i) }, self.takeIf { previous != null }, previous)
             if (q.outputs.size != types.size) fail("the queries around ${t.op.sql} have ${types.size} and ${q.outputs.size} columns")
             for ((i, o) in q.outputs.withIndex()) {
                 val type = o.expr.type ?: continue
                 val known = types[i]
                 if (known != null && known != type) fail("column ${i + 1} (${first.outputs[i].name}) of the queries around ${t.op.sql} is $known and $type")
+                // The rows it reads have the types of the ones before it, which are known by now.
+                if (known == null && previous != null) fail("column ${i + 1} (${previous.columns[i].name}) of ${previous.name} is always NULL in its first SELECT, so its type is not known")
                 types[i] = type
             }
-            BoundTerm(t.op, q)
+            return BoundTerm(t.op, q)
         }
-        val source = Combined(first, terms, first.outputs.mapIndexed { i, o -> SourceColumn(o.name, types[i]) })
-        val outputs = source.columns.mapIndexed { i, c -> OutputColumn(c.name, BColumn(i, c.type, c.name)) }
+        fun columns() = first.outputs.mapIndexed { i, o -> SourceColumn(o.name, types[i]) }
+        val last = s.terms.last()
+        val recursive = self != null && (last.op == SetOp.UNION || last.op == SetOp.UNION_ALL) &&
+            (listOfNotNull(last.select.from) + last.select.joins.map { it.table }).any { isSelf(it, self) }
+        val terms = (if (recursive) s.terms.dropLast(1) else s.terms).map { term(it) }
+        val source = if (!recursive) Combined(first, terms, columns()) else {
+            if (s.orderBy.isNotEmpty()) fail("${self.name} reads itself, so it cannot have an ORDER BY; put it where ${self.name} is read")
+            val names = self.columns
+            if (names != null && names.size != types.size) fail("${self.name} has ${names.size} column names for ${types.size} columns")
+            val start = if (terms.isEmpty()) first else whole(Combined(first, terms, columns()))
+            val next = term(last, PreviousRow(self.name, columns().mapIndexed { i, c -> SourceColumn(names?.get(i) ?: c.name, c.type) })).query
+            // What these give would depend on how many rows are handed on at once.
+            if (next.group != null) fail("the SELECT in which ${self.name} reads itself cannot have aggregates or GROUP BY")
+            if (next.distinct) fail("the SELECT in which ${self.name} reads itself cannot have DISTINCT; use UNION")
+            Recursive(start, last.op, next, columns())
+        }
+        val outputs = outputsOf(source)
         val order = s.orderBy.map { item ->
             val name = (item.expr as? ColumnRef)?.takeIf { it.table == null }?.column
             val named = if (name == null) emptyList() else outputs.filter { norm(it.name) == norm(name) }
@@ -211,13 +255,20 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
                 ?: fail("ORDER BY after UNION and the like can only use the names (of the first SELECT) and numbers of the columns; for more, put the query in FROM")
             SortKey(e, item.descending)
         }
-        val table = BoundTable(source, "", 0, false, null)
-        return BoundSelect(listOf(table), null, outputs, order, s.limit?.let { integer(it, "LIMIT") }, s.offset?.let { integer(it, "OFFSET") }, null, false)
+        return whole(source, outputs, order, s.limit?.let { integer(it, "LIMIT") }, s.offset?.let { integer(it, "OFFSET") })
     }
 
-    private fun bindBody(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
-        if (s.terms.isNotEmpty()) return combined(s, parent, captures, expected)
-        val tables = tables(s, parent, captures)
+    private fun outputsOf(source: Source) = source.columns.mapIndexed { i, c -> OutputColumn(c.name, BColumn(i, c.type, c.name)) }
+
+    /** The query that reads [source] as its only table. */
+    private fun whole(source: Source, outputs: List<OutputColumn> = outputsOf(source), order: List<SortKey> = emptyList(), limit: BExpr? = null, offset: BExpr? = null) =
+        BoundSelect(listOf(BoundTable(source, "", 0, false, null)), null, outputs, order, limit, offset, null, false)
+
+    /** A single SELECT; [self] and [previous] as in [tables]. */
+    private fun bindBody(
+        s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>, self: Self? = null, previous: PreviousRow? = null,
+    ): BoundSelect {
+        val tables = tables(s, parent, captures, self, previous)
         val noTables = tables.isEmpty() && parent == null
         val outputs = outputs(s.items, if (noTables) null else Scope(tables, parent, captures), Flags(aggregate = true), expected)
         val scope = if (noTables) null else Scope(tables, parent, captures, aliases(s))

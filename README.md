@@ -209,8 +209,19 @@ jq -c 'select(.logger == "audit")' diary.log   # 監査ログだけを見る
 diary sql [--db パス]   # サーバーを止めた状態で使う
 ```
 
-たとえば、年ごとの件数と文字数は次のように調べられます（`GROUP BY`・`HAVING`・`DISTINCT`・`IN` と、`COUNT`・`SUM`・`MIN`・`MAX` が使えます。結合と副問い合わせはまだありません）。
+たとえば、年ごとの件数と文字数は次のように調べられます（集計のほかに、結合・副問い合わせ・`WITH`（`RECURSIVE` も）・`UNION` などが使えます）。
 
 ```sql
 SELECT SUBSTR(entry_date, 1, 4) AS year, COUNT(*), SUM(LENGTH(body)) FROM entries GROUP BY year ORDER BY year;
+```
+
+ある月（ここでは 2026 年 11 月）の、日記を書いていない日は次のように調べられます。
+
+```sql
+WITH RECURSIVE days (n, d) AS (
+  SELECT 1, '2026-11-01'
+  UNION ALL
+  SELECT n + 1, '2026-11-' || SUBSTR('010203040506070809101112131415161718192021222324252627282930', 2 * n + 1, 2) FROM days WHERE n < 30
+)
+SELECT d FROM days WHERE d NOT IN (SELECT entry_date FROM entries) ORDER BY d;
 ```

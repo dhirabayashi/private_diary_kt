@@ -46,7 +46,7 @@ object SqlFormatter {
 
     fun select(s: Select): String {
         val sb = StringBuilder()
-        if (s.with.isNotEmpty()) s.with.joinTo(sb, ", ", "WITH ", " ") { w ->
+        if (s.with.isNotEmpty()) s.with.joinTo(sb, ", ", if (s.with[0].recursive) "WITH RECURSIVE " else "WITH ", " ") { w ->
             quoteIdentifier(w.name) + (w.columns?.joinToString(", ", " (", ")") { quoteIdentifier(it) } ?: "") + " AS (${select(w.select)})"
         }
         core(s, sb)

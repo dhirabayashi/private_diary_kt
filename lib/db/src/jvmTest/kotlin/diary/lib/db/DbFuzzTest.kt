@@ -72,10 +72,11 @@ class DbFuzzTest {
             "WITH a AS (SELECT MAX(version) AS v FROM entries) UPDATE entries SET version = (SELECT v + 1 FROM a); WITH a AS (SELECT id FROM images) DELETE FROM images WHERE id IN (SELECT id FROM a); INSERT INTO images (entry_id, filename, original_name, created_at) WITH a AS (SELECT 1 AS v) SELECT v, 'f', 'o', 'x' FROM a",
             "SELECT id, entry_date AS d FROM entries UNION SELECT entry_id, filename FROM images WHERE id > 1 EXCEPT SELECT 1, 'a.png' ORDER BY d DESC, 1 LIMIT 3",
             "WITH a AS (SELECT id FROM entries UNION ALL SELECT entry_id FROM images INTERSECT SELECT ?) SELECT id FROM entries WHERE id IN (SELECT id FROM a EXCEPT SELECT 9)",
+            "WITH RECURSIVE r (n, t) AS (SELECT 1, 'x' UNION ALL SELECT n + 1, t || t FROM r WHERE n < 5) SELECT * FROM r LEFT JOIN entries e ON e.id = n; WITH RECURSIVE r AS (SELECT 1 AS id UNION SELECT i.entry_id FROM r JOIN images i ON i.id = r.id LIMIT 9) SELECT id FROM r",
             "PRAGMA table_info(entries); DROP INDEX images_entry; CREATE UNIQUE INDEX u ON images (filename)",
         ).map { it.encodeToByteArray() }
         val tokens = listOf(
-            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "FROM (SELECT ", ") AS a", "WITH a AS (SELECT ", ", b AS (SELECT ", "FROM a ", "UNION ", "UNION ALL ", "UNION SELECT ", "INTERSECT ", "EXCEPT ", "e.", ".*",
+            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "FROM (SELECT ", ") AS a", "WITH a AS (SELECT ", "WITH RECURSIVE a AS (SELECT ", "RECURSIVE ", ", b AS (SELECT ", "FROM a ", "UNION ", "UNION ALL ", "UNION SELECT ", "INTERSECT ", "EXCEPT ", "e.", ".*",
             "LIMIT ", "OFFSET ", "INSERT INTO ", "VALUES (", "UPDATE ", "SET ", "DELETE ", "CREATE TABLE ", "CREATE INDEX ", "DROP TABLE ",
             "PRIMARY KEY", "UNIQUE", "REFERENCES entries(id)", "ON DELETE CASCADE", "DEFAULT ", "CHECK (", "BEGIN", "COMMIT", "ROLLBACK",
             "(", ")", "((((((((", ",", ";", "'", "''", "\"", "?", "?1", "*", "/", "%", "||", "-", "--", "/*", "*/", "=", "<>", ">=",
@@ -83,8 +84,10 @@ class DbFuzzTest {
         ).map { it.encodeToByteArray() }
         // Messages end with the name or text they are about ("no such column: x"): leave that out.
         val describe = { m: String -> m.substringBefore(": ").substringBefore(" (at offset").substringBefore(" starting with ") }
+        // A recursion multiplies the work too, however few tables there are.
+        val small = DatabaseOptions(maxRecursiveRows = 50, maxRecursiveText = 10_000)
         Fuzz.run(Fuzz.Target("sql", seeds, tokens, maxLength = 4096, weight = 0.5, rejects = ::refusal, describe = describe) { input ->
-            Database.inMemory().use { db ->
+            Database.inMemory(small).use { db ->
                 db.withConnection { c ->
                     c.executeScript(schema)
                     val statements = c.prepareScript(input.decodeToString()).take(20)

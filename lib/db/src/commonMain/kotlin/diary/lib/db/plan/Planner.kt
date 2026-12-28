@@ -114,7 +114,7 @@ object Planner {
             val order = if (i == 0) orderBy else emptyList()
             val (access, inOrder) = when (val source = t.source) {
                 is StoredTable -> chooseAccess(source.table, conditions(if (t.leftJoin) on else filters, t.offset, t.end), order, hasLimit && i == 0)
-                is QueryResult, is Combined -> null to order.isEmpty()
+                is QueryResult, is Combined, is Recursive, is PreviousRow -> null to order.isEmpty()
             }
             if (i == 0) sorted = inOrder
             Step(t, access, on, filters)
@@ -354,6 +354,8 @@ class Explainer private constructor() {
         is QueryResult -> "SCAN ${number(source.query, source.captures, source.cte)}" +
             if (s.table.label == source.cte) "" else " AS ${SqlFormatter.quoteIdentifier(s.table.label)}"
         is Combined -> "COMBINE"
+        is Recursive -> "RECURSIVE ${source.op.sql}"
+        is PreviousRow -> "SCAN (PREVIOUS ROW)" + if (s.table.label == source.name) "" else " AS ${SqlFormatter.quoteIdentifier(s.table.label)}"
     }
 
     private fun select(p: QueryPlan): List<String> {
@@ -383,6 +385,9 @@ class Explainer private constructor() {
         val below = "  ".repeat(lines.size)
         (p.steps.singleOrNull()?.table?.source as? Combined)?.let { c ->
             return out + (select(c.first.plan) + c.terms.flatMap { listOf(it.op.sql) + select(it.query.plan) }).map { below + it }
+        }
+        (p.steps.singleOrNull()?.table?.source as? Recursive)?.let { r ->
+            return out + (select(r.first.plan) + select(r.next.plan)).map { below + it }
         }
         return if (p.steps.size < 2) out else out + p.steps.map { below + step(it) }
     }
