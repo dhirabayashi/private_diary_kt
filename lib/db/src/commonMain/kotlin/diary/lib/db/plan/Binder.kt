@@ -106,6 +106,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val label = item.alias ?: (t as? StoredTable)?.table?.name ?: (t as QueryResult).cte!!
             if (out.any { norm(it.label) == norm(label) }) fail("table name used more than once: $label; give one an alias")
             val plain = BoundTable(t, label, out.lastOrNull()?.end ?: 0, leftJoin, null)
+            if (plain.end > MAX_COLUMNS) fail("too many columns in FROM: at most $MAX_COLUMNS")
             out += if (on == null) plain else BoundTable(t, label, plain.offset, leftJoin, condition(on, Scope(out + plain, parent, captures, aliases(s)), "ON"))
         }
         add(first, false, null)
@@ -122,6 +123,13 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
      */
     private val ctes = ArrayList<Ctes>()
 
+    /**
+     * How many queries, one reading the other, are below what is being bound. They run inside each
+     * other, so without a limit a long chain of WITH would overflow the stack; the parser only
+     * limits how deep the parentheses are.
+     */
+    private var depth = 0
+
     /** Binds the queries of [with], then [body], which can read them. */
     private fun <T> withCtes(with: List<Cte>, parent: Scope?, body: () -> T): T {
         if (with.isEmpty()) return body()
@@ -133,6 +141,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         ctes += level
         for (w in with) {
             val outer = ArrayList<BExpr>()
+            val before = depth
+            depth = 0
             val query = bindSelect(w.select, parent?.let { Scope(emptyList(), it, ArrayList()) }, outer, emptyList())
             if (outer.isNotEmpty()) {
                 val c = outer[0] as BCapture
@@ -140,7 +150,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             }
             val names = w.columns
             if (names != null && names.size != query.outputs.size) fail("${w.name} has ${names.size} column names for ${query.outputs.size} columns")
-            level.byName[norm(w.name)] = QueryResult(query, emptyList(), w.name, names)
+            level.byName[norm(w.name)] = QueryResult(query, emptyList(), w.name, names, depth)
+            // It counts where it is read.
+            depth = before
         }
         return body().also { ctes.removeAt(ctes.size - 1) }
     }
@@ -152,7 +164,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     }
 
     private fun source(item: FromItem, parent: Scope?, captures: MutableList<BExpr>): Source = when (item) {
-        is TableRef -> cte(item.name)?.also { it.readers++ } ?: StoredTable(table(item))
+        is TableRef -> cte(item.name)?.also { it.readers++; depth = maxOf(depth, it.depth) } ?: StoredTable(table(item))
         is DerivedTable -> {
             // The scope in between has no tables: the query sees what is around this one, not the tables beside it.
             val own = ArrayList<BExpr>()
@@ -164,7 +176,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
     /** [expected] are the types that placeholders among the outputs get. */
     private fun bindSelect(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect =
-        withCtes(s.with, parent) { bindBody(s, parent, captures, expected) }
+        withCtes(s.with, parent) {
+            val before = depth
+            depth = 0
+            val query = bindBody(s, parent, captures, expected)
+            if (++depth > MAX_DEPTH) fail("too many queries that read each other: at most $MAX_DEPTH deep")
+            depth = maxOf(depth, before)
+            query
+        }
 
     private fun bindBody(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
         val tables = tables(s, parent, captures)
@@ -355,6 +374,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
                     out += OutputColumn(name, b)
                 }
             }
+            if (out.size > MAX_COLUMNS) fail("too many columns in the result: at most $MAX_COLUMNS")
         }
         return out
     }
@@ -561,6 +581,12 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     companion object {
         /** As in SQLite. */
         const val MAX_TABLES = 64
+
+        /** In a result, and in all tables of a FROM together. SQLite has the same limit for a result. */
+        const val MAX_COLUMNS = 2000
+
+        /** See [depth]. */
+        const val MAX_DEPTH = 100
 
         /** The position of the last column of the row that [b] uses, or -1. */
         fun lastColumn(b: BExpr): Int = if (b is BColumn) b.index else children(b).maxOfOrNull { lastColumn(it) } ?: -1

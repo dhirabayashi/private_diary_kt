@@ -907,4 +907,48 @@ class SqlTest {
         assertEquals(3, reads("SELECT (SELECT COUNT(*) FROM (SELECT y FROM b WHERE y = x) q) FROM a"))
         assertEquals(3, reads("SELECT (SELECT COUNT(*) FROM a AS p JOIN (SELECT y FROM b WHERE y = a.x) q ON TRUE) FROM a"))
     }
+
+    @Test
+    fun queriesThatReadEachOtherHaveALimit() {
+        c.executeScript("CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1), (2)")
+        // [n] queries, each reading the one before, and the statement's own.
+        fun chain(n: Int, next: (String) -> String) =
+            "WITH c1 AS (SELECT x FROM a)" + (2..n).joinToString("") { ", c$it AS (${next("c${it - 1}")})" }
+        val forms = listOf<(String) -> String>(
+            { "SELECT x FROM $it" },
+            { "SELECT x FROM $it ORDER BY x" },
+            { "SELECT p.x FROM $it p JOIN $it q ON p.x = q.x" },
+            { "SELECT x FROM a WHERE x <= (SELECT MAX(x) FROM $it)" },
+        )
+        for ((i, form) in forms.withIndex()) {
+            // The last form has a subquery at each step, which counts too.
+            val most = if (i == 3) Binder.MAX_DEPTH / 2 else Binder.MAX_DEPTH - 1
+            assertEquals(listOf(listOf<Any?>(2L)), rows(chain(most, form) + " SELECT COUNT(*) FROM c$most"), "form $i")
+            val e = assertFailsWith<SqlSemanticException>("form $i") { rows(chain(most + 1, form) + " SELECT COUNT(*) FROM c${most + 1}") }
+            assertTrue("read each other" in e.message!!, e.message)
+        }
+        val deep = chain(Binder.MAX_DEPTH, forms[0])
+        assertFailsWith<SqlSemanticException> { c.execute("$deep DELETE FROM a WHERE x IN (SELECT x FROM c${Binder.MAX_DEPTH})") }
+        // Many queries beside each other are not deep.
+        val many = (1..300).joinToString(", ") { "c$it AS (SELECT x FROM a)" }
+        assertEquals(listOf(listOf<Any?>(2L)), rows("WITH $many, s AS (SELECT x FROM c300) SELECT COUNT(*) FROM s WHERE x <= (SELECT MAX(x) FROM c1)"))
+    }
+
+    @Test
+    fun columnsHaveALimit() {
+        fun columns(n: Int) = (1..n).joinToString(", ") { "$it AS c$it" }
+        assertEquals(Binder.MAX_COLUMNS, rows("SELECT ${columns(Binder.MAX_COLUMNS)}").single().size)
+        val half = "(SELECT ${columns(Binder.MAX_COLUMNS / 2)})"
+        assertEquals(Binder.MAX_COLUMNS, rows("SELECT * FROM $half p, $half q").single().size)
+        val doubling = "WITH d0 AS (SELECT 1 AS x)" + (1..30).joinToString("") { ", d$it AS (SELECT * FROM d${it - 1} p, d${it - 1} q)" }
+        for ((sql, message) in listOf(
+            "SELECT ${columns(Binder.MAX_COLUMNS + 1)}" to "too many columns in the result",
+            "SELECT *, 1 FROM $half p, $half q" to "too many columns in the result",
+            "SELECT 1 FROM $half p, $half q, (SELECT 1 AS z) r" to "too many columns in FROM",
+            "$doubling SELECT COUNT(*) FROM d30" to "too many columns in FROM",
+        )) {
+            val e = assertFailsWith<SqlSemanticException> { rows(sql) }
+            assertTrue(message in e.message!!, e.message)
+        }
+    }
 }
