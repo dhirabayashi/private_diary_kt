@@ -978,6 +978,9 @@ class DifferentialTest {
             "SELECT 1 UNION SELECT 'a'",
             "SELECT 1 AS v, 2 AS v UNION SELECT 1, 2 ORDER BY v",
             "SELECT a FROM t UNION SELECT id AS z FROM t ORDER BY z",
+            "SELECT a + 1 FROM t UNION SELECT 9 ORDER BY a + 1",
+            "SELECT t.a FROM t UNION SELECT 9 ORDER BY t.a",
+            "SELECT a AS x FROM t UNION SELECT 9 ORDER BY a",
         )) {
             // Only the last statement is the difference; the ones before it prepare the data on both sides.
             val statements = sql.split("; ")

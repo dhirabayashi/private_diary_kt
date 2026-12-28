@@ -970,6 +970,14 @@ class SqlTest {
         assertEquals(listOf(1L, 7L), rows("SELECT 1 AS v UNION SELECT ? ORDER BY v", 7).map { it[0] })
         assertEquals(listOf(5L, 6L), rows("SELECT x FROM a WHERE x IN (SELECT ? UNION SELECT 9) UNION ALL SELECT 5 UNION ALL SELECT 6 ORDER BY x", 99).map { it[0] })
         assertEquals(2, c.execute("INSERT INTO a (x, except) SELECT ?, 'm' UNION ALL SELECT x + 10, except FROM a WHERE x = ?", 9, 1).rowsAffected)
+        c.execute("CREATE TABLE s (t TEXT)")
+        assertEquals(2, c.execute("INSERT INTO s SELECT NULL UNION SELECT ?", "zz").rowsAffected)
+        assertEquals(listOf(null, "zz"), rows("SELECT t FROM s ORDER BY t").map { it[0] })
+        // Two equal rows are one, and OFFSET skips it. In EXISTS, SQLite leaves DISTINCT out and finds the other.
+        for (q in listOf("SELECT DISTINCT p FROM a WHERE p = 1 UNION ALL SELECT p FROM a WHERE p > 9", "SELECT p FROM a WHERE p > 9 UNION ALL SELECT DISTINCT p FROM a WHERE p = 1")) {
+            assertEquals(listOf(listOf<Any?>(false)), rows("SELECT EXISTS ($q LIMIT 2 OFFSET 1)"))
+            assertEquals(0, rows("$q LIMIT 2 OFFSET 1").size)
+        }
         // It reads what was there at the start.
         assertEquals(6, c.execute("INSERT INTO a (p) SELECT x FROM a UNION ALL SELECT 0 FROM a WHERE x < 0").rowsAffected)
         assertEquals(12L, rows("SELECT COUNT(*) FROM (SELECT x FROM a UNION SELECT x FROM a) q")[0][0])
