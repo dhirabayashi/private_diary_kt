@@ -2,6 +2,8 @@ package diary.server
 
 import diary.lib.db.Database
 import diary.lib.db.open
+import diary.lib.zip.ByteArrayAccess
+import diary.lib.zip.ZipReader
 import diary.lib.zip.ZipWriter
 import diary.server.images.ImageStore
 import java.io.ByteArrayOutputStream
@@ -76,6 +78,10 @@ class BackupCommandTest {
         val file = made()
         assertTrue(Regex("diary_backup_\\d{8}_\\d{6}\\.zip").matches(file.name), file.name)
         assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file)))
+        // The DB is compressed, the images are not (PLAN.md "M9 の 6").
+        val methods = ZipReader(ByteArrayAccess(file.readBytes())).entries.associate { it.name to it.method }
+        assertEquals(8, methods["diary.db"])
+        for (n in names) assertEquals(0, methods["images/$n"])
 
         val to = Place("to")
         val r = restore(to, file)
@@ -220,7 +226,7 @@ class BackupCommandTest {
         fun zip(vararg files: Pair<String, String>): Path {
             val o = ByteArrayOutputStream()
             val w = ZipWriter({ b, off, l -> o.write(b, off, l) }, 0)
-            for ((n, t) in files) w.add(n, t.encodeToByteArray())
+            for ((n, t) in files) w.add(n, t.encodeToByteArray(), compress = false)
             w.finish()
             return root.resolve("other.zip").also { it.writeBytes(o.toByteArray()) }
         }

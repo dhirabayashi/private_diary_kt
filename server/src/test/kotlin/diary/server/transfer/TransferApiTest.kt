@@ -2,6 +2,8 @@ package diary.server.transfer
 
 import diary.framework.web.TestClient
 import diary.lib.db.Database
+import diary.lib.zip.ByteArrayAccess
+import diary.lib.zip.ZipReader
 import diary.server.images.ImageStore
 import diary.server.openDataStore
 import diary.server.testWebApp
@@ -187,17 +189,20 @@ class TransferApiTest {
     fun aRoundTripKeepsDatesBodiesImagesOrderAndNames() {
         importZip(zip(
             "20240101.txt" to "一月一日\n二行目".toByteArray(), "images/20240101/z.png" to png(9), "images/20240101/写真.png" to png(8),
-            "20240102.txt" to "".toByteArray(),
+            "20240102.txt" to "".toByteArray(), "20240103.txt" to "長い日の日記。\n".repeat(3000).toByteArray(),
         ))
         val exported = client.get("/api/export").body
         val fresh = openDataStore(Database.inMemory(), clock)
         val freshDir = createTempDirectory("fresh-images")
         val other = TestClient(testWebApp(fresh, clock, ImageStore(freshDir)))
         val r = other.request("POST", "/api/import/zip", multipart(Triple("file", "export.zip", exported)), listOf("Content-Type" to "multipart/form-data; boundary=$boundary"))
-        assertTrue(r.text.contains("\"imported\":2") && r.text.contains("\"images_imported\":2"), r.text)
+        assertTrue(r.text.contains("\"imported\":3") && r.text.contains("\"images_imported\":2"), r.text)
         val again = other.get("/api/export").body
         val a = unzip(exported)
         val b = unzip(again)
+        // Texts are compressed when that helps; images never are (PLAN.md "M9 の 6").
+        val methods = ZipReader(ByteArrayAccess(exported)).entries.associate { it.name to it.method }
+        assertEquals(mapOf("20240103.txt" to 8, "20240102.txt" to 0, "20240101.txt" to 0, "images/20240101/z.png" to 0, "images/20240101/写真.png" to 0), methods)
         assertEquals(a.map { it.first }, b.map { it.first })
         for ((x, y) in a.zip(b)) assertContentEquals(x.second, y.second, x.first)
     }

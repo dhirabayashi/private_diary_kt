@@ -114,11 +114,11 @@ class ZipTest {
         assertEquals("x69999", got.last().second.decodeToString())
     }
 
-    private fun ourZip(entries: List<Pair<String, ByteArray>>, force64: Boolean = false): ByteArray {
+    private fun ourZip(entries: List<Pair<String, ByteArray>>, force64: Boolean = false, compress: Boolean = true): ByteArray {
         val out = ByteArrayOutputStream()
         val w = ZipWriter({ b, o, l -> out.write(b, o, l) }, ZipWriter.dosTime(2024, 3, 15, 12, 30, 10))
         if (force64) { w.limit32 = 10; w.limit16 = 2 }
-        for ((n, d) in entries) w.add(n, d)
+        for ((n, d) in entries) w.add(n, d, compress)
         w.finish()
         return out.toByteArray()
     }
@@ -136,16 +136,34 @@ class ZipTest {
 
     @Test
     fun writtenArchivesAreReadByTheJdkAndByUs() {
-        val entries = listOf("20240315.txt" to "本文".toByteArray(), "images/20240315/写真 (2).jpg" to samples()[4], "empty.txt" to ByteArray(0))
-        for (force64 in listOf(false, true)) {
-            val zip = ourZip(entries, force64)
+        val entries = listOf("20240315.txt" to "本文".toByteArray(), "images/20240315/写真 (2).jpg" to samples()[4], "empty.txt" to ByteArray(0), "long.txt" to samples()[2])
+        for ((force64, compress) in listOf(false to true, true to true, false to false, true to false)) {
+            val zip = ourZip(entries, force64, compress)
             for (got in listOf(jdkRead(zip), readAll(zip))) {
-                assertEquals(entries.map { it.first }, got.map { it.first }, "zip64=$force64")
+                assertEquals(entries.map { it.first }, got.map { it.first }, "zip64=$force64 compress=$compress")
                 for ((e, g) in entries.zip(got)) assertContentEquals(e.second, g.second)
             }
         }
         val e = java.util.zip.ZipFile(java.io.File.createTempFile("ziptime", ".zip").apply { writeBytes(ourZip(entries)); deleteOnExit() }).use { it.getEntry("20240315.txt") }
         assertEquals(java.time.LocalDateTime.of(2024, 3, 15, 12, 30, 10), e.timeLocal)
+    }
+
+    @Test
+    fun entriesAreCompressedOnlyWhereItHelpsAndCanBeReadBack() {
+        val entries = listOf(
+            "text.txt" to samples()[2], "short.txt" to "本文".toByteArray(), "empty.txt" to ByteArray(0), "noise.bin" to samples()[4],
+            // It would shrink about 1000 times, which the reader takes for a bomb.
+            "same.txt" to "あ".repeat(1_000_000).toByteArray(),
+            // The same up to 1 MiB, where the reader does not look at the ratio.
+            "same1m.txt" to ByteArray(1024 * 1024) { 'a'.code.toByte() },
+        )
+        val zip = ourZip(entries)
+        val r = ZipReader(ByteArrayAccess(zip))
+        assertEquals(listOf(8, 0, 0, 0, 0, 8), r.entries.map { it.method })
+        for (e in r.entries) if (e.method == 0) assertEquals(e.size, e.compressedSize) else assertTrue(e.compressedSize < e.size)
+        for ((e, g) in entries.zip(jdkRead(zip))) assertContentEquals(e.second, g.second)
+        for ((e, g) in entries.zip(readAll(zip))) assertContentEquals(e.second, g.second)
+        assertTrue(ZipReader(ByteArrayAccess(ourZip(entries, compress = false))).entries.all { it.method == 0 })
     }
 
     @Test

@@ -93,6 +93,8 @@ jobs:
           # backup and restore (PLAN.md 2.4): the same rows and image come back; a diary is never overwritten
           mkdir backups restored
           "$bin" backup backups
+          unzip -tq backups/diary_backup_*.zip
+          python3 -c "import glob, zipfile; z = zipfile.ZipFile(glob.glob('backups/*.zip')[0]); i = z.getinfo('diary.db'); assert i.compress_type == 8 and i.compress_size < i.file_size, i"
           "$bin" restore backups/diary_backup_*.zip --db restored/diary.db --image-dir restored/images
           q='SELECT * FROM entries; SELECT * FROM images; SELECT * FROM credentials; PRAGMA integrity_check;'
           echo "$q" | "$bin" sql > before.txt

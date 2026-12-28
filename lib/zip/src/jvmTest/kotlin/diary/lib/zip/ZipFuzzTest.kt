@@ -78,6 +78,26 @@ class ZipFuzzTest {
     }
 
     @Test
+    fun deflateIsReadBackByTheJdk() {
+        val seeds = listOf(text, ByteArray(0), ByteArray(3000), ByteArray(3000) { (it * 7919 ushr 5).toByte() }, ByteArray(40_000) { (it % 251).toByte() })
+        Fuzz.run(Fuzz.Target("deflate", seeds, maxLength = 64 * 1024, rejects = { false }) { input ->
+            val packed = java.util.zip.Inflater(true)
+            packed.setInput(diary.lib.zip.Deflater.deflate(input))
+            val back = ByteArray(input.size + 1)
+            var n = 0
+            while (!packed.finished()) {
+                val k = packed.inflate(back, n, back.size - n)
+                assertTrue(k > 0 || packed.finished(), "the stream ends early or gives too much")
+                n += k
+            }
+            assertEquals(0, packed.remaining)
+            packed.end()
+            assertContentEquals(input, back.copyOf(n))
+            "read back"
+        })
+    }
+
+    @Test
     fun readingArchives() {
         fun jdkZip(method: Int, names: List<String>) = ByteArrayOutputStream().also { o ->
             ZipOutputStream(o).use { z ->
@@ -96,8 +116,8 @@ class ZipFuzzTest {
         }.toByteArray()
         val ours = ByteArrayOutputStream().also { o ->
             val w = ZipWriter({ b, off, len -> o.write(b, off, len) }, ZipWriter.dosTime(2024, 3, 15, 10, 0, 0))
-            w.add("20240315.txt", text)
-            w.add("images/20240315/写真.png", ByteArray(50) { it.toByte() })
+            w.add("20240315.txt", text, compress = true)
+            w.add("images/20240315/写真.png", ByteArray(50) { it.toByte() }, compress = false)
             w.finish()
         }.toByteArray()
         val seeds = listOf(jdkZip(ZipOutputStream.DEFLATED, listOf("20240101.txt", "images/20240101/a.png", "dir/")),

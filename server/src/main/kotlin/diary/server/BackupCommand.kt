@@ -186,14 +186,14 @@ class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, 
             FileChannel.open(tmp, setOf(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE), *OwnerOnly.fileIn(folder)).use { ch ->
                 val zip = ZipWriter({ b, o, l -> ch.writeAll(b, o, l) },
                     ZipWriter.dosTime(now.date.year, now.date.month, now.date.day, now.hour, now.minute, now.second))
-                fun add(name: String, data: ByteArray) {
+                fun add(name: String, data: ByteArray, compress: Boolean) {
                     val crc = Crc32.of(data)
                     written[name] = crc
-                    zip.add(name, data.size.toLong(), crc) { it.write(data, 0, data.size) }
+                    zip.add(name, data, compress, crc)
                 }
-                add(MANIFEST, manifest)
-                add(DB, bytes)
-                for (n in present) add(IMAGES + n, Files.readAllBytes(images.pathOf(n)!!)) // one image at a time
+                add(MANIFEST, manifest, compress = true)
+                add(DB, bytes, compress = true)
+                for (n in present) add(IMAGES + n, Files.readAllBytes(images.pathOf(n)!!), compress = false) // one image at a time
                 zip.finish()
                 Durability.syncFile(ch)
             }

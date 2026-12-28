@@ -147,7 +147,7 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
         val ncode = bits(4) + 4
         if (nlen > 286 || ndist > 30) throw ZipException("bad code lengths")
         val lengths = IntArray(19)
-        for (i in 0 until ncode) lengths[CODE_ORDER[i]] = bits(3)
+        for (i in 0 until ncode) lengths[DeflateTables.CODE_ORDER[i]] = bits(3)
         val codeCode = Huffman(lengths, dynamic = true, codeLengthCode = true)
         val all = IntArray(nlen + ndist)
         var i = 0
@@ -179,10 +179,10 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
                 else -> {
                     val li = sym - 257
                     if (li >= 29) throw ZipException("bad length code")
-                    val len = LEN_BASE[li] + bits(LEN_EXTRA[li])
+                    val len = DeflateTables.LEN_BASE[li] + bits(DeflateTables.LEN_EXTRA[li])
                     val di = decode(dist)
                     if (di >= 30) throw ZipException("bad distance code")
-                    val d = DIST_BASE[di] + bits(DIST_EXTRA[di])
+                    val d = DeflateTables.DIST_BASE[di] + bits(DeflateTables.DIST_EXTRA[di])
                     if (d > total) throw ZipException("distance too far back")
                     repeat(len) {
                         var from = wPos - d
@@ -196,12 +196,7 @@ class Inflater(private val input: ByteInput, private val maxOutput: Long) {
 
     private companion object {
         const val WINDOW = 32 * 1024
-        val CODE_ORDER = intArrayOf(16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)
-        val LEN_BASE = intArrayOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258)
-        val LEN_EXTRA = intArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0)
-        val DIST_BASE = intArrayOf(1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577)
-        val DIST_EXTRA = intArrayOf(0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13)
-        val FIXED_LIT = Huffman(IntArray(288) { when { it < 144 -> 8; it < 256 -> 9; it < 280 -> 7; else -> 8 } })
-        val FIXED_DIST = Huffman(IntArray(30) { 5 })
+        val FIXED_LIT = Huffman(DeflateTables.FIXED_LIT_LENGTHS)
+        val FIXED_DIST = Huffman(DeflateTables.FIXED_DIST_LENGTHS)
     }
 }

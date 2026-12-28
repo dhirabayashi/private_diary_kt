@@ -9,7 +9,6 @@ import diary.framework.data.greaterEq
 import diary.framework.data.lessEq
 import diary.framework.data.select
 import diary.lib.time.DateTime
-import diary.lib.zip.Crc32
 import diary.lib.zip.ZipWriter
 import diary.server.entries.ApiErrors
 import diary.server.entries.Entries
@@ -74,11 +73,11 @@ class ExportService(
                 val names = HashSet<String>()
                 for (r in rows) {
                     val compact = r.date.replace("-", "")
-                    w.add(unique("$compact.txt", names), r.body.encodeToByteArray())
+                    w.add(unique("$compact.txt", names), r.body.encodeToByteArray(), compress = true)
                     for ((file, original) in images[r.id].orEmpty()) {
                         val p = files.pathOf(file) ?: throw IOException("bad stored image name $file")
                         val data = Files.readAllBytes(p) // at most one image (20MB) at a time
-                        w.add(unique("images/$compact/$original", names), data.size.toLong(), Crc32.of(data)) { it.write(data, 0, data.size) }
+                        w.add(unique("images/$compact/$original", names), data, compress = false)
                     }
                 }
                 w.finish()

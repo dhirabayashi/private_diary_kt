@@ -2,7 +2,8 @@ package diary.lib.zip
 
 /*
  * ZIP archives (PLAN.md 2.2, 2.6): a reader for the import (central directory, ZIP64, STORED and
- * DEFLATE, with limits against ZIP bombs) and a writer for the export (STORED, ZIP64 when needed).
+ * DEFLATE, with limits against ZIP bombs) and a writer for the export and the backup (the same two
+ * methods, ZIP64 when needed).
  * Encrypted and multi-volume archives are not supported.
  */
 
@@ -27,7 +28,10 @@ data class ZipLimits(
     val maxTotalUncompressed: Long = 8L * 1024 * 1024 * 1024,
     /** Largest uncompressed / compressed ratio for entries over 1 MiB (DEFLATE cannot exceed ~1032). */
     val maxRatio: Int = 200,
-)
+) {
+    internal fun ratioTooHigh(size: Long, compressedSize: Long): Boolean =
+        size > 1024 * 1024 && compressedSize > 0 && size / compressedSize > maxRatio
+}
 
 class ZipEntry internal constructor(
     /** The name as stored, decoded as UTF-8 (invalid bytes become U+FFFD). */
@@ -125,7 +129,7 @@ class ZipReader(private val src: RandomAccess, private val limits: ZipLimits = Z
             }
             if (flags and 1 != 0) throw ZipException("encrypted entries are not supported: $name")
             if (usize < 0 || csize < 0 || offset < 0 || offset >= size) throw ZipException("bad sizes for $name")
-            if (usize > 1024 * 1024 && csize > 0 && usize / csize > limits.maxRatio) throw ZipException("suspicious compression ratio for $name")
+            if (limits.ratioTooHigh(usize, csize)) throw ZipException("suspicious compression ratio for $name")
             total += usize
             if (total > limits.maxTotalUncompressed) throw ZipException("archive expands to more than ${limits.maxTotalUncompressed} bytes")
             out += ZipEntry(name, method, crc, csize, usize, offset, flags)
@@ -196,9 +200,9 @@ fun interface ByteSinkOut {
 }
 
 /**
- * Writes a ZIP archive of STORED entries (PLAN.md 2.2: first without compression; images are
- * already compressed). Each entry's bytes and CRC are known before it is written, so no data
- * descriptors are needed. ZIP64 records are added only where sizes, offsets or the entry count need
+ * Writes a ZIP archive (PLAN.md 2.2, "M9 の 6"). The caller says which entries to compress: images
+ * already are. Each entry's sizes and CRC are known before it is written, so no data descriptors are
+ * needed. ZIP64 records are added only where sizes, offsets or the entry count need
  * them. Names are UTF-8 (flag 0x800 when not ASCII). [dosTime] is the MS-DOS date and time.
  */
 class ZipWriter(private val out: ByteSinkOut, private val dosTime: Long) {
@@ -206,7 +210,7 @@ class ZipWriter(private val out: ByteSinkOut, private val dosTime: Long) {
     internal var limit32 = 0xFFFFFFFFL
     internal var limit16 = 0xFFFF
 
-    private class Central(val name: ByteArray, val utf8: Boolean, val crc: Long, val size: Long, val offset: Long)
+    private class Central(val name: ByteArray, val utf8: Boolean, val method: Int, val crc: Long, val compressedSize: Long, val size: Long, val offset: Long)
 
     private val central = ArrayList<Central>()
     private var position = 0L
@@ -223,29 +227,35 @@ class ZipWriter(private val out: ByteSinkOut, private val dosTime: Long) {
         fun bytes() = b.toByteArray()
     }
 
-    /** Adds an entry whose [size] bytes, with [crc], are written by [writeData]. */
-    fun add(name: String, size: Long, crc: Long, writeData: (ByteSinkOut) -> Unit) {
+    /**
+     * Adds [data]. With [compress] it is compressed, unless that does not make it smaller or
+     * [ZipReader] would take the result for a ZIP bomb: what is written here can always be read back.
+     */
+    fun add(name: String, data: ByteArray, compress: Boolean, crc: Long = Crc32.of(data)) {
+        val size = data.size.toLong()
+        val packed = if (compress) Deflater.deflate(data).takeIf { it.size < data.size && !ZipLimits().ratioTooHigh(size, it.size.toLong()) } else null
+        write(name, if (packed != null) 8 else 0, size, crc, packed ?: data)
+    }
+
+    /** Writes an entry of [size] bytes, which are [bytes] with [method]: never more, so [size] alone decides about ZIP64. */
+    private fun write(name: String, method: Int, size: Long, crc: Long, bytes: ByteArray) {
+        val compressedSize = bytes.size.toLong()
         check(!finished)
         val nameBytes = name.encodeToByteArray()
         val utf8 = name.any { it.code > 0x7F }
         val offset = position
         val zip64 = size >= limit32
         val h = Buf()
-        h.u32(0x04034b50); h.u16(if (zip64) 45 else 20); h.u16(if (utf8) 0x800 else 0); h.u16(0)
+        h.u32(0x04034b50); h.u16(if (zip64) 45 else 20); h.u16(if (utf8) 0x800 else 0); h.u16(method)
         h.u32(dosTime); h.u32(crc)
-        h.u32(if (zip64) 0xFFFFFFFFL else size); h.u32(if (zip64) 0xFFFFFFFFL else size)
+        h.u32(if (zip64) 0xFFFFFFFFL else compressedSize); h.u32(if (zip64) 0xFFFFFFFFL else size)
         h.u16(nameBytes.size); h.u16(if (zip64) 20 else 0)
         h.raw(nameBytes)
-        if (zip64) { h.u16(1); h.u16(16); h.u64(size); h.u64(size) }
+        if (zip64) { h.u16(1); h.u16(16); h.u64(size); h.u64(compressedSize) }
         put(h.bytes())
-        var written = 0L
-        writeData { buf, off, len -> out.write(buf, off, len); written += len }
-        if (written != size) throw IllegalStateException("$name: wrote $written bytes, declared $size")
-        position += written
-        central += Central(nameBytes, utf8, crc, size, offset)
+        put(bytes)
+        central += Central(nameBytes, utf8, method, crc, compressedSize, size, offset)
     }
-
-    fun add(name: String, data: ByteArray) = add(name, data.size.toLong(), Crc32.of(data)) { it.write(data, 0, data.size) }
 
     fun finish() {
         check(!finished)
@@ -257,14 +267,14 @@ class ZipWriter(private val out: ByteSinkOut, private val dosTime: Long) {
             val extra = Buf()
             if (needSize || needOffset) {
                 extra.u16(1); extra.u16((if (needSize) 16 else 0) + (if (needOffset) 8 else 0))
-                if (needSize) { extra.u64(c.size); extra.u64(c.size) }
+                if (needSize) { extra.u64(c.size); extra.u64(c.compressedSize) }
                 if (needOffset) extra.u64(c.offset)
             }
             val e = extra.bytes()
             val h = Buf()
             h.u32(0x02014b50); h.u16(if (e.isNotEmpty()) 45 else 20); h.u16(if (e.isNotEmpty()) 45 else 20)
-            h.u16(if (c.utf8) 0x800 else 0); h.u16(0); h.u32(dosTime); h.u32(c.crc)
-            h.u32(if (needSize) 0xFFFFFFFFL else c.size); h.u32(if (needSize) 0xFFFFFFFFL else c.size)
+            h.u16(if (c.utf8) 0x800 else 0); h.u16(c.method); h.u32(dosTime); h.u32(c.crc)
+            h.u32(if (needSize) 0xFFFFFFFFL else c.compressedSize); h.u32(if (needSize) 0xFFFFFFFFL else c.size)
             h.u16(c.name.size); h.u16(e.size); h.u16(0); h.u16(0); h.u16(0); h.u32(0)
             h.u32(if (needOffset) 0xFFFFFFFFL else c.offset)
             h.raw(c.name); h.raw(e)
