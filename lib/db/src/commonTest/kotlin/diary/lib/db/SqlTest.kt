@@ -1015,8 +1015,8 @@ class SqlTest {
     @Test
     fun combinedQueriesRunOnlyAsFarAsNeeded() {
         c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2)")
-        // Each fails when it is run; a sort and a group are computed before their first row.
-        for (fails in listOf("SELECT 9223372036854775807 + x FROM a", "SELECT x FROM a GROUP BY x HAVING 9223372036854775807 + x > 0")) {
+        // Each fails when it is run, the second already before its first row.
+        for (fails in listOf("SELECT 9223372036854775807 + x FROM a", "SELECT MAX(9223372036854775807 + x) FROM a")) {
             for (op in listOf("UNION", "UNION ALL")) {
                 assertEquals(2, rows("SELECT x FROM a $op $fails LIMIT 2").size)
                 assertFailsWith<SqlExecutionException> { rows("SELECT x FROM a $op $fails LIMIT 3") }
