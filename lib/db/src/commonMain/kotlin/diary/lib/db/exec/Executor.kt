@@ -19,6 +19,8 @@ import diary.lib.db.plan.BAggregate
 import diary.lib.db.plan.BExpr
 import diary.lib.db.plan.Binder
 import diary.lib.db.plan.BoundDelete
+import diary.lib.db.plan.BoundSelect
+import diary.lib.db.plan.Combined
 import diary.lib.db.plan.BoundInsert
 import diary.lib.db.plan.BoundUpdate
 import diary.lib.db.plan.Grouping
@@ -31,6 +33,7 @@ import diary.lib.db.plan.StoredTable
 import diary.lib.db.plan.WritePlan
 import diary.lib.db.sql.AddColumn
 import diary.lib.db.sql.CreateIndex
+import diary.lib.db.sql.SetOp
 import diary.lib.db.sql.CreateTable
 import diary.lib.db.sql.DropIndex
 import diary.lib.db.sql.DropTable
@@ -128,7 +131,42 @@ class Executor(private val catalogOf: (TreeSource) -> Catalog) {
         when (val source = s.table.source) {
             is StoredTable -> { outer -> scan(src, s.access!!, ev, catalog, outer).map { it.second } }
             is QueryResult -> ev.rowsOf(source, again = !first || source.readers > 1).let { rows -> { rows() } }
+            // A sort or a group is computed as soon as the query is set up: not before its turn.
+            is Combined -> { _ -> Sequence { combine(source) { Sequence { select(src, it.plan, ev).iterator() } }.iterator() } }
         }
+
+    /**
+     * The rows of [c], from left to right. The queries of UNION and UNION ALL are only run when their
+     * turn comes. It stays a flat list of parts however many there are, so that the calls do not nest.
+     */
+    private fun combine(c: Combined, run: (BoundSelect) -> Sequence<Row>): Sequence<Row> {
+        // The result so far: the first [distinct] parts without equal rows, then the others as they are.
+        var parts = arrayListOf(run(c.first))
+        var distinct = 0
+        fun result(): Sequence<Row> {
+            val (once, rest) = parts.take(distinct) to parts.drop(distinct)
+            return (if (once.isEmpty()) emptySequence() else once.asSequence().flatten().distinct()) + rest.asSequence().flatten()
+        }
+        for (t in c.terms) {
+            val rows = run(t.query)
+            when (t.op) {
+                SetOp.UNION_ALL -> parts.add(rows)
+                SetOp.UNION -> { parts.add(rows); distinct = parts.size }
+                SetOp.INTERSECT, SetOp.EXCEPT -> {
+                    val left = result().toCollection(LinkedHashSet())
+                    if (t.op == SetOp.EXCEPT) for (r in rows) left.remove(r)
+                    else {
+                        val both = rows.filterTo(HashSet()) { it in left }
+                        left.retainAll(both)
+                    }
+                    parts = arrayListOf(left.asSequence())
+                    // Already without equal rows.
+                    distinct = 0
+                }
+            }
+        }
+        return result()
+    }
 
     /** [outer] joined with the rows of [s] that go with it. */
     private fun join(s: Step, read: (Row) -> Sequence<Row>, outer: Row, ev: Eval): Sequence<Row> {

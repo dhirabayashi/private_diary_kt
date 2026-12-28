@@ -70,10 +70,12 @@ class DbFuzzTest {
             "SELECT e.id, x.n FROM entries e LEFT JOIN (SELECT entry_id AS k, COUNT(*) AS n FROM images GROUP BY entry_id) AS x ON x.k = e.id WHERE EXISTS (SELECT 1 FROM (SELECT id FROM images WHERE entry_id = e.id LIMIT 1) y) ORDER BY x.n",
             "WITH a (k, n) AS (SELECT entry_id, COUNT(*) FROM images GROUP BY entry_id), b AS (SELECT MAX(n) AS n FROM a) SELECT p.k, (SELECT n FROM b) FROM a AS p",
             "WITH a AS (SELECT MAX(version) AS v FROM entries) UPDATE entries SET version = (SELECT v + 1 FROM a); WITH a AS (SELECT id FROM images) DELETE FROM images WHERE id IN (SELECT id FROM a); INSERT INTO images (entry_id, filename, original_name, created_at) WITH a AS (SELECT 1 AS v) SELECT v, 'f', 'o', 'x' FROM a",
+            "SELECT id, entry_date AS d FROM entries UNION SELECT entry_id, filename FROM images WHERE id > 1 EXCEPT SELECT 1, 'a.png' ORDER BY d DESC, 1 LIMIT 3",
+            "WITH a AS (SELECT id FROM entries UNION ALL SELECT entry_id FROM images INTERSECT SELECT ?) SELECT id FROM entries WHERE id IN (SELECT id FROM a EXCEPT SELECT 9)",
             "PRAGMA table_info(entries); DROP INDEX images_entry; CREATE UNIQUE INDEX u ON images (filename)",
         ).map { it.encodeToByteArray() }
         val tokens = listOf(
-            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "FROM (SELECT ", ") AS a", "WITH a AS (SELECT ", ", b AS (SELECT ", "FROM a ", "e.", ".*",
+            "SELECT ", "FROM ", "WHERE ", "AND ", "OR ", "NOT ", "NULL", "IS ", "IN (", "LIKE ", "GROUP BY ", "HAVING ", "DISTINCT ", "COUNT(", "SUM(", "MIN(", "MAX(", "ESCAPE ", "BETWEEN ", "ORDER BY ", "DESC", "JOIN ", "LEFT JOIN ", "CROSS JOIN ", "ON ", "EXISTS (SELECT ", "(SELECT ", "IN (SELECT ", "FROM (SELECT ", ") AS a", "WITH a AS (SELECT ", ", b AS (SELECT ", "FROM a ", "UNION ", "UNION ALL ", "UNION SELECT ", "INTERSECT ", "EXCEPT ", "e.", ".*",
             "LIMIT ", "OFFSET ", "INSERT INTO ", "VALUES (", "UPDATE ", "SET ", "DELETE ", "CREATE TABLE ", "CREATE INDEX ", "DROP TABLE ",
             "PRIMARY KEY", "UNIQUE", "REFERENCES entries(id)", "ON DELETE CASCADE", "DEFAULT ", "CHECK (", "BEGIN", "COMMIT", "ROLLBACK",
             "(", ")", "((((((((", ",", ";", "'", "''", "\"", "?", "?1", "*", "/", "%", "||", "-", "--", "/*", "*/", "=", "<>", ">=",

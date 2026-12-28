@@ -49,6 +49,15 @@ object SqlFormatter {
         if (s.with.isNotEmpty()) s.with.joinTo(sb, ", ", "WITH ", " ") { w ->
             quoteIdentifier(w.name) + (w.columns?.joinToString(", ", " (", ")") { quoteIdentifier(it) } ?: "") + " AS (${select(w.select)})"
         }
+        core(s, sb)
+        for (t in s.terms) core(t.select, sb.append(" ${t.op.sql} "))
+        if (s.orderBy.isNotEmpty()) s.orderBy.joinTo(sb, ", ", " ORDER BY ") { expr(it.expr) + if (it.descending) " DESC" else "" }
+        s.limit?.let { sb.append(" LIMIT ").append(expr(it)) }
+        s.offset?.let { sb.append(" OFFSET ").append(expr(it)) }
+        return sb.toString()
+    }
+
+    private fun core(s: Select, sb: StringBuilder) {
         sb.append("SELECT ")
         if (s.distinct) sb.append("DISTINCT ")
         s.items.joinTo(sb, ", ") { item ->
@@ -70,10 +79,6 @@ object SqlFormatter {
         s.where?.let { sb.append(" WHERE ").append(expr(it)) }
         if (s.groupBy.isNotEmpty()) s.groupBy.joinTo(sb, ", ", " GROUP BY ") { expr(it) }
         s.having?.let { sb.append(" HAVING ").append(expr(it)) }
-        if (s.orderBy.isNotEmpty()) s.orderBy.joinTo(sb, ", ", " ORDER BY ") { expr(it.expr) + if (it.descending) " DESC" else "" }
-        s.limit?.let { sb.append(" LIMIT ").append(expr(it)) }
-        s.offset?.let { sb.append(" OFFSET ").append(expr(it)) }
-        return sb.toString()
     }
 
     fun createTable(t: CreateTable): String {

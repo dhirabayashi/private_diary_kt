@@ -3,6 +3,7 @@ package diary.lib.db.plan
 import diary.lib.db.SqlType
 import diary.lib.db.SqlValue
 import diary.lib.db.catalog.Table
+import diary.lib.db.sql.SetOp
 
 /**
  * Expressions after semantic analysis: names are resolved to column positions and every node has a
@@ -151,6 +152,14 @@ class QueryResult(val query: BoundSelect, val captures: List<BExpr>, val cte: St
     /** In how many places of the statement it is read. */
     var readers = 0
 }
+
+class BoundTerm(val op: SetOp, val query: BoundSelect)
+
+/**
+ * [first] and [terms] combined from left to right. It is the only table of the query that stands for
+ * the whole, which adds ORDER BY and LIMIT. All of them use the captures of that query.
+ */
+class Combined(val first: BoundSelect, val terms: List<BoundTerm>, override val columns: List<SourceColumn>) : Source()
 
 /** A table of FROM. Its columns start at [offset] in the row; [label] is its name in the query. */
 class BoundTable(val source: Source, val label: String, val offset: Int, val leftJoin: Boolean, val on: BExpr?) {

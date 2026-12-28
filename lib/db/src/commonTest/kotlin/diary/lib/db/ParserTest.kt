@@ -136,6 +136,8 @@ class ParserTest {
     fun queriesInFromFormatBack() {
         val sql = "SELECT x.a FROM (SELECT 1 AS a) AS x LEFT JOIN (SELECT id FROM t) AS y ON x.a = y.id"
         val with = "WITH a (x) AS (SELECT 1), b AS (WITH c AS (SELECT 2 AS y) SELECT y FROM c) SELECT x FROM a CROSS JOIN b"
-        for (q in listOf(sql, with)) assertEquals(q, SqlFormatter.select(Parser.parse(q).statement as Select))
+        val combined = "WITH a AS (SELECT 1 UNION SELECT 2) SELECT DISTINCT x FROM a WHERE x > 0 UNION ALL SELECT 3 INTERSECT SELECT id FROM t GROUP BY id HAVING COUNT(*) > 1 " +
+            "EXCEPT SELECT 4 ORDER BY 1 DESC LIMIT 5 OFFSET 6"
+        for (q in listOf(sql, with, combined)) assertEquals(q, SqlFormatter.select(Parser.parse(q).statement as Select))
     }
 }

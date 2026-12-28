@@ -64,12 +64,15 @@ class Parser private constructor(private val sql: String) {
 
         private const val MAX_NESTING = 32
 
+        /** Words that go on with a query, also after an output without an alias. Not [RESERVED], for the same reason as [JOIN_WORDS]. */
+        private val SET_WORDS = setOf("intersect", "except")
+
         /**
          * Words that go on with a FROM clause, so they are not an alias without AS. They are not
          * [RESERVED]: the catalog stores names unquoted unless they are, so a DB with a column
          * called `left` could no longer be opened.
          */
-        private val JOIN_WORDS = setOf("cross", "full", "inner", "left", "natural", "outer", "right", "using")
+        private val JOIN_WORDS = SET_WORDS + setOf("cross", "full", "inner", "left", "natural", "outer", "right", "using")
     }
 
     private fun paramCount() = if (usedPositional) positional else named.size
@@ -248,7 +251,8 @@ class Parser private constructor(private val sql: String) {
 
     private fun noCondition(): Expr? = if (isWord("on") || isWord("using")) fail("a cross join takes no condition; use JOIN") else null
 
-    private fun select(with: List<Cte> = with()): Select {
+    /** A SELECT without what is about a whole query: WITH, ORDER BY and LIMIT. */
+    private fun core(): Select {
         expect("select")
         val distinct = accept("distinct")
         if (!distinct) accept("all")
@@ -258,6 +262,25 @@ class Parser private constructor(private val sql: String) {
         val where = if (accept("where")) expr() else null
         val groupBy = if (accept("group")) { expect("by"); commaList { expr() } } else emptyList()
         val having = if (accept("having")) expr() else null
+        return Select(items, from, where, distinct = distinct, groupBy = groupBy, having = having, joins = joins)
+    }
+
+    private fun setOp(): SetOp? = when {
+        accept("union") -> if (accept("all")) SetOp.UNION_ALL else SetOp.UNION
+        accept("intersect") -> SetOp.INTERSECT
+        accept("except") -> SetOp.EXCEPT
+        else -> null
+    }
+
+    private fun select(with: List<Cte> = with()): Select {
+        val first = core()
+        val terms = generateSequence {
+            setOp()?.let { op ->
+                if (op != SetOp.UNION_ALL && isWord("all")) fail("${op.sql} ALL is not supported")
+                if (!isWord("select")) fail("expected SELECT after ${op.sql} but found $peek")
+                SetTerm(op, core())
+            }
+        }.toList()
         val order = if (accept("order")) {
             expect("by")
             commaList {
@@ -278,8 +301,11 @@ class Parser private constructor(private val sql: String) {
             if (isSymbol(",")) fail("use LIMIT n OFFSET m")
             if (accept("offset")) offset = expr()
         }
-        if (isWord("union") || isWord("intersect") || isWord("except")) fail("compound queries are not supported yet")
-        return Select(items, from, where, order, limit, offset, distinct, groupBy, having, joins, with)
+        if (order.isNotEmpty() || limit != null) {
+            val at = peek
+            setOp()?.let { fail("ORDER BY and LIMIT are about the whole query: they go after the last SELECT, not before ${it.sql}", at) }
+        }
+        return first.copy(orderBy = order, limit = limit, offset = offset, with = with, terms = terms)
     }
 
     private var nesting = 0
@@ -303,7 +329,7 @@ class Parser private constructor(private val sql: String) {
         val e = expr()
         val alias = when {
             accept("as") -> identifier("alias")
-            peek.kind == TokenKind.QUOTED || (peek.kind == TokenKind.WORD && peek.text.lowercase() !in RESERVED) -> identifier("alias")
+            peek.kind == TokenKind.QUOTED || (peek.kind == TokenKind.WORD && peek.text.lowercase().let { it !in RESERVED && it !in SET_WORDS }) -> identifier("alias")
             else -> null
         }
         return SelectItem.Expression(e, alias)

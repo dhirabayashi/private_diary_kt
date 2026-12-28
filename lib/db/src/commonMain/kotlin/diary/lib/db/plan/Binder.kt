@@ -185,7 +185,38 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             query
         }
 
+    /** A query with UNION and the like: its parts, read as the only table of a query that orders and limits them. */
+    private fun combined(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
+        if (s.terms.size >= MAX_TERMS) fail("too many queries combined with UNION and the like: at most $MAX_TERMS")
+        val first = bindBody(s.copy(orderBy = emptyList(), limit = null, offset = null, with = emptyList(), terms = emptyList()), parent, captures, expected)
+        val types = first.outputs.mapTo(ArrayList()) { it.expr.type }
+        val terms = s.terms.map { t ->
+            val q = bindBody(t.select, parent, captures, types.mapIndexed { i, known -> known ?: expected.getOrNull(i) })
+            if (q.outputs.size != types.size) fail("the queries around ${t.op.sql} have ${types.size} and ${q.outputs.size} columns")
+            for ((i, o) in q.outputs.withIndex()) {
+                val type = o.expr.type ?: continue
+                val known = types[i]
+                if (known != null && known != type) fail("column ${i + 1} (${first.outputs[i].name}) of the queries around ${t.op.sql} is $known and $type")
+                types[i] = type
+            }
+            BoundTerm(t.op, q)
+        }
+        val source = Combined(first, terms, first.outputs.mapIndexed { i, o -> SourceColumn(o.name, types[i]) })
+        val outputs = source.columns.mapIndexed { i, c -> OutputColumn(c.name, BColumn(i, c.type, c.name)) }
+        val order = s.orderBy.map { item ->
+            val name = (item.expr as? ColumnRef)?.takeIf { it.table == null }?.column
+            val named = if (name == null) emptyList() else outputs.filter { norm(it.name) == norm(name) }
+            if (named.size > 1) fail("ambiguous column name: $name")
+            val e = named.firstOrNull()?.expr ?: byPosition(item.expr, outputs, "ORDER BY")
+                ?: fail("ORDER BY after UNION and the like can only use the names (of the first SELECT) and numbers of the columns; for more, put the query in FROM")
+            SortKey(e, item.descending)
+        }
+        val table = BoundTable(source, "", 0, false, null)
+        return BoundSelect(listOf(table), null, outputs, order, s.limit?.let { integer(it, "LIMIT") }, s.offset?.let { integer(it, "OFFSET") }, null, false)
+    }
+
     private fun bindBody(s: Select, parent: Scope?, captures: MutableList<BExpr>, expected: List<SqlType?>): BoundSelect {
+        if (s.terms.isNotEmpty()) return combined(s, parent, captures, expected)
         val tables = tables(s, parent, captures)
         val noTables = tables.isEmpty() && parent == null
         val outputs = outputs(s.items, if (noTables) null else Scope(tables, parent, captures), Flags(aggregate = true), expected)
@@ -581,6 +612,9 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     companion object {
         /** As in SQLite. */
         const val MAX_TABLES = 64
+
+        /** How many queries UNION and the like can combine. As in SQLite. */
+        const val MAX_TERMS = 500
 
         /** In a result, and in all tables of a FROM together. SQLite has the same limit for a result. */
         const val MAX_COLUMNS = 2000

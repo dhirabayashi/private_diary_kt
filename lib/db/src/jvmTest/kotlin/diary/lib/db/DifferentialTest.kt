@@ -449,9 +449,10 @@ class DifferentialTest {
 
     /**
      * What to read in FROM: the tables of [joinTables] or, with [queries], also queries with the same
-     * columns. Their `id` is unique too, so an order by the ids of all tables stays total.
+     * columns, and with [combined] some of UNION and the like. Their `id` is unique too, so an order by
+     * the ids of all tables stays total.
      */
-    private inner class Sources(val rnd: Random, val queries: Boolean) {
+    private inner class Sources(val rnd: Random, val queries: Boolean, val combined: Boolean = false) {
         private var with = emptyList<String>()
 
         /** Starts a statement: a WITH clause whose queries [next] then uses like tables, or nothing. */
@@ -475,6 +476,11 @@ class DifferentialTest {
             val from = next(outer, depth - 1) + " AS p"
             val g = Gen(rnd) { if (outer != null && rnd.nextInt(3) == 0) outer(it) else "p.$it" }
             val where = if (rnd.nextInt(3) == 0) "" else " WHERE ${g.bool(1)}"
+            if (combined && rnd.nextInt(3) == 0) {
+                val parts = List(rnd.nextInt(1, 3)) { "SELECT id, a, b, c, d FROM ${next(outer, depth - 1)} AS p" + if (rnd.nextBoolean()) " WHERE ${g.bool(1)}" else "" }
+                val all = "SELECT id, a, b, c, d FROM $from$where" + parts.joinToString("") { " ${setOp(rnd)} $it" }
+                return "(SELECT id, MAX(a) AS a, MIN(b) AS b, MAX(c) AS c, SUM(d) AS d FROM ($all) AS u GROUP BY id)"
+            }
             return when (rnd.nextInt(6)) {
                 0 -> "(SELECT * FROM $from$where)"
                 1 -> "(SELECT id, a, b, c, d FROM $from$where ORDER BY id${if (rnd.nextBoolean()) " DESC" else ""} LIMIT ${rnd.nextInt(1, 9)} OFFSET ${rnd.nextInt(0, 3)})"
@@ -487,9 +493,9 @@ class DifferentialTest {
     }
 
     /** Joins of two or three tables, with and without indexes, ordered by every table's id (so the order is total). */
-    private fun randomJoins(seed: Int, queries: Boolean = false) {
+    private fun randomJoins(seed: Int, queries: Boolean = false, combined: Boolean = false) {
         val rnd = Random(seed)
-        val sources = Sources(rnd, queries)
+        val sources = Sources(rnd, queries, combined)
         joinTables(rnd)
         val names = listOf("x", "y", "z")
         repeat(3000) {
@@ -756,9 +762,9 @@ class DifferentialTest {
         )
     }
 
-    private fun randomSubqueries(seed: Int, queries: Boolean = false) {
+    private fun randomSubqueries(seed: Int, queries: Boolean = false, combined: Boolean = false) {
         val rnd = Random(seed)
-        val sources = Sources(rnd, queries)
+        val sources = Sources(rnd, queries, combined)
         joinTables(rnd)
         val keys = listOf("id", "a", "d")
         fun table() = sources.next()
@@ -831,6 +837,100 @@ class DifferentialTest {
     @Test
     fun randomSubqueriesOverQueriesMatchSqlite() = randomSubqueries(6, queries = true)
 
+    @Test
+    fun randomJoinsOfCombinedQueriesMatchSqlite() = randomJoins(7, queries = true, combined = true)
+
+    @Test
+    fun randomSubqueriesOverCombinedQueriesMatchSqlite() = randomSubqueries(8, queries = true, combined = true)
+
+    private fun setOp(rnd: Random) = listOf("UNION", "UNION ALL", "INTERSECT", "EXCEPT").random(rnd)
+
+    @Test
+    fun combinedQueries() {
+        script(
+            """
+            CREATE TABLE e (id INTEGER PRIMARY KEY, d TEXT UNIQUE, n INTEGER);
+            CREATE TABLE i (id INTEGER PRIMARY KEY, eid INTEGER, f TEXT, n INTEGER);
+            SELECT id FROM e UNION SELECT id FROM i;
+            SELECT COUNT(*) FROM (SELECT id FROM e EXCEPT SELECT id FROM i) x;
+            INSERT INTO e (d, n) VALUES ('d1', 1), ('d2', NULL), ('d3', 3), ('d4', 1);
+            INSERT INTO i (eid, f, n) VALUES (1, 'a', 1), (1, 'b', NULL), (3, 'c', 1), (NULL, 'x', 3), (9, 'y', 2);
+            SELECT n FROM e UNION SELECT n FROM i ORDER BY n;
+            SELECT n FROM e UNION ALL SELECT n FROM i ORDER BY 1 DESC;
+            SELECT n FROM e INTERSECT SELECT n FROM i ORDER BY n;
+            SELECT n FROM i EXCEPT SELECT n FROM e ORDER BY n;
+            SELECT n FROM e EXCEPT SELECT NULL ORDER BY n;
+            SELECT id FROM e UNION SELECT eid FROM i INTERSECT SELECT n FROM i ORDER BY id;
+            SELECT id FROM e EXCEPT SELECT eid FROM i UNION ALL SELECT n FROM i ORDER BY id;
+            SELECT n, d FROM e UNION ALL SELECT n, f FROM i ORDER BY d DESC, n LIMIT 4 OFFSET 2;
+            SELECT n, COUNT(*) FROM e GROUP BY n UNION SELECT eid, COUNT(*) FROM i GROUP BY eid HAVING COUNT(*) > 1 ORDER BY 1, 2;
+            SELECT DISTINCT n FROM e UNION ALL SELECT DISTINCT n FROM i ORDER BY n;
+            SELECT e.id, i.id FROM e JOIN i ON i.eid = e.id UNION SELECT e.id, NULL FROM e LEFT JOIN i ON i.eid = e.id WHERE i.id IS NULL ORDER BY 1, 2;
+            SELECT id FROM e WHERE id IN (SELECT eid FROM i UNION SELECT 4) ORDER BY id;
+            SELECT id FROM e WHERE id NOT IN (SELECT eid FROM i UNION SELECT 4) ORDER BY id;
+            SELECT id, (SELECT e.n UNION ALL SELECT i.n FROM i WHERE i.eid = e.id ORDER BY 1 DESC LIMIT 1) FROM e ORDER BY id;
+            SELECT id, (SELECT COUNT(*) FROM (SELECT f FROM i WHERE i.eid = e.id UNION SELECT e.d) x) FROM e ORDER BY id;
+            SELECT id FROM e WHERE EXISTS (SELECT n FROM i WHERE i.eid = e.id INTERSECT SELECT e.n) ORDER BY id;
+            WITH c AS (SELECT n FROM e UNION SELECT n FROM i) SELECT p.n, q.n FROM c p JOIN c q ON p.n < q.n ORDER BY 1, 2;
+            WITH c (k) AS (SELECT id FROM e EXCEPT SELECT 1) SELECT k FROM c UNION ALL SELECT k + 10 FROM c ORDER BY k;
+            SELECT id FROM e UNION SELECT id FROM e ORDER BY id LIMIT (SELECT 1 UNION SELECT 2 ORDER BY 1 DESC LIMIT 1);
+            SELECT 1 EXCEPT SELECT 1;
+            SELECT id FROM e UNION SELECT id, n FROM e;
+            SELECT id FROM e ORDER BY id UNION SELECT 1;
+            SELECT id FROM e UNION SELECT 1 ORDER BY 3;
+            SELECT id FROM e UNION SELECT 1 ORDER BY nosuch;
+            SELECT 1 INTERSECT ALL SELECT 1;
+            INSERT INTO i (eid, f) SELECT id, d FROM e WHERE id < 3 UNION ALL SELECT eid, f FROM i WHERE n = 1 ORDER BY 2;
+            SELECT * FROM i ORDER BY id;
+            UPDATE e SET n = (SELECT MAX(v) FROM (SELECT e.id AS v UNION SELECT i.id FROM i WHERE i.eid = e.id) x);
+            SELECT * FROM e ORDER BY id;
+            DELETE FROM i WHERE id IN (SELECT id FROM i EXCEPT SELECT n FROM e);
+            SELECT * FROM i ORDER BY id
+            """,
+        )
+    }
+
+    private fun randomCombined(seed: Int) {
+        val rnd = Random(seed)
+        val sources = Sources(rnd, queries = true, combined = true)
+        joinTables(rnd)
+        /** Queries of [types] combined; [outer] is a column of a query around them. */
+        fun query(types: String, outer: ((String) -> String)?): String = List(rnd.nextInt(2, 5)) {
+            val g = Gen(rnd) { if (outer != null && rnd.nextInt(4) == 0) outer(it) else "p.$it" }
+            val outputs = types.map { t -> when (t) { 'i' -> if (rnd.nextInt(3) == 0) g.int(1) else "p.${listOf("a", "d", "id").random(rnd)}"; 't' -> if (rnd.nextInt(3) == 0) g.text(1) else "p.b"; else -> "p.c" } }
+            val from = "FROM ${sources.next(outer, 1)} AS p"
+            val where = if (rnd.nextInt(3) == 0) "" else " WHERE ${g.bool(1)}"
+            when (rnd.nextInt(5)) {
+                0 -> "SELECT DISTINCT ${outputs.joinToString(", ")} $from$where"
+                1 -> "SELECT ${types.map { if (it == 'i') "COUNT(p.a)" else if (it == 't') "MAX(p.b)" else "MIN(p.c)" }.joinToString(", ")} $from$where" + if (rnd.nextBoolean()) " GROUP BY p.d" else ""
+                else -> "SELECT ${outputs.joinToString(", ")} $from$where"
+            }
+        }.reduce { a, b -> "$a ${setOp(rnd)} $b" }
+        repeat(3000) {
+            val with = sources.with()
+            val types = List(rnd.nextInt(1, 4)) { "itb".random(rnd) }.joinToString("")
+            // Ordered by every column, equal rows are the same row; without an order only what is there counts.
+            val order = " ORDER BY " + types.indices.shuffled(rnd).joinToString(", ") { "${it + 1}${if (rnd.nextBoolean()) " DESC" else ""}" }
+            val outer = { col: String -> "x.$col" }
+            when (rnd.nextInt(7)) {
+                0 -> both("$with${query(types, null)}", ordered = false)
+                1 -> both("${with}SELECT x.id, x.a ${if (rnd.nextBoolean()) "NOT " else ""}IN (${query("i", outer)}) FROM ti AS x ORDER BY x.id")
+                2 -> both("${with}SELECT x.id FROM t AS x WHERE ${if (rnd.nextBoolean()) "NOT " else ""}EXISTS (${query(types, outer)}) ORDER BY x.id")
+                3 -> both("${with}SELECT x.id, (${query("i", outer)} ORDER BY 1${if (rnd.nextBoolean()) " DESC" else ""} LIMIT 1 OFFSET ${rnd.nextInt(3)}) FROM t AS x ORDER BY x.id")
+                else -> both("$with${query(types, null)}$order" + if (rnd.nextBoolean()) " LIMIT ${rnd.nextInt(1, 9)} OFFSET ${rnd.nextInt(0, 4)}" else "")
+            }
+        }
+        assertTrue(comparedRows > 10_000, "compared only $comparedRows rows")
+        assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
+        assertEquals(0, ours.openSnapshots())
+    }
+
+    @Test
+    fun randomCombinedQueriesMatchSqlite1() = randomCombined(1)
+
+    @Test
+    fun randomCombinedQueriesMatchSqlite2() = randomCombined(2)
+
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
      * no floating point, no silent conversion on overflow, no bare columns next to an aggregate, a limit on key sizes.
@@ -875,6 +975,9 @@ class DifferentialTest {
             "WITH c AS (SELECT nosuch FROM t) SELECT 1",
             "WITH RECURSIVE c AS (SELECT 1 AS v) SELECT v FROM c",
             "WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT v FROM c",
+            "SELECT 1 UNION SELECT 'a'",
+            "SELECT 1 AS v, 2 AS v UNION SELECT 1, 2 ORDER BY v",
+            "SELECT a FROM t UNION SELECT id AS z FROM t ORDER BY z",
         )) {
             // Only the last statement is the difference; the ones before it prepare the data on both sides.
             val statements = sql.split("; ")

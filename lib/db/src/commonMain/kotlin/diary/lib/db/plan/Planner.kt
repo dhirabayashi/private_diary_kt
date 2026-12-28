@@ -114,7 +114,7 @@ object Planner {
             val order = if (i == 0) orderBy else emptyList()
             val (access, inOrder) = when (val source = t.source) {
                 is StoredTable -> chooseAccess(source.table, conditions(if (t.leftJoin) on else filters, t.offset, t.end), order, hasLimit && i == 0)
-                is QueryResult -> null to order.isEmpty()
+                is QueryResult, is Combined -> null to order.isEmpty()
             }
             if (i == 0) sorted = inOrder
             Step(t, access, on, filters)
@@ -353,6 +353,7 @@ class Explainer private constructor() {
         is StoredTable -> access(s.access!!, s.table.label)
         is QueryResult -> "SCAN ${number(source.query, source.captures, source.cte)}" +
             if (s.table.label == source.cte) "" else " AS ${SqlFormatter.quoteIdentifier(s.table.label)}"
+        is Combined -> "COMBINE"
     }
 
     private fun select(p: QueryPlan): List<String> {
@@ -379,7 +380,11 @@ class Explainer private constructor() {
             else -> "NESTED LOOP"
         }
         val out = lines.mapIndexed { i, s -> "  ".repeat(i) + s }
-        return if (p.steps.size < 2) out else out + p.steps.map { "  ".repeat(lines.size) + step(it) }
+        val below = "  ".repeat(lines.size)
+        (p.steps.singleOrNull()?.table?.source as? Combined)?.let { c ->
+            return out + (select(c.first.plan) + c.terms.flatMap { listOf(it.op.sql) + select(it.query.plan) }).map { below + it }
+        }
+        return if (p.steps.size < 2) out else out + p.steps.map { below + step(it) }
     }
 
     /** A table of a join, on one line: the tables are side by side, outermost first. */

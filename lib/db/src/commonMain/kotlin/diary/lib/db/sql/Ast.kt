@@ -90,6 +90,12 @@ data class Join(val kind: JoinKind, val table: FromItem, val on: Expr?)
 /** `name (column, …) AS (SELECT …)` of WITH: a query that the statement reads by [name], like a table. */
 data class Cte(val name: String, val columns: List<String>?, val select: Select, val pos: Int = -1)
 
+enum class SetOp(val sql: String) { UNION("UNION"), UNION_ALL("UNION ALL"), INTERSECT("INTERSECT"), EXCEPT("EXCEPT") }
+
+/** `op SELECT …` after a query. [select] has no WITH, ORDER BY or LIMIT of its own. */
+data class SetTerm(val op: SetOp, val select: Select)
+
+/** With [terms], they are combined with this query from left to right; [with], [orderBy], [limit] and [offset] are about the whole. */
 data class Select(
     val items: List<SelectItem>,
     val from: FromItem?,
@@ -102,6 +108,7 @@ data class Select(
     val having: Expr? = null,
     val joins: List<Join> = emptyList(),
     val with: List<Cte> = emptyList(),
+    val terms: List<SetTerm> = emptyList(),
 ) : Statement()
 
 data class Insert(

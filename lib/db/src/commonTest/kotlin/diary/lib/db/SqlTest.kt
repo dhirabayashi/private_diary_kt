@@ -951,4 +951,103 @@ class SqlTest {
             assertTrue(message in e.message!!, e.message)
         }
     }
+
+    @Test
+    fun combinedQueries() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, p INTEGER, except TEXT); INSERT INTO a VALUES (1, 1, 'i'), (2, NULL, 'j'), (3, NULL, 'k'), (4, 1, 'l')")
+        // From left to right, INTERSECT too.
+        assertEquals(listOf(listOf<Any?>(2L)), rows("SELECT 1 UNION SELECT 2 INTERSECT SELECT 2"))
+        // The last one that removes equal rows does it for all before it.
+        assertEquals(listOf(1L, 1L, 2L), rows("SELECT 1 AS v UNION SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 2 ORDER BY v").map { it[0] })
+        assertEquals(listOf(1L, 2L), rows("SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 2 UNION SELECT 2 ORDER BY 1").map { it[0] })
+        assertEquals(listOf(null, 1L), rows("SELECT p FROM a EXCEPT SELECT 5 ORDER BY p").map { it[0] })
+        assertEquals(listOf(listOf<Any?>(null)), rows("SELECT p FROM a INTERSECT SELECT NULL"))
+        assertEquals(listOf("i", "x"), rows("SELECT except FROM a WHERE x = 1 UNION SELECT 'x' ORDER BY except").map { it[0] })
+        assertEquals(listOf(listOf<Any?>(null, 1L), listOf<Any?>("t", null)), rows("SELECT NULL AS n, 1 AS m UNION ALL SELECT 't', NULL ORDER BY n"))
+        // INTERSECT and EXCEPT are still names (not in SQLite).
+        assertEquals(listOf(1L, 2L), rows("SELECT 1 AS intersect UNION SELECT 2 ORDER BY intersect").map { it[0] })
+        // Placeholders get their type from the column they go to, or from the queries before.
+        assertEquals(listOf(1L, 7L), rows("SELECT 1 AS v UNION SELECT ? ORDER BY v", 7).map { it[0] })
+        assertEquals(listOf(5L, 6L), rows("SELECT x FROM a WHERE x IN (SELECT ? UNION SELECT 9) UNION ALL SELECT 5 UNION ALL SELECT 6 ORDER BY x", 99).map { it[0] })
+        assertEquals(2, c.execute("INSERT INTO a (x, except) SELECT ?, 'm' UNION ALL SELECT x + 10, except FROM a WHERE x = ?", 9, 1).rowsAffected)
+        // It reads what was there at the start.
+        assertEquals(6, c.execute("INSERT INTO a (p) SELECT x FROM a UNION ALL SELECT 0 FROM a WHERE x < 0").rowsAffected)
+        assertEquals(12L, rows("SELECT COUNT(*) FROM (SELECT x FROM a UNION SELECT x FROM a) q")[0][0])
+        val ps = c.prepare("SELECT x FROM a WHERE x > ? EXCEPT SELECT x FROM a WHERE x > ? ORDER BY 1")
+        for (n in listOf(1, 2)) assertEquals(listOf(n + 1L), ps.bindAll(n, n + 1).query().use { r -> r.toList().map { plain(it[0]) } })
+        assertEquals(0, db.openSnapshots())
+    }
+
+    @Test
+    fun combinedQueryErrors() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, y TEXT)")
+        for ((sql, part) in listOf(
+            "SELECT 1 UNION SELECT 1, 2" to "the queries around UNION have 1 and 2 columns",
+            "SELECT x, y FROM a EXCEPT SELECT x, x FROM a" to "column 2 (y) of the queries around EXCEPT is TEXT and INTEGER",
+            "SELECT NULL UNION SELECT 1 UNION SELECT 'a'" to "is INTEGER and TEXT",
+            "SELECT x FROM a UNION SELECT 1 ORDER BY x + 1" to "can only use the names",
+            "SELECT x FROM a UNION SELECT x AS z FROM a ORDER BY z" to "can only use the names",
+            "SELECT x FROM a UNION SELECT 1 ORDER BY a.x" to "can only use the names",
+            "SELECT x FROM a UNION SELECT 1 ORDER BY 2" to "out of range",
+            "SELECT 1 AS v, 2 AS v UNION SELECT 1, 2 ORDER BY v" to "ambiguous column name: v",
+            "SELECT 1 UNION SELECT x" to "no such column: x",
+            "SELECT x FROM a UNION SELECT a.x" to "no such column: x",
+            "SELECT ? UNION SELECT 1" to "could not determine the type",
+            "SELECT (SELECT 1, 2 UNION SELECT 1, 2)" to "must have one column",
+            "INSERT INTO a (x) SELECT 1 UNION SELECT 'a'" to "is INTEGER and TEXT",
+        )) {
+            val e = assertFailsWith<SqlSemanticException>(sql) { c.prepare(sql).let { if (it.returnsRows) it.query() else it.execute() } }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+        for ((sql, part) in listOf(
+            "SELECT 1 INTERSECT ALL SELECT 1" to "INTERSECT ALL is not supported",
+            "SELECT 1 EXCEPT ALL SELECT 1" to "EXCEPT ALL is not supported",
+            "SELECT 1 ORDER BY 1 UNION SELECT 2" to "after the last SELECT",
+            "SELECT 1 LIMIT 1 EXCEPT SELECT 2" to "after the last SELECT",
+            "SELECT 1 UNION (SELECT 2)" to "expected SELECT after UNION",
+            "SELECT 1 UNION WITH a AS (SELECT 1) SELECT 2" to "expected SELECT after UNION",
+        )) {
+            val e = assertFailsWith<SqlSyntaxException>(sql) { rows(sql) }
+            assertTrue(part in e.message!!, "$sql: ${e.message}")
+        }
+    }
+
+    @Test
+    fun combinedQueriesRunOnlyAsFarAsNeeded() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2)")
+        // Each fails when it is run; a sort and a group are computed before their first row.
+        for (fails in listOf("SELECT 9223372036854775807 + x FROM a", "SELECT x FROM a GROUP BY x HAVING 9223372036854775807 + x > 0")) {
+            for (op in listOf("UNION", "UNION ALL")) {
+                assertEquals(2, rows("SELECT x FROM a $op $fails LIMIT 2").size)
+                assertFailsWith<SqlExecutionException> { rows("SELECT x FROM a $op $fails LIMIT 3") }
+                assertEquals(listOf(listOf<Any?>(true)), rows("SELECT EXISTS (SELECT x FROM a $op $fails)"))
+            }
+        }
+        assertEquals(
+            listOf(
+                "PROJECT x", "  LIMIT 3", "    SORT x", "      COMBINE", "        PROJECT x", "          SCAN a",
+                "        UNION ALL", "        PROJECT x", "          FILTER x = 1", "            SEARCH a USING ROWID (x = 1)", "        EXCEPT", "        PROJECT (SUBQUERY 1)", "          ONE ROW",
+                "SUBQUERY 1 (ONCE)", "  PROJECT 2", "    ONE ROW",
+            ),
+            c.queryList("EXPLAIN SELECT x FROM a UNION ALL SELECT x FROM a WHERE x = 1 EXCEPT SELECT (SELECT 2) ORDER BY x LIMIT 3").map { plain(it[0]) },
+        )
+        c.prepare("SELECT x FROM a UNION ALL SELECT x FROM a").query().use { r -> assertTrue(r.next()) }
+        assertEquals(0, db.openSnapshots())
+    }
+
+    @Test
+    fun combinedQueriesHaveALimit() {
+        for (op in listOf("UNION ALL", "UNION", "INTERSECT", "EXCEPT")) {
+            fun chain(n: Int) = (1..n).joinToString(" $op ") { "SELECT ${if (op == "INTERSECT") 1 else it} AS v" }
+            val expected = if (op.startsWith("UNION")) Binder.MAX_TERMS.toLong() else 1L
+            assertEquals(expected, rows("SELECT COUNT(*) FROM (${chain(Binder.MAX_TERMS)}) q")[0][0], op)
+            assertTrue("too many queries combined" in assertFailsWith<SqlSemanticException> { rows(chain(Binder.MAX_TERMS + 1)) }.message!!)
+        }
+        // As deep as queries may read each other, each of them combined.
+        val n = Binder.MAX_DEPTH - 1
+        for (op in listOf("UNION", "EXCEPT")) {
+            val deep = (1..n).joinToString(", ") { "c$it AS (SELECT v FROM c${it - 1} $op SELECT 0 $op SELECT 0)" }.replace("FROM c0", "FROM (SELECT 1 AS v) z")
+            assertEquals(if (op == "UNION") 2L else 1L, rows("WITH ${deep.replace("c1 AS (SELECT v FROM (SELECT 1 AS v) z", "c1 AS (SELECT 1 AS v")} SELECT COUNT(*) FROM c$n")[0][0])
+        }
+    }
 }
