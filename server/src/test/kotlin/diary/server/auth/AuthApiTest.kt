@@ -207,6 +207,63 @@ class AuthApiTest {
         }
     }
 
+    // --- at the same time ---
+
+    /** Runs [block] on another thread and says whether it was still waiting after a while. */
+    private fun <T> meanwhile(block: () -> T): Pair<Boolean, java.util.concurrent.CompletableFuture<T>> {
+        val f = java.util.concurrent.CompletableFuture<T>()
+        kotlin.concurrent.thread { try { f.complete(block()) } catch (t: Throwable) { f.completeExceptionally(t) } }
+        val waits = try { f.get(200, java.util.concurrent.TimeUnit.MILLISECONDS); false } catch (_: java.util.concurrent.TimeoutException) { true }
+        return waits to f
+    }
+
+    @Test
+    fun aLoginDuringAPasswordChangeCannotUseTheOldPassword() {
+        var late: java.util.concurrent.CompletableFuture<AuthService.Result>? = null
+        var waited = false
+        auth.verifyPassword(PASSWORD.toCharArray(), "x") {
+            val (w, f) = meanwhile { auth.login(PASSWORD.toCharArray(), "y") }
+            waited = w
+            late = f
+            auth.setPassword("another long password".toCharArray())
+        }
+        assertTrue(waited, "one password check at a time")
+        assertEquals(AuthService.Result.Wrong, late!!.get())
+        assertEquals(AuthService.Result.Ok, auth.login("another long password".toCharArray(), "y"))
+    }
+
+    /** Otherwise a change could end all sessions just before one made with the old password starts. */
+    @Test
+    fun thePasswordCannotChangeWhileASessionStarts() {
+        var change: Pair<Boolean, java.util.concurrent.CompletableFuture<Unit>>? = null
+        val sessionClock = object : Clock {
+            override fun now(): Instant {
+                if (change == null) change = meanwhile { auth.setPassword("another long password".toCharArray()) }
+                return clock.now
+            }
+        }
+        val security = Security(auth, SessionStore(clock = sessionClock), listOf("localhost"), false, null)
+        val c = TestClient(testWebApp(store, clock, security = security, log = Logger("t", log)), remoteAddress = "test")
+        assertEquals(200, c.login().status)
+        assertTrue(change!!.first, "the change waits for the login")
+        change!!.second.get()
+        assertEquals(AuthService.Result.Wrong, auth.login(PASSWORD.toCharArray(), "x"))
+    }
+
+    @Test
+    fun attemptsSentTogetherDoNotGetPastTheLimit() {
+        val results = java.util.concurrent.ConcurrentLinkedQueue<AuthService.Result>()
+        // All pass the first look at the limit while the password is held.
+        val threads = ArrayList<Thread>()
+        auth.verifyPassword(PASSWORD.toCharArray(), "x") {
+            repeat(20) { threads += kotlin.concurrent.thread { results += auth.login("not the password".toCharArray(), "y") } }
+            Thread.sleep(300)
+        }
+        threads.forEach { it.join() }
+        assertEquals(5, results.count { it == AuthService.Result.Wrong })
+        assertEquals(15, results.count { it is AuthService.Result.TooMany && !it.busy })
+    }
+
     private fun TestClient.postJson(path: String, json: String, vararg headers: Pair<String, String>) =
         request("POST", path, json.encodeToByteArray(), listOf("Content-Type" to "application/json") + headers)
 

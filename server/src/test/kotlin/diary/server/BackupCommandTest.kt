@@ -346,4 +346,33 @@ class BackupCommandTest {
         assertTrue("開けない暗号化" in restore(to, bad, words).err)
         assertTrue(to.dir.listDirectoryEntries().isEmpty())
     }
+
+    @Test
+    fun aBackupThatCannotBeReadBackIsNotKept() {
+        val (from, _) = diary("from")
+        for (options in listOf(emptyList(), listOf("--encrypt"))) {
+            val r = run { o, e ->
+                BackupCommand(o, e, lines(words), logN = 1, beforeCheck = { f -> f.writeBytes(f.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }) })
+                    .run(listOf(backups.toString()) + options + from.args, emptyMap())
+            }
+            assertEquals(1, r.code)
+            assertTrue("読み直すと壊れていました" in r.err, r.err)
+            assertTrue(backups.listDirectoryEntries().isEmpty())
+        }
+    }
+
+    @Test
+    fun problemsWithThePassphraseAreToldOnce() {
+        val (from, _) = diary("from")
+        fun backup(input: ByteArray, prompt: ((String) -> CharArray?)? = null) =
+            run { o, e -> BackupCommand(o, e, input.inputStream(), prompt, logN = 1).run(listOf(backups.toString(), "--encrypt") + from.args, emptyMap()) }
+        assertEquals("エラー: 入力が UTF-8 ではありません\n", backup(byteArrayOf(-1, 10)).err)
+        assertEquals("エラー: 入力がありませんでした\n", backup(ByteArray(0), { null }).err)
+        assertEquals("エラー: 出力が画面ではない\n", backup(ByteArray(0), { throw SecretInputException("出力が画面ではない") }).err)
+        assertEquals("エラー: メモリが足りないので、やめました\n", backup(ByteArray(0), { throw OutOfMemoryError() }).err)
+        assertTrue(backups.listDirectoryEntries().isEmpty())
+        // Written twice, the option means the same.
+        assertEquals(0, run { o, e -> BackupCommand(o, e, lines(words), logN = 1).run(listOf("--encrypt", backups.toString(), "--encrypt") + from.args, emptyMap()) }.code)
+        assertTrue(made().name.endsWith(".zip.age"))
+    }
 }

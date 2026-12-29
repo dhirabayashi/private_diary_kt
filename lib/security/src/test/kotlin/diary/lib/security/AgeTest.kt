@@ -79,8 +79,25 @@ class AgeTest {
         val file = seal(byteArrayOf(1), Age.LOG_N)
         assertTrue(" ${Age.LOG_N}\n" in file.decodeToString())
         assertContentEquals(byteArrayOf(1), reader(file).all())
-        val twice = List(2) { seal(ByteArray(100)).takeLast(116) }
-        assertTrue(twice[0] != twice[1])
+    }
+
+    /** Each random part on its own: one that stays the same would not show in the rest of the file. */
+    @Test
+    fun everyFileHasItsOwnSaltKeyAndNonce() {
+        val files = List(2) { seal(ByteArray(100)) }
+        val salts = files.map { it.decodeToString().lines()[1].split(' ')[2] }
+        assertTrue(salts[0] != salts[1])
+        val nonces = files.map { it.copyOfRange(it.size - 116 - 16, it.size - 116).toHexString() }
+        assertTrue(nonces[0] != nonces[1])
+        val keys = files.map { Age.Header.parse(it).open(pass).toHexString() }
+        assertTrue(keys[0] != keys[1])
+    }
+
+    @Test
+    fun chunksPastFourGiBHaveTheirOwnNonce() {
+        assertEquals("0000000000000000000000" + "00", Age.chunkNonce(0, last = false).toHexString())
+        assertEquals("0000000000000000010000" + "01", Age.chunkNonce(65536, last = true).toHexString())
+        assertEquals("0000000102030405060708" + "00", Age.chunkNonce(0x0102030405060708, last = false).toHexString())
     }
 
     @Test

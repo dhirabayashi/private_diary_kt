@@ -78,11 +78,11 @@ private class BackupException(message: String) : Exception(message)
 
 /** What the two commands share: their arguments, messages, and how failures end. */
 abstract class BackupCommands internal constructor(private val out: OutputStream, private val err: OutputStream, input: InputStream, prompt: ((String) -> CharArray?)?) {
-    private val secrets = SecretInput(input, prompt, ::error)
+    private val secrets = SecretInput(input, prompt)
 
     /** Runs [block] with a passphrase as bytes and wipes them; [ask] says how to get it. */
-    protected fun <T> withPassphrase(ask: (SecretInput) -> CharArray?, check: (CharArray) -> String?, block: (ByteArray) -> T): T {
-        val chars = ask(secrets) ?: throw BackupException("合言葉を読み取れませんでした")
+    protected fun <T> withPassphrase(ask: (SecretInput) -> CharArray, check: (CharArray) -> String?, block: (ByteArray) -> T): T {
+        val chars = try { ask(secrets) } catch (e: SecretInputException) { throw BackupException(e.message!!) }
         val bytes = try {
             check(chars)?.let { throw BackupException(it) }
             String(chars).encodeToByteArray()
@@ -123,6 +123,8 @@ abstract class BackupCommands internal constructor(private val out: OutputStream
             error("パスが正しくありません: ${e.message}")
         } catch (e: IOException) {
             error("ファイルを読み書きできません: $e")
+        } catch (_: OutOfMemoryError) {
+            error("メモリが足りないので、やめました")
         }
         return 1
     }
@@ -199,9 +201,11 @@ class BackupCommand(
     out: OutputStream, err: OutputStream, input: InputStream = InputStream.nullInputStream(), prompt: ((String) -> CharArray?)? = null,
     /** The cost of the passphrase's key (lower only in tests). */
     private val logN: Int = Age.LOG_N,
+    /** Runs on the written file before it is read back (only in tests). */
+    private val beforeCheck: (Path) -> Unit = {},
 ) : BackupCommands(out, err, input, prompt) {
     fun run(args: List<String>, env: Map<String, String>, clock: Clock = Clock.System): Int =
-        start(args - ENCRYPT, env, "diary backup [$ENCRYPT] <保存先のフォルダ>") { target, dbPath, images ->
+        start(args.filter { it != ENCRYPT }, env, "diary backup [$ENCRYPT] <保存先のフォルダ>") { target, dbPath, images ->
             val folder = Path.of(target).toAbsolutePath().normalize()
             if (!Files.isDirectory(folder)) throw BackupException("保存先のフォルダがありません: $folder")
             // Opening a DB that does not exist would make an empty one.
@@ -247,6 +251,7 @@ class BackupCommand(
                 age?.finish()
                 Durability.syncFile(ch)
             }
+            beforeCheck(tmp)
             check(tmp, written, passphrase)
             Files.move(tmp, file)
             try {
@@ -312,7 +317,7 @@ class RestoreCommand(
                     else withPassphrase({ it.existing("バックアップの合言葉: ") }, { null }) { restore(reader(DecryptedAccess(f, it)), dbPath, images, clock) }
                 }
             } catch (_: AgeException.WrongPassphrase) {
-                throw BackupException("合言葉が違うので、戻しませんでした")
+                throw BackupException("合言葉が違うか、ファイルの先頭が壊れているので、戻しませんでした")
             } catch (e: AgeException.Unsupported) {
                 throw BackupException("diary では開けない暗号化のファイルです（${e.message}）")
             } catch (e: AgeException.Damaged) {

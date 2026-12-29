@@ -28,7 +28,7 @@ class PasswordCommand(
 ) {
     private fun say(s: String) { out.write((s + "\n").encodeToByteArray()); out.flush() }
     private fun error(s: String) { err.write(("エラー: $s\n").encodeToByteArray()); err.flush() }
-    private val secrets = SecretInput(input, prompt, ::error)
+    private val secrets = SecretInput(input, prompt)
 
     fun run(args: List<String>, env: Map<String, String>, clock: Clock = Clock.System): Int {
         val reader = ConfigReader(ConfigSource(env, args))
@@ -39,7 +39,12 @@ class PasswordCommand(
             error(e.message ?: "invalid arguments")
             return 2
         }
-        val password = secrets.new("新しいパスワード: ") ?: return 1
+        val password = try {
+            secrets.new("新しいパスワード: ")
+        } catch (e: SecretInputException) {
+            error(e.message!!)
+            return 1
+        }
         try {
             PasswordPolicy.problem(password)?.let { error(it); return 1 }
             DataDir.prepare(dbPath)

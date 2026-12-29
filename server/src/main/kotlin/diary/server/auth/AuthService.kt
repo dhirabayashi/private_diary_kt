@@ -9,8 +9,9 @@ import diary.lib.security.Base32
 import diary.lib.security.Totp
 import diary.lib.time.DateTime
 import diary.server.entries.Credentials
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -79,7 +80,9 @@ class AuthService(
 ) {
     private val perClient = FailureLimiter(perClientFailures, window, lockout, clock = clock)
     private val global = FailureLimiter(globalFailures, window, lockout, clock = clock)
-    private val hashing = Semaphore(1)
+
+    /** Held while a password is checked, hashed or changed, and while what depends on it is done. */
+    private val passwords = ReentrantLock()
 
     sealed interface Result {
         data object Ok : Result
@@ -95,7 +98,7 @@ class AuthService(
 
     fun hasPassword(): Boolean = storedHash() != null
 
-    fun setPassword(password: CharArray) {
+    fun setPassword(password: CharArray) = passwords.withLock {
         val hash = PasswordHash.hash(password, cost)
         val now = DateTime.ofInstant(clock.now(), DateTime.JST).formatRfc3339()
         store.transaction {
@@ -160,39 +163,44 @@ class AuthService(
      * microseconds slower: lost in the password hash (some tenths of a second, varying by milliseconds), and the
      * limits allow far too few attempts to measure it.
      */
-    fun login(password: CharArray, client: String, code: String? = null): Result = check(password, client) {
-        val secret = totpSecret() ?: return@check true
-        code != null && useCode(secret, code)
-    }
+    fun login(password: CharArray, client: String, code: String? = null, accepted: () -> Unit = {}): Result = check(password, client, {
+        val secret = totpSecret()
+        secret == null || (code != null && useCode(secret, code))
+    }, accepted)
 
     /**
      * The password again, for a change that needs it (ASVS 5.0 7.5.2: at least one factor; 6.2.3),
      * under the same limits as logins.
      */
-    fun verifyPassword(password: CharArray, client: String): Result = check(password, client) { true }
+    fun verifyPassword(password: CharArray, client: String, accepted: () -> Unit = {}): Result = check(password, client, { true }, accepted)
 
-    private fun check(password: CharArray, client: String, second: () -> Boolean): Result {
-        val wait = listOfNotNull(perClient.retryAfter(client), global.retryAfter(GLOBAL)).maxOrNull()
-        if (wait != null) return Result.TooMany(wait)
-        if (!hashing.tryAcquire(5, TimeUnit.SECONDS)) return Result.TooMany(1.seconds, busy = true)
-        val passwordOk = try {
+    /**
+     * Runs [accepted] if the password is right, before anyone can change it: a session made there with
+     * an old password is one that the change then ends.
+     */
+    private fun check(password: CharArray, client: String, second: () -> Boolean, accepted: () -> Unit): Result {
+        locked(client)?.let { return it }
+        if (!passwords.tryLock(5, TimeUnit.SECONDS)) return Result.TooMany(1.seconds, busy = true)
+        try {
+            // Those who waited here have to stop too when the ones before them used up the attempts.
+            locked(client)?.let { return it }
             val hash = storedHash()
-            hash != null && PasswordHash.verify(password, hash)
+            if (hash == null || !PasswordHash.verify(password, hash) || !second()) {
+                perClient.failure(client)
+                global.failure(GLOBAL)
+                return Result.Wrong
+            }
+            perClient.success(client)
+            if (PasswordHash.needsRehash(hash, cost)) rehash(password)
+            accepted()
+            return Result.Ok
         } finally {
-            hashing.release()
+            passwords.unlock()
         }
-        if (!passwordOk || !second()) {
-            perClient.failure(client)
-            global.failure(GLOBAL)
-            return Result.Wrong
-        }
-        perClient.success(client)
-        // One at a time here too; if others are waiting, the next login does it.
-        if (storedHash()?.let { PasswordHash.needsRehash(it, cost) } == true && hashing.tryAcquire()) {
-            try { rehash(password) } finally { hashing.release() }
-        }
-        return Result.Ok
     }
+
+    private fun locked(client: String): Result.TooMany? =
+        listOfNotNull(perClient.retryAfter(client), global.retryAfter(GLOBAL)).maxOrNull()?.let { Result.TooMany(it) }
 
     private companion object {
         const val GLOBAL = "*"

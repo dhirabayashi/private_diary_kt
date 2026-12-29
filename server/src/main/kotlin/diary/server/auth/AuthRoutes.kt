@@ -53,12 +53,12 @@ private fun <T> Call.read(codec: diary.lib.json.JsonCodec<T>): T = try {
 
 /**
  * Checks the password again (ASVS 5.0 7.5.2, 6.2.3), counted against the same limits as logins; the
- * answer for a wrong one or too many is the login's.
+ * answer for a wrong one or too many is the login's. [accepted] runs while nobody else can change it.
  */
-private fun Call.reauthenticate(auth: AuthService, audit: Audit, password: String, what: String): HttpResponse? {
+private fun Call.reauthenticate(auth: AuthService, audit: Audit, password: String, what: String, accepted: () -> Unit = {}): HttpResponse? {
     val chars = password.toCharArray()
     try {
-        return when (val r = auth.verifyPassword(chars, clientAddress)) {
+        return when (val r = auth.verifyPassword(chars, clientAddress, accepted)) {
             AuthService.Result.Ok -> null
             AuthService.Result.Wrong -> {
                 audit.warn(this, "auth.reauthentication_failed", "for" to what)
@@ -106,9 +106,8 @@ fun RouteBuilder.authRoutes(auth: AuthService?, audit: Audit, sessions: SessionS
                 throw AuthErrors.invalidRequest()
             }
             val password = req.password.toCharArray()
-            when (val r = auth.login(password, clientAddress, req.code)) {
+            when (val r = auth.login(password, clientAddress, req.code) { startSession() }) {
                 AuthService.Result.Ok -> {
-                    startSession()
                     audit.info(this, "auth.login")
                     status(auth)
                 }
@@ -128,16 +127,18 @@ fun RouteBuilder.authRoutes(auth: AuthService?, audit: Audit, sessions: SessionS
         post("/password", options = RouteOptions(bodyLimit = 8 * 1024)) {
             if (session == null) throw AuthErrors.unauthorized()
             val req = read(ApiCodecs.PASSWORD_CHANGE)
-            reauthenticate(auth, audit, req.current, "password change")?.let { return@post it }
             val new = req.new.toCharArray()
+            var ended = 0
             try {
-                PasswordPolicy.problem(new)?.let { throw AuthErrors.weakPassword(it) }
-                auth.setPassword(new)
+                reauthenticate(auth, audit, req.current, "password change") {
+                    PasswordPolicy.problem(new)?.let { throw AuthErrors.weakPassword(it) }
+                    auth.setPassword(new)
+                    ended = sessions?.removeAllExcept(session) ?: 0
+                    startSession()
+                }?.let { return@post it }
             } finally {
                 new.fill('\u0000')
             }
-            val ended = sessions?.removeAllExcept(session) ?: 0
-            startSession()
             audit.info(this, "auth.password_changed", "other_sessions_ended" to ended)
             status(auth)
         }

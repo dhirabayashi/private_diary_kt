@@ -11,6 +11,7 @@ import kotlin.io.encoding.Base64
 
 /** Why a file of [Age] cannot be read. */
 sealed class AgeException(message: String) : Exception(message) {
+    /** Or the salt or the file key in the header was changed: the format cannot tell these apart. */
     class WrongPassphrase : AgeException("the passphrase does not open this file")
     class Damaged(message: String) : AgeException(message)
     /** A file of the format that this program does not read: for a key instead of a passphrase, or too costly. */

@@ -20,9 +20,6 @@ private object StdoutSink : LogSink {
     override fun write(line: String) = println(line)
 }
 
-/** Asks at the terminal without echo; null if there is none. */
-private fun terminalPrompt(): ((String) -> CharArray?)? = System.console()?.let { console -> { p -> console.readPassword("%s", p) } }
-
 fun main(args: Array<String>) {
     if (args.firstOrNull() == "sql") {
         val code = SqlShell(System.`in`, System.out, System.err, interactive = System.console() != null).run(args.drop(1), System.getenv())
@@ -31,10 +28,10 @@ fun main(args: Array<String>) {
     if (args.firstOrNull() == "totp") {
         exitProcess(TotpCommand(System.`in`, System.out, System.err, terminal = System.console() != null).run(args.drop(1), System.getenv()))
     }
-    if (args.firstOrNull() == "backup") exitProcess(BackupCommand(System.out, System.err, System.`in`, terminalPrompt()).run(args.drop(1), System.getenv()))
-    if (args.firstOrNull() == "restore") exitProcess(RestoreCommand(System.out, System.err, System.`in`, terminalPrompt()).run(args.drop(1), System.getenv()))
+    if (args.firstOrNull() == "backup") exitProcess(BackupCommand(System.out, System.err, System.`in`, SecretInput.terminal()).run(args.drop(1), System.getenv()))
+    if (args.firstOrNull() == "restore") exitProcess(RestoreCommand(System.out, System.err, System.`in`, SecretInput.terminal()).run(args.drop(1), System.getenv()))
     if (args.firstOrNull() == "passwd") {
-        exitProcess(PasswordCommand(System.`in`, System.out, System.err, terminalPrompt()).run(args.drop(1), System.getenv()))
+        exitProcess(PasswordCommand(System.`in`, System.out, System.err, SecretInput.terminal()).run(args.drop(1), System.getenv()))
     }
     val log = Logger(AppInfo.NAME, StdoutSink)
     val reader = ConfigReader(ConfigSource(System.getenv(), args.toList()))
