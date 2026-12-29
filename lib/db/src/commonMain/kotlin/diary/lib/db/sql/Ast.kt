@@ -51,7 +51,12 @@ data class FunctionCall(
     val star: Boolean = false,
     override val pos: Int = -1,
     val distinct: Boolean = false,
+    /** With OVER, it is a window function. */
+    val over: Window? = null,
 ) : Expr()
+
+/** `(PARTITION BY … ORDER BY …)` after OVER; either part may be missing. */
+data class Window(val partitionBy: List<Expr>, val orderBy: List<OrderItem>)
 
 /** `(SELECT …)` as a value: its only column in its only row, or NULL if there is none. */
 data class Subquery(val select: Select, override val pos: Int = -1) : Expr()

@@ -112,7 +112,28 @@ enum class AggregateFn { COUNT, SUM, MIN, MAX }
  */
 class BAggregate(val fn: AggregateFn, val arg: BExpr?, val distinct: Boolean, override val type: SqlType?) : BExpr()
 
-/** A value of a group's row: a key of GROUP BY, then the aggregates (see [Grouping]). [source] is what it stands for. */
+enum class WindowFn(val aggregate: AggregateFn? = null) {
+    ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD,
+    COUNT(AggregateFn.COUNT), SUM(AggregateFn.SUM), MIN(AggregateFn.MIN), MAX(AggregateFn.MAX),
+}
+
+/**
+ * A window function: a value for each row that depends on the rows with the same [partitionBy].
+ * [args] is empty for COUNT(*). The binder moves these into [BoundSelect.windows], so an expression
+ * that is evaluated has a [BSlot] in its place.
+ */
+class BWindow(
+    val fn: WindowFn,
+    val args: List<BExpr>,
+    val partitionBy: List<BExpr>,
+    val orderBy: List<SortKey>,
+    override val type: SqlType?,
+) : BExpr()
+
+/**
+ * A computed value of the row: in a group's row a key of GROUP BY or, after those, an aggregate (see
+ * [Grouping]), and behind the columns of any row a window function. [source] is what it stands for.
+ */
 class BSlot(val index: Int, override val type: SqlType?, val source: BExpr) : BExpr()
 
 class OutputColumn(val name: String, val expr: BExpr)
@@ -189,6 +210,8 @@ class BoundSelect(
     val group: Grouping?,
     /** Removes equal output rows. ORDER BY then only uses outputs, so equal rows are equal in its order too. */
     val distinct: Boolean,
+    /** Their values go behind the columns of the row (or of the group's row), for [outputs] and [orderBy]. */
+    val windows: List<BWindow> = emptyList(),
 ) : BoundStatement() {
     val plan: QueryPlan by lazy { Planner.planSelect(this) }
 }

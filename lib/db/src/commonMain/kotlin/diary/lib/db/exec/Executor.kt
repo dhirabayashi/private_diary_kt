@@ -33,6 +33,8 @@ import diary.lib.db.plan.QueryResult
 import diary.lib.db.plan.Recursive
 import diary.lib.db.plan.Step
 import diary.lib.db.plan.StoredTable
+import diary.lib.db.plan.WindowFn
+import diary.lib.db.plan.WindowPass
 import diary.lib.db.plan.WritePlan
 import diary.lib.db.sql.AddColumn
 import diary.lib.db.sql.CreateIndex
@@ -224,6 +226,7 @@ class Executor(private val options: DatabaseOptions = DatabaseOptions(), private
             }
             rows = groups.asSequence().let { all -> if (g.having == null) all else all.filter { ev.isTrue(g.having, it) } }
         }
+        if (plan.windows.isNotEmpty()) rows = windows(rows.toList(), plan.windows, ev).asSequence()
         plan.sort?.let { keys ->
             val all = rows.map { r -> r to keys.map { k -> ev.eval(k.expr, r) } }.toMutableList()
             all.sortWith { a, b ->
@@ -280,6 +283,63 @@ class Executor(private val options: DatabaseOptions = DatabaseOptions(), private
         return byKey.entries.sortedWith { a, b ->
             g.keys.indices.firstNotNullOfOrNull { i -> a.key[i].compareTo(b.key[i]).takeIf { it != 0 } } ?: 0
         }.map { (key, results) -> key + results.map { it.result() } }
+    }
+
+    /** [rows], in their order, each with the values of the window functions behind its columns. */
+    private fun windows(rows: List<Row>, passes: List<WindowPass>, ev: Eval): List<Row> {
+        val values = List(rows.size) { MutableList<SqlValue>(passes.sumOf { it.functions.size }) { SqlValue.Null } }
+        for (pass in passes) {
+            val partitions = pass.partitionBy.size
+            val keys = rows.map { r -> pass.partitionBy.map { ev.eval(it, r) } + pass.orderBy.map { ev.eval(it.expr, r) } }
+            /** How [a] and [b] compare by the keys in [which]; 0 if they are equal in all. */
+            fun compare(a: Int, b: Int, which: IntRange): Int {
+                for (k in which) {
+                    val c = keys[a][k].compareTo(keys[b][k])
+                    if (c != 0) return if (k >= partitions && pass.orderBy[k - partitions].descending) -c else c
+                }
+                return 0
+            }
+            val all = 0 until partitions + pass.orderBy.size
+            val sorted = rows.indices.sortedWith { a, b -> compare(a, b, all) }
+            var from = 0
+            while (from < sorted.size) {
+                var to = from + 1
+                while (to < sorted.size && compare(sorted[from], sorted[to], 0 until partitions) == 0) to++
+                partition(sorted.subList(from, to), rows, values, pass, ev) { a, b -> compare(a, b, all) == 0 }
+                from = to
+            }
+        }
+        return rows.mapIndexed { i, r -> r + values[i] }
+    }
+
+    /** The values for one partition: [at] are the positions of its rows, in the order of the window. */
+    private fun partition(at: List<Int>, rows: List<Row>, values: List<MutableList<SqlValue>>, pass: WindowPass, ev: Eval, peers: (Int, Int) -> Boolean) {
+        val aggregates = pass.functions.mapNotNull { (slot, f) -> f.fn.aggregate?.let { slot to Accumulator(BAggregate(it, f.args.firstOrNull(), false, f.type), ev) } }
+        var rank = 0L
+        var first = 0
+        while (first < at.size) {
+            // Rows that are equal in the window's order get the same rank and, from an aggregate, the same result.
+            var end = first + 1
+            while (end < at.size && peers(at[first], at[end])) end++
+            rank++
+            for ((_, a) in aggregates) for (i in first until end) a.add(rows[at[i]])
+            for ((slot, a) in aggregates) a.result().let { v -> for (i in first until end) values[at[i]][slot] = v }
+            for ((slot, f) in pass.functions) if (f.fn.aggregate == null) for (i in first until end) {
+                values[at[i]][slot] = when (f.fn) {
+                    WindowFn.ROW_NUMBER -> SqlValue.Int(i + 1L)
+                    WindowFn.RANK -> SqlValue.Int(first + 1L)
+                    WindowFn.DENSE_RANK -> SqlValue.Int(rank)
+                    else -> {
+                        val n = if (f.args.size < 2) 1L else (ev.eval(f.args[1], rows[at[i]]) as? SqlValue.Int)?.value
+                        // Any longer step leaves the partition, and could overflow.
+                        val step = n?.takeIf { it in -at.size.toLong()..at.size.toLong() }?.toInt()
+                        val other = step?.let { at.getOrNull(if (f.fn == WindowFn.LAG) i - it else i + it) }
+                        if (other != null) ev.eval(f.args[0], rows[other]) else f.args.getOrNull(2)?.let { ev.eval(it, rows[at[i]]) } ?: SqlValue.Null
+                    }
+                }
+            }
+            first = end
+        }
     }
 
     private fun limit(rows: Sequence<Row>, plan: QueryPlan, ev: Eval): Sequence<Row> {

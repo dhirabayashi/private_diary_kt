@@ -64,7 +64,11 @@ class QueryPlan(
     /** The only aggregate is a MIN or MAX and the rows come in its order: the first value that is not NULL is the result. */
     val firstValueOnly: Boolean,
     val distinct: Boolean,
+    val windows: List<WindowPass>,
 )
+
+/** The window functions that share a window, and with it a sort of the rows; each with its position in [BoundSelect.windows]. */
+class WindowPass(val partitionBy: List<BExpr>, val orderBy: List<SortKey>, val functions: List<IndexedValue<BWindow>>)
 
 /**
  * Rule-based planner (PLAN.md 2.3): uses an index (or the rowid) for equality and range conditions,
@@ -84,11 +88,12 @@ object Planner {
     fun planSelect(s: BoundSelect): QueryPlan {
         fun plan(steps: List<Step>, sorted: Boolean, firstValueOnly: Boolean = false) = QueryPlan(
             steps, if (steps.isEmpty()) s.filter else null, if (sorted || s.orderBy.isEmpty()) null else s.orderBy,
-            s.limit, s.offset, s.outputs, s.group, firstValueOnly, s.distinct,
+            s.limit, s.offset, s.outputs, s.group, firstValueOnly, s.distinct, windowPasses(s.windows),
         )
         if (s.tables.isEmpty()) return plan(emptyList(), sorted = false)
         if (s.group == null) {
-            val (steps, sorted) = steps(s, s.orderBy, hasLimit = s.limit != null)
+            // Window functions keep the order of the rows, but need all of them, whatever the LIMIT.
+            val (steps, sorted) = steps(s, s.orderBy, hasLimit = s.limit != null && s.windows.isEmpty())
             return plan(steps, sorted)
         }
         // ORDER BY is about the groups, so the rows need no order, except for a lone MIN or MAX.
@@ -101,6 +106,17 @@ object Planner {
         }
         return plan(steps(s, emptyList(), hasLimit = false).first, sorted = false)
     }
+
+    private fun windowPasses(windows: List<BWindow>): List<WindowPass> {
+        val shared = ArrayList<MutableList<IndexedValue<BWindow>>>()
+        for (w in windows.withIndex()) (shared.firstOrNull { sameWindow(it[0].value, w.value) } ?: ArrayList<IndexedValue<BWindow>>().also { shared += it }) += w
+        return shared.map { WindowPass(it[0].value.partitionBy, it[0].value.orderBy, it) }
+    }
+
+    private fun sameWindow(a: BWindow, b: BWindow): Boolean =
+        a.partitionBy.size == b.partitionBy.size && a.orderBy.size == b.orderBy.size &&
+            a.partitionBy.indices.all { Binder.same(a.partitionBy[it], b.partitionBy[it]) } &&
+            a.orderBy.indices.all { a.orderBy[it].descending == b.orderBy[it].descending && Binder.same(a.orderBy[it].expr, b.orderBy[it].expr) }
 
     /** The nested loops of [s], and whether their rows come in the order of [orderBy]: they do if the first table's do. */
     private fun steps(s: BoundSelect, orderBy: List<SortKey>, hasLimit: Boolean): Pair<List<Step>, Boolean> {
@@ -313,6 +329,7 @@ class Explainer private constructor() {
         is BFunc -> "${e.fn.name}(${e.args.joinToString(", ") { expr(it) }})"
         is BIn -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${e.items.joinToString(", ") { expr(it) }})"
         is BAggregate -> "${e.fn.name}(${if (e.distinct) "DISTINCT " else ""}${e.arg?.let { expr(it) } ?: "*"})"
+        is BWindow -> "${call(e)} OVER ${window(e.partitionBy, e.orderBy)}"
         is BSlot -> expr(e.source)
         is BCapture -> SqlFormatter.quoteIdentifier(e.table) + "." + SqlFormatter.quoteIdentifier(e.name)
         is BSubquery -> when (e.kind) {
@@ -322,8 +339,13 @@ class Explainer private constructor() {
         }
     }
 
+    private fun call(e: BWindow) = "${e.fn.name}(${if (e.fn == WindowFn.COUNT && e.args.isEmpty()) "*" else e.args.joinToString(", ") { expr(it) }})"
+
+    private fun window(partitionBy: List<BExpr>, orderBy: List<SortKey>) =
+        SqlFormatter.window(partitionBy.map { expr(it) }, orderBy.map { expr(it.expr) to it.descending })
+
     private fun sub(e: BExpr): String = when (e) {
-        is BConst, is BColumn, is BParam, is BFunc, is BAggregate -> expr(e)
+        is BConst, is BColumn, is BParam, is BFunc, is BAggregate, is BWindow -> expr(e)
         is BSlot -> sub(e.source)
         is BCapture -> expr(e)
         is BSubquery -> if (e.kind == SubqueryKind.IN) "(${expr(e)})" else expr(e)
@@ -366,6 +388,8 @@ class Explainer private constructor() {
         }
         if (p.distinct) lines += "DISTINCT"
         p.sort?.let { keys -> lines += "SORT " + keys.joinToString(", ") { expr(it.expr) + if (it.descending) " DESC" else "" } }
+        // The first to run is the lowest.
+        for (w in p.windows.asReversed()) lines += "WINDOW ${window(w.partitionBy, w.orderBy)} " + w.functions.joinToString(", ") { call(it.value) }
         p.group?.let { g ->
             g.having?.let { lines += "HAVING " + expr(it) }
             val aggregates = g.aggregates.joinToString(", ") { expr(it) }

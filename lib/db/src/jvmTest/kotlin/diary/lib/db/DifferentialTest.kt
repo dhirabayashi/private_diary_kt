@@ -1035,6 +1035,155 @@ class DifferentialTest {
     @Test
     fun randomRecursiveQueriesMatchSqlite2() = randomRecursive(2)
 
+    @Test
+    fun windowFunctions() {
+        script("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER); CREATE TABLE none (id INTEGER PRIMARY KEY, over INTEGER, partition INTEGER)")
+        both("INSERT INTO t (g, v) VALUES ('a', 10), ('a', 10), ('b', NULL), ('b', 5), (NULL, 7), (NULL, NULL), ('a', 3), ('b', 5)")
+        for (sql in listOf(
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC), RANK() OVER (ORDER BY v), DENSE_RANK() OVER (ORDER BY v DESC) FROM t ORDER BY id",
+            "SELECT id, RANK() OVER (PARTITION BY g ORDER BY v), DENSE_RANK() OVER (PARTITION BY g ORDER BY v), RANK() OVER (), DENSE_RANK() OVER (PARTITION BY g) FROM t ORDER BY id",
+            "SELECT id, SUM(v) OVER (ORDER BY v), SUM(v) OVER (PARTITION BY g ORDER BY id), COUNT(*) OVER (), COUNT(v) OVER (PARTITION BY g) FROM t ORDER BY id",
+            "SELECT id, MIN(v) OVER (ORDER BY id), MAX(v) OVER (PARTITION BY g ORDER BY id DESC), MAX(g) OVER (ORDER BY v), COUNT(v) OVER (ORDER BY g, v DESC) FROM t ORDER BY id",
+            "SELECT id, LAG(v) OVER (ORDER BY id), LEAD(v) OVER (ORDER BY id), LAG(v, 2, -1) OVER (ORDER BY id), LAG(id, 1, v) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id",
+            "SELECT id, LAG(v, 0) OVER (ORDER BY id), LAG(v, -1, 0) OVER (ORDER BY id), LEAD(v, -2) OVER (ORDER BY id), LAG(v, NULL, 9) OVER (ORDER BY id), LEAD(id, v, 0) OVER (ORDER BY id) FROM t ORDER BY id",
+            "SELECT LAG(id, 9223372036854775807, 1) OVER (ORDER BY id), LAG(id, -9223372036854775808, 2) OVER (ORDER BY id), LEAD(id, -9223372036854775808, 3) OVER (ORDER BY id), " +
+                "LEAD(id, 9223372036854775807) OVER (ORDER BY id), LAG(id, 8, 0) OVER (ORDER BY id), LAG(id, 7, 0) OVER (ORDER BY id), LEAD(id, 7, 0) OVER (ORDER BY id) FROM t ORDER BY id",
+            "SELECT id, COUNT(*) OVER (PARTITION BY v), COUNT(v) OVER () FROM t ORDER BY id",
+            "SELECT id, RANK() OVER (ORDER BY g), RANK() OVER (ORDER BY g DESC), RANK() OVER (PARTITION BY g), LAG(1, (id - 1) * 10) OVER (), LAG(1, (id - 1) * 10, id) OVER (PARTITION BY v) FROM t ORDER BY id",
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) * 10 + COUNT(*) OVER () AS n FROM t WHERE id > 2 ORDER BY n DESC, id LIMIT 3 OFFSET 1",
+            "SELECT id FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY v DESC, id) DESC LIMIT 4",
+            "SELECT id, RANK() OVER (ORDER BY v) FROM t ORDER BY 2, 1",
+            "SELECT id, RANK() OVER (ORDER BY v) FROM t ORDER BY RANK() OVER (ORDER BY v) DESC, id",
+            "SELECT DISTINCT COUNT(*) OVER (PARTITION BY g) AS n FROM t ORDER BY n",
+            "SELECT DISTINCT g, SUM(v) OVER (PARTITION BY g) FROM t ORDER BY SUM(v) OVER (PARTITION BY g), g LIMIT 2",
+            "SELECT COUNT(*) OVER (), ROW_NUMBER() OVER () FROM none",
+            "SELECT ROW_NUMBER() OVER (), SUM(1) OVER (), LAG(1) OVER ()",
+            "SELECT ROW_NUMBER() OVER () WHERE FALSE",
+            // On groups.
+            "SELECT g, COUNT(*), SUM(COUNT(*)) OVER (ORDER BY g), RANK() OVER (ORDER BY MAX(v) DESC), LAG(SUM(v)) OVER (ORDER BY g) FROM t GROUP BY g ORDER BY g",
+            "SELECT g || 'x', RANK() OVER (PARTITION BY COUNT(*) ORDER BY g || 'x') FROM t GROUP BY g || 'x' HAVING COUNT(*) > 1 ORDER BY 1",
+            "SELECT COUNT(*), COUNT(*) OVER (), SUM(COUNT(*)) OVER () FROM t",
+            "SELECT MAX(v), ROW_NUMBER() OVER () FROM t",
+            "SELECT g FROM t GROUP BY g ORDER BY ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC, g DESC)",
+            "SELECT v, COUNT(*) OVER (PARTITION BY v) FROM t GROUP BY v ORDER BY v",
+            // In and around other queries.
+            "SELECT id, g FROM (SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS n FROM t) AS x WHERE n = 1 ORDER BY id",
+            "WITH x AS (SELECT id, LAG(id) OVER (ORDER BY id) AS p FROM t WHERE v IS NOT NULL) SELECT id, id - p FROM x WHERE id - p > 1 ORDER BY id",
+            "SELECT MIN(id), COUNT(*) AS n FROM (SELECT id, id - ROW_NUMBER() OVER (ORDER BY id) AS run FROM t WHERE v IS NOT NULL) AS x GROUP BY run ORDER BY n DESC, 1",
+            "SELECT id, (SELECT SUM(u.v) OVER (ORDER BY u.id DESC) FROM t AS u WHERE u.id <= t.id ORDER BY u.id LIMIT 1) FROM t ORDER BY id",
+            "SELECT id, (SELECT MAX(n) FROM (SELECT ROW_NUMBER() OVER (ORDER BY u.id) + t.id AS n FROM t AS u WHERE u.g = t.g) AS x) FROM t ORDER BY id",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY (SELECT COUNT(*) FROM t AS u WHERE u.v < t.v), id), SUM((SELECT COUNT(*) FROM t AS u WHERE u.id < t.id)) OVER (ORDER BY id) FROM t ORDER BY id",
+            "SELECT id, (SELECT u.id FROM t AS u WHERE u.id = COUNT(*)) FROM t GROUP BY id ORDER BY id",
+            "SELECT id FROM t WHERE id IN (SELECT ROW_NUMBER() OVER (ORDER BY v) FROM t WHERE v > 5) ORDER BY id",
+            "SELECT EXISTS (SELECT ROW_NUMBER() OVER () FROM t), EXISTS (SELECT 1 FROM t ORDER BY RANK() OVER ()), EXISTS (SELECT RANK() OVER () FROM none), EXISTS (SELECT SUM(id) OVER () FROM t LIMIT 1 OFFSET 7), " +
+                "EXISTS (SELECT SUM(id) OVER () FROM t LIMIT 1 OFFSET 8), EXISTS (SELECT COUNT(*) OVER () FROM t GROUP BY g HAVING COUNT(*) > 2)",
+            "SELECT EXISTS (SELECT DISTINCT ROW_NUMBER() OVER () FROM t LIMIT 1 OFFSET 7)",
+            "SELECT 9 AS n UNION SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t EXCEPT SELECT RANK() OVER (ORDER BY v) FROM t ORDER BY n",
+            "WITH RECURSIVE r (n) AS (SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t UNION ALL SELECT n + 10 FROM r WHERE n < 9) SELECT COUNT(*), SUM(n) FROM r",
+            "SELECT t.id, u.id, COUNT(*) OVER (PARTITION BY t.id), LEAD(u.id) OVER (PARTITION BY t.g ORDER BY t.id, u.id) FROM t LEFT JOIN t AS u ON u.v = t.v AND u.id <> t.id ORDER BY t.id, u.id",
+            // OVER and PARTITION are names elsewhere.
+            "SELECT COUNT(*) over FROM t",
+            "SELECT COUNT(*) over UNION SELECT 2 ORDER BY over",
+            "SELECT SUM(over) OVER (PARTITION BY partition ORDER BY over) AS over FROM none",
+            // Errors on both sides.
+            "SELECT id FROM t WHERE ROW_NUMBER() OVER () = 1",
+            "SELECT g FROM t GROUP BY g HAVING RANK() OVER () = 1",
+            "SELECT COUNT(*) FROM t GROUP BY RANK() OVER ()",
+            "SELECT RANK() OVER () AS r FROM t GROUP BY r",
+            "SELECT RANK() OVER () FROM t GROUP BY 1",
+            "SELECT t.id FROM t JOIN t AS u ON ROW_NUMBER() OVER () = 1",
+            "SELECT id FROM t LIMIT ROW_NUMBER() OVER ()",
+            "SELECT SUM(RANK() OVER ()) FROM t",
+            "SELECT SUM(RANK() OVER ()) OVER () FROM t",
+            "SELECT RANK() OVER (ORDER BY RANK() OVER ()) FROM t",
+            "SELECT COUNT(DISTINCT v) OVER () FROM t",
+            "SELECT v AS w, RANK() OVER (ORDER BY w) FROM t",
+            "SELECT ROW_NUMBER() FROM t",
+            "SELECT RANK(1) OVER () FROM t",
+            "SELECT LAG() OVER () FROM t",
+            "SELECT LAG(v, 1, 1, 1) OVER () FROM t",
+            "SELECT LENGTH(g) OVER () FROM t",
+            "SELECT COUNT(*) OVER w FROM t",
+            "UPDATE t SET v = ROW_NUMBER() OVER ()",
+            "INSERT INTO t (v) VALUES (ROW_NUMBER() OVER ())",
+            "DELETE FROM t WHERE id = 99 RETURNING ROW_NUMBER() OVER ()",
+            "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + ROW_NUMBER() OVER () FROM r WHERE n < 9) SELECT n FROM r",
+            "SELECT SUM(id + 9223372036854775800) OVER (ORDER BY id) FROM t",
+        )) both(sql)
+        both("INSERT INTO t (g, v) SELECT 'n', ROW_NUMBER() OVER (ORDER BY id DESC) FROM t ORDER BY id")
+        both("UPDATE t SET v = (SELECT n FROM (SELECT id AS i, RANK() OVER (ORDER BY v DESC) AS n FROM t) AS x WHERE i = t.id)")
+        both("SELECT * FROM t ORDER BY id")
+        assertEquals(0, ours.openSnapshots())
+    }
+
+    /** Window functions over joins, groups and queries. Where ties would make the result a matter of chance, the window's order ends with the ids. */
+    private fun randomWindows(seed: Int) {
+        val rnd = Random(seed)
+        // Half of them on the tables themselves, as few rows are left of the queries.
+        val queries = Sources(rnd, queries = true)
+        val tables = Sources(rnd, queries = false)
+        joinTables(rnd)
+        fun desc() = if (rnd.nextBoolean()) " DESC" else ""
+        /** A window function of values [value], in a window of [part]; [total] is an order without ties. */
+        fun window(value: () -> String, part: () -> String, total: List<String>): String {
+            // Not a number alone, which is an error here.
+            fun key() = part().let { if (it.toLongOrNull() != null) "COALESCE($it, 0)" else it }
+            val fn = rnd.nextInt(10)
+            val by = if (rnd.nextInt(3) == 0) "" else "PARTITION BY " + List(rnd.nextInt(1, 3)) { key() }.joinToString(", ")
+            val some = List(rnd.nextInt(0, 3)) { key() + desc() }
+            val order = if (fn < 4) some + total.shuffled(rnd).map { it + desc() } else some
+            val call = when (fn) {
+                0 -> "ROW_NUMBER()"
+                1 -> "LAG(${value()})"
+                // With a negative number, SQLite's LAG only finds the next row, not those after it (SqlTest has the results here).
+                2 -> "LAG(${value()}, ${if (rnd.nextBoolean()) "${rnd.nextInt(-1, 4)}" else value().let { "$it * $it" }}${if (rnd.nextBoolean()) ", ${value()}" else ""})"
+                3 -> "LEAD(${value()}, ${if (rnd.nextBoolean()) "${rnd.nextInt(-2, 4)}" else value()}${if (rnd.nextBoolean()) ", ${value()}" else ""})"
+                4 -> "RANK()"
+                5 -> "DENSE_RANK()"
+                6 -> if (rnd.nextBoolean()) "COUNT(*)" else "COUNT(${value()})"
+                7 -> "SUM(${value()})"
+                8 -> "MIN(${value()})"
+                else -> "MAX(${value()})"
+            }
+            return "$call OVER ($by${if (by.isNotEmpty() && order.isNotEmpty()) " " else ""}${if (order.isEmpty()) "" else "ORDER BY " + order.joinToString(", ")})"
+        }
+        repeat(3000) {
+            val sources = if (it % 2 == 0) queries else tables
+            val with = sources.with()
+            val two = rnd.nextBoolean()
+            val names = if (two) listOf("x", "y") else listOf("x")
+            val g = Gen(rnd) { "${names.random(rnd)}.$it" }
+            val from = "${sources.next()} AS x" + if (two) " ${if (rnd.nextBoolean()) "LEFT " else ""}JOIN ${sources.next()} AS y ON x.${listOf("a", "d", "id").random(rnd)} = y.${listOf("a", "d", "id").random(rnd)}" else ""
+            val where = if (rnd.nextInt(3) != 0) "" else " WHERE ${g.bool(1)}"
+            val limit = if (rnd.nextInt(3) == 0) " LIMIT ${rnd.nextInt(1, 7)} OFFSET ${rnd.nextInt(0, 3)}" else ""
+            fun column() = "${names.random(rnd)}.${listOf("a", "b", "c", "d").random(rnd)}"
+            val ids = names.map { "$it.id" }
+            fun plain() = window({ g.int(1) }, { if (rnd.nextInt(3) == 0) g.bool(1) else column() }, ids)
+            when (rnd.nextInt(6)) {
+                0, 1 -> {
+                    val keys = List(rnd.nextInt(1, 3)) { column() }.distinct()
+                    fun result() = listOf("COUNT(*)", "SUM(x.a)", "MAX(x.d)", "COUNT(x.a)").random(rnd)
+                    val all = List(rnd.nextInt(1, 4)) { window(::result, { if (rnd.nextBoolean()) keys.random(rnd) else result() }, keys) }
+                    val having = if (rnd.nextInt(3) == 0) " HAVING COUNT(*) > 1" else ""
+                    both("${with}SELECT ${(keys + all).joinToString(", ")} FROM $from$where GROUP BY ${keys.joinToString(", ")}$having ORDER BY ${keys.indices.joinToString(", ") { "${it + 1}${desc()}" }}$limit")
+                }
+                2 -> both("${with}SELECT DISTINCT ${plain()} AS n FROM $from$where ORDER BY n$limit")
+                3 -> both("${with}SELECT ${ids.joinToString(", ")} FROM $from$where ORDER BY ${plain()}${desc()}, ${ids.joinToString(", ")}$limit")
+                4 -> both("${with}SELECT i, n FROM (SELECT ${ids[0]} AS i, ${plain()} AS n FROM $from$where) AS q WHERE n ${g.cmp()} ${rnd.nextInt(0, 5)} ORDER BY i, n$limit")
+                else -> both("${with}SELECT ${(ids + List(rnd.nextInt(1, 4)) { plain() }).joinToString(", ")}, ${plain()} + x.id FROM $from$where ORDER BY ${ids.joinToString(", ") { it + desc() }}$limit")
+            }
+        }
+        assertTrue(comparedRows > 8_000, "compared only $comparedRows rows")
+        assertTrue(comparedErrors < 30, "$comparedErrors statements failed on both sides")
+        assertEquals(0, ours.openSnapshots())
+    }
+
+    @Test
+    fun randomWindowFunctionsMatchSqlite1() = randomWindows(1)
+
+    @Test
+    fun randomWindowFunctionsMatchSqlite2() = randomWindows(2)
+
     /**
      * Intended differences (PLAN.md 2.3): SQLite accepts these, this DB rejects them. Static types,
      * no floating point, no silent conversion on overflow, no bare columns next to an aggregate, a limit on key sizes.
@@ -1091,6 +1240,15 @@ class DifferentialTest {
             "SELECT a + 1 FROM t UNION SELECT 9 ORDER BY a + 1",
             "SELECT t.a FROM t UNION SELECT 9 ORDER BY t.a",
             "SELECT a AS x FROM t UNION SELECT 9 ORDER BY a",
+            "SELECT RANK() OVER (ORDER BY 1) FROM t",
+            "SELECT RANK() OVER (PARTITION BY 1) FROM t",
+            "SELECT ROW_NUMBER(*) OVER () FROM t",
+            "SELECT LAG(a, 1, 'x') OVER () FROM t",
+            "SELECT SUM(a) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t",
+            "SELECT SUM(a) OVER w FROM t WINDOW w AS (ORDER BY id)",
+            "SELECT SUM(a) FILTER (WHERE a > 1) FROM t",
+            "SELECT FIRST_VALUE(a) OVER (ORDER BY id) FROM t",
+            "SELECT a, COUNT(*) OVER () FROM t GROUP BY b",
         )) {
             // Only the last statement is the difference; the ones before it prepare the data on both sides.
             val statements = sql.split("; ")

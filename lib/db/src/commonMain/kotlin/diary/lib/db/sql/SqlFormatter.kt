@@ -33,8 +33,15 @@ object SqlFormatter {
         is Subquery -> "(${select(e.select)})"
         is Exists -> "EXISTS (${select(e.select)})"
         is InSelect -> "${sub(e.operand)} ${if (e.negated) "NOT " else ""}IN (${select(e.select)})"
-        is FunctionCall -> e.name.uppercase() + "(" + (if (e.distinct) "DISTINCT " else "") + (if (e.star) "*" else e.args.joinToString(", ") { expr(it) }) + ")"
+        is FunctionCall -> e.name.uppercase() + "(" + (if (e.distinct) "DISTINCT " else "") + (if (e.star) "*" else e.args.joinToString(", ") { expr(it) }) + ")" +
+            (e.over?.let { w -> " OVER " + window(w.partitionBy.map { expr(it) }, w.orderBy.map { expr(it.expr) to it.descending }) } ?: "")
     }
+
+    /** The parentheses after OVER; [orderBy] says for each expression whether it is descending. */
+    fun window(partitionBy: List<String>, orderBy: List<Pair<String, Boolean>>): String = "(" + listOfNotNull(
+        if (partitionBy.isEmpty()) null else "PARTITION BY " + partitionBy.joinToString(", "),
+        if (orderBy.isEmpty()) null else "ORDER BY " + orderBy.joinToString(", ") { (e, descending) -> if (descending) "$e DESC" else e },
+    ).joinToString(" ") + ")"
 
     private fun sub(e: Expr): String = when (e) {
         is Literal, is Param, is ColumnRef, is FunctionCall, is Subquery, is Exists -> {

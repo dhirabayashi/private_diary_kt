@@ -139,6 +139,7 @@ class ParserTest {
         val combined = "WITH a AS (SELECT 1 UNION SELECT 2) SELECT DISTINCT x FROM a WHERE x > 0 UNION ALL SELECT 3 INTERSECT SELECT id FROM t GROUP BY id HAVING COUNT(*) > 1 " +
             "EXCEPT SELECT 4 ORDER BY 1 DESC LIMIT 5 OFFSET 6"
         val recursive = "WITH RECURSIVE a (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM a), b AS (SELECT 2) SELECT x FROM a"
-        for (q in listOf(sql, with, combined, recursive)) assertEquals(q, SqlFormatter.select(Parser.parse(q).statement as Select))
+        val windows = "SELECT LAG(a, 1) OVER (PARTITION BY b, c ORDER BY d DESC, a), COUNT(*) OVER () AS over, SUM(over) OVER (ORDER BY over), 1 + RANK() OVER (PARTITION BY a) FROM t"
+        for (q in listOf(sql, with, combined, recursive, windows)) assertEquals(q, SqlFormatter.select(Parser.parse(q).statement as Select))
     }
 }

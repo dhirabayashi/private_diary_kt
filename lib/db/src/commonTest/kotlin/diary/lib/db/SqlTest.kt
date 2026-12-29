@@ -1186,4 +1186,89 @@ class SqlTest {
             c.queryList("EXPLAIN WITH RECURSIVE r (x) AS (SELECT 1 AS x UNION SELECT a.x FROM r AS q JOIN a ON a.p = q.x LIMIT 9) SELECT x FROM r").map { plain(it[0]) },
         )
     }
+
+    @Test
+    fun windowFunctions() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, g TEXT, y INTEGER); INSERT INTO a VALUES (1, 'p', 5), (2, 'q', 5), (3, 'p', 1)")
+        // Prepared once, run again after a write; the default of LAG gets its type from the value.
+        val ps = c.prepare("SELECT x, LAG(g, 1, ?) OVER (ORDER BY x), SUM(y + ?) OVER (ORDER BY y) FROM a ORDER BY x")
+        fun run() = ps.bindAll("-", 1).query().use { q -> q.toList().map { r -> r.map { plain(it) } } }
+        assertEquals(listOf(listOf(1L, "-", 14L), listOf(2L, "p", 14L), listOf(3L, "q", 2L)), run())
+        c.execute("DELETE FROM a WHERE x = 1")
+        assertEquals(listOf(listOf(2L, "-", 8L), listOf(3L, "q", 2L)), run())
+        // The type of a value that may be NULL is that of the default.
+        assertEquals(listOf(listOf<Any?>("d"), listOf<Any?>(null)), rows("SELECT LAG(NULL, 1, 'd') OVER (ORDER BY x) || '' FROM a ORDER BY x"))
+        // LAG by a negative number is LEAD. (SQLite finds nothing more than one row ahead.)
+        c.executeScript("INSERT INTO a VALUES (4, 'q', 0), (5, 'q', 0)")
+        assertEquals(listOf(listOf(4L, null), listOf(5L, null), listOf(null, 2L), listOf(null, 3L)), rows("SELECT LAG(x, -2) OVER (ORDER BY x), LEAD(x, -2) OVER (ORDER BY x) FROM a ORDER BY x"))
+        assertEquals(0, db.openSnapshots())
+    }
+
+    @Test
+    fun windowsWordsAreNames() {
+        c.executeScript("CREATE TABLE over (over INTEGER, partition INTEGER); INSERT INTO over (over, partition) VALUES (1, 2), (3, 4)")
+        assertEquals(listOf(listOf(1L, 1L), listOf(3L, 4L)), rows("SELECT over, SUM(over) OVER (ORDER BY partition) FROM over ORDER BY over"))
+        assertEquals(listOf(listOf(2L)), rows("SELECT over FROM (SELECT COUNT(*) over FROM over) AS x"))
+    }
+
+    @Test
+    fun existsDoesNotComputeWindowFunctions() {
+        c.executeScript("CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (9223372036854775807), (1)")
+        val sum = "SUM(x) OVER () FROM a"
+        assertFailsWith<SqlExecutionException> { rows("SELECT $sum") }
+        assertEquals(true, rows("SELECT EXISTS (SELECT $sum)")[0][0])
+        assertFailsWith<SqlExecutionException> { rows("SELECT EXISTS (SELECT DISTINCT $sum LIMIT 1 OFFSET 1)") }
+    }
+
+    @Test
+    fun windowFunctionErrors() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, y TEXT)")
+        for ((sql, part) in listOf(
+            "SELECT x FROM a WHERE RANK() OVER () = 1" to "not allowed here: RANK() OVER",
+            "SELECT RANK() OVER () AS r FROM a GROUP BY r" to "not allowed in GROUP BY",
+            "SELECT SUM(COUNT(*) OVER ()) OVER () FROM a" to "not allowed here: COUNT() OVER",
+            "SELECT RANK() FROM a" to "RANK() needs OVER",
+            "SELECT LOWER(y) OVER () FROM a" to "LOWER() is not a window function",
+            "SELECT NTILE(2) OVER () FROM a" to "NTILE() is not supported",
+            "SELECT COUNT(DISTINCT x) OVER () FROM a" to "DISTINCT is not supported in window functions",
+            "SELECT RANK() OVER (ORDER BY 2) FROM a" to "ORDER BY 2 in OVER does not stand for a column",
+            "SELECT RANK() OVER (PARTITION BY 2) FROM a" to "PARTITION BY 2 in OVER does not stand for a column",
+            "SELECT LAG(x, 1, 'a') OVER () FROM a" to "the value and the default of LAG must have the same type",
+            "SELECT LAG(x, 'a') OVER () FROM a" to "argument 2 of LAG",
+            "SELECT LAG(NULL, 1, 'a') OVER () + 1 FROM a" to "operand of +",
+            "SELECT SUM(y) OVER () FROM a" to "argument of SUM",
+            "SELECT y, RANK() OVER (ORDER BY x) FROM a GROUP BY y" to "column x must be in GROUP BY",
+            "SELECT DISTINCT x FROM a ORDER BY RANK() OVER (ORDER BY y)" to "ORDER BY can only use the selected",
+            "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT RANK() OVER () FROM r) SELECT n FROM r" to "cannot have window functions",
+        )) {
+            assertTrue(part in assertFailsWith<SqlSemanticException>(sql) { rows(sql) }.message!!, sql)
+        }
+        for ((sql, part) in listOf(
+            "SELECT COUNT(*) OVER w FROM a" to "OVER needs a window in parentheses",
+            "SELECT COUNT(*) OVER (ORDER BY x ROWS 1 PRECEDING) FROM a" to "ROWS in OVER is not supported",
+            "SELECT COUNT(*) OVER (RANGE CURRENT ROW) FROM a" to "RANGE in OVER is not supported",
+            "SELECT COUNT(*) FILTER (WHERE x > 1) FROM a" to "FILTER is not supported",
+        )) {
+            assertTrue(part in assertFailsWith<SqlSyntaxException>(sql) { rows(sql) }.message!!, sql)
+        }
+    }
+
+    @Test
+    fun explainShowsWindows() {
+        c.executeScript("CREATE TABLE a (x INTEGER PRIMARY KEY, g TEXT); CREATE INDEX a_g ON a (g)")
+        assertEquals(
+            listOf(
+                "PROJECT g, RANK() OVER (ORDER BY COUNT(*) DESC), SUM(COUNT(*)) OVER (ORDER BY COUNT(*) DESC), LAG(g, 1) OVER (PARTITION BY g)",
+                "  LIMIT 1", "    SORT g", "      WINDOW (PARTITION BY g) LAG(g, 1)", "        WINDOW (ORDER BY COUNT(*) DESC) RANK(), SUM(COUNT(*))",
+                "          GROUP BY g AGGREGATE COUNT(*)", "            SCAN a",
+            ),
+            c.queryList("EXPLAIN SELECT g, RANK() OVER (ORDER BY COUNT(*) DESC), SUM(COUNT(*)) OVER (ORDER BY COUNT(*) DESC), LAG(g, 1) OVER (PARTITION BY g) FROM a GROUP BY g ORDER BY g LIMIT 1").map { plain(it[0]) },
+        )
+        // The rows keep the order of the index, so no sort is left; EXISTS leaves the function out.
+        assertEquals(
+            listOf("PROJECT ROW_NUMBER() OVER (ORDER BY x)", "  WINDOW (ORDER BY x) ROW_NUMBER()", "    FILTER (g > 'm') AND EXISTS (SUBQUERY 1)", "      SEARCH a USING INDEX a_g (g > 'm')",
+                "SUBQUERY 1 (ONCE)", "  PROJECT TRUE", "    SCAN a"),
+            c.queryList("EXPLAIN SELECT ROW_NUMBER() OVER (ORDER BY x) FROM a WHERE g > 'm' AND EXISTS (SELECT RANK() OVER () FROM a) ORDER BY g").map { plain(it[0]) },
+        )
+    }
 }

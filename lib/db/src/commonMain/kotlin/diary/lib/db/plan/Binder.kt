@@ -82,7 +82,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         fun columns(t: BoundTable) = t.source.columns.mapIndexed { i, c -> BColumn(t.offset + i, c.type, c.name, if (tables.size > 1) t.label else null) }
     }
 
-    private class Flags(val params: Boolean = true, val aggregate: Boolean = false, val columns: Boolean = true, val subqueries: Boolean = true)
+    private class Flags(val params: Boolean = true, val aggregate: Boolean = false, val columns: Boolean = true, val subqueries: Boolean = true, val window: Boolean = false)
 
     private fun fail(msg: String): Nothing = throw SqlSemanticException(msg)
 
@@ -243,6 +243,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val next = term(last, PreviousRow(self.name, columns().mapIndexed { i, c -> SourceColumn(names?.get(i) ?: c.name, c.type) })).query
             // What these give would depend on how many rows are handed on at once.
             if (next.group != null) fail("the SELECT in which ${self.name} reads itself cannot have aggregates or GROUP BY")
+            if (next.windows.isNotEmpty()) fail("the SELECT in which ${self.name} reads itself cannot have window functions")
             if (next.distinct) fail("the SELECT in which ${self.name} reads itself cannot have DISTINCT; use UNION")
             Recursive(start, last.op, next, columns())
         }
@@ -270,18 +271,19 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     ): BoundSelect {
         val tables = tables(s, parent, captures, self, previous)
         val noTables = tables.isEmpty() && parent == null
-        val outputs = outputs(s.items, if (noTables) null else Scope(tables, parent, captures), Flags(aggregate = true), expected)
+        val outputs = outputs(s.items, if (noTables) null else Scope(tables, parent, captures), Flags(aggregate = true, window = true), expected)
         val scope = if (noTables) null else Scope(tables, parent, captures, aliases(s))
         val filter = s.where?.let { condition(it, scope, "WHERE") }
         val order = s.orderBy.map { item ->
             val e = item.expr
-            SortKey(byAlias(e, s.items, outputs, scope) ?: byPosition(e, outputs, "ORDER BY") ?: bind(e, scope, null, Flags(aggregate = true)), item.descending)
+            SortKey(byAlias(e, s.items, outputs, scope) ?: byPosition(e, outputs, "ORDER BY") ?: bind(e, scope, null, Flags(aggregate = true, window = true)), item.descending)
         }
         val keys = s.groupBy.map { e ->
             // Unlike in ORDER BY, a column of the table comes before an alias of the same name (as in SQLite).
             val isColumn = e is ColumnRef && scope?.hasColumn(e.column) == true
             val b = (if (isColumn) null else byAlias(e, s.items, outputs, scope)) ?: byPosition(e, outputs, "GROUP BY") ?: bind(e, scope, null, Flags())
             if (containsAggregate(b)) fail("aggregates are not allowed in GROUP BY")
+            if (containsWindow(b)) fail("window functions are not allowed in GROUP BY")
             b
         }
         val having = s.having?.let { condition(it, scope, "HAVING", Flags(aggregate = true)) }
@@ -290,14 +292,14 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         val aggregated = keys.isNotEmpty() || (outputs.map { it.expr } + listOfNotNull(having)).any { containsAggregate(it) }
         if (!aggregated && order.any { containsAggregate(it.expr) }) fail("an aggregate in ORDER BY needs GROUP BY or a selected aggregate")
         if (having != null && !aggregated) fail("HAVING needs GROUP BY or an aggregate")
-        val query = if (!aggregated) BoundSelect(tables, filter, outputs, order, limit, offset, null, s.distinct) else {
+        val query = withWindows(if (!aggregated) BoundSelect(tables, filter, outputs, order, limit, offset, null, s.distinct) else {
             val aggregates = ArrayList<BAggregate>()
             fun ofGroup(b: BExpr) = groupValue(b, keys, aggregates)
             val out = outputs.map { OutputColumn(it.name, ofGroup(it.expr)) }
             val sort = order.map { SortKey(ofGroup(it.expr), it.descending) }
             val cond = having?.let { ofGroup(it) }
             BoundSelect(tables, filter, out, sort, limit, offset, Grouping(keys, aggregates, cond), s.distinct)
-        }
+        })
         if (s.distinct) for (k in query.orderBy) {
             if (query.outputs.none { same(it.expr, k.expr) }) fail("with SELECT DISTINCT, ORDER BY can only use the selected expressions")
         }
@@ -314,8 +316,27 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
     }
 
     /** [q] for EXISTS, without what cannot change whether there is a row but would have to be computed for all of them. */
-    private fun anyRow(q: BoundSelect) =
-        BoundSelect(q.tables, q.filter, q.outputs, emptyList(), q.limit, q.offset, q.group, q.distinct && q.offset != null)
+    private fun anyRow(q: BoundSelect): BoundSelect {
+        val distinct = q.distinct && q.offset != null
+        // Without the window functions nothing may read their values.
+        val outputs = if (distinct || q.windows.isEmpty()) q.outputs else q.outputs.map { OutputColumn(it.name, BConst(SqlValue.TRUE)) }
+        return BoundSelect(q.tables, q.filter, outputs, emptyList(), q.limit, q.offset, q.group, distinct, if (distinct) q.windows else emptyList())
+    }
+
+    /** [q] with its window functions in [BoundSelect.windows], and slots in their places. */
+    private fun withWindows(q: BoundSelect): BoundSelect {
+        val windows = ArrayList<BWindow>()
+        val width = q.group?.let { it.keys.size + it.aggregates.size } ?: q.tables.lastOrNull()?.end ?: 0
+        fun value(b: BExpr): BExpr {
+            if (b !is BWindow) return mapChildren(b, ::value)
+            var at = windows.indexOfFirst { same(it, b) }
+            if (at < 0) { at = windows.size; windows += b }
+            return BSlot(width + at, b.type, b)
+        }
+        val outputs = q.outputs.map { OutputColumn(it.name, value(it.expr)) }
+        val order = q.orderBy.map { SortKey(value(it.expr), it.descending) }
+        return if (windows.isEmpty()) q else BoundSelect(q.tables, q.filter, outputs, order, q.limit, q.offset, q.group, q.distinct, windows)
+    }
 
     /** The output that [e] names by its alias, or null. */
     private fun byAlias(e: Expr, items: List<SelectItem>, outputs: List<OutputColumn>, scope: Scope?): BExpr? {
@@ -476,6 +497,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
 
     private fun containsAggregate(b: BExpr): Boolean = b is BAggregate || children(b).any { containsAggregate(it) }
 
+    private fun containsWindow(b: BExpr): Boolean = b is BWindow || children(b).any { containsWindow(it) }
+
     // --- expressions ---
 
     private fun isUntyped(e: Expr): Boolean = e is Param && paramTypes[e.index] == null
@@ -610,6 +633,37 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             }
         }
         if (e.star && name != "count") fail("${name.uppercase()}(*) is not a function")
+        val window = WindowFn.entries.firstOrNull { it.name.lowercase() == name }
+        if (e.over != null && window != null) {
+            if (!f.window) fail("window functions are not allowed here: ${name.uppercase()}() OVER")
+            if (e.distinct) fail("DISTINCT is not supported in window functions")
+            // They run on the rows (or the groups) of the query, so aggregates are fine, but not another window function.
+            val inner = Flags(f.params, f.aggregate, f.columns, f.subqueries)
+            val args = if (e.star) emptyList() else when (window) {
+                WindowFn.ROW_NUMBER, WindowFn.RANK, WindowFn.DENSE_RANK -> { arity(0..0); emptyList() }
+                WindowFn.LAG, WindowFn.LEAD -> {
+                    if (e.args.size !in 1..3) fail("wrong number of arguments to function ${window.name}(): expected 1 to 3, got ${e.args.size}")
+                    val (value, default) = if (e.args.size < 3) bind(e.args[0], scope, expected, inner) to null
+                    else sameType(listOf(e.args[0], e.args[2]), scope, expected, inner, "the value and the default of ${window.name}").let { it[0] to it[1] }
+                    listOfNotNull(value, e.args.getOrNull(1)?.let { typed(it, scope, SqlType.INTEGER, inner, "argument 2 of ${window.name}") }, default)
+                }
+                WindowFn.SUM -> { arity(1..1); listOf(typed(e.args[0], scope, SqlType.INTEGER, inner, "argument of SUM")) }
+                WindowFn.COUNT -> { arity(1..1); listOf(bind(e.args[0], scope, null, inner)) }
+                WindowFn.MIN, WindowFn.MAX -> { arity(1..1); listOf(bind(e.args[0], scope, expected, inner)) }
+            }
+            fun key(k: Expr, what: String): BExpr {
+                // SQLite takes it as a constant, which does nothing; it looks like the number of a column.
+                if (k is Literal && k.value is SqlValue.Int) fail("$what ${k.value} in OVER does not stand for a column; write the expression")
+                return bind(k, scope, null, inner)
+            }
+            val type = when (window) {
+                WindowFn.LAG, WindowFn.LEAD -> args[0].type ?: args.getOrNull(2)?.type
+                WindowFn.MIN, WindowFn.MAX -> args[0].type
+                else -> SqlType.INTEGER
+            }
+            return BWindow(window, args, e.over.partitionBy.map { key(it, "PARTITION BY") }, e.over.orderBy.map { SortKey(key(it.expr, "ORDER BY"), it.descending) }, type)
+        }
+        if (window != null && window.aggregate == null) fail("${name.uppercase()}() needs OVER (…)")
         val aggregate = AggregateFn.entries.firstOrNull { it.name.lowercase() == name }
         if (e.distinct && aggregate == null) fail("DISTINCT is only for aggregates, not ${name.uppercase()}()")
         if (aggregate != null) {
@@ -628,6 +682,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             val type = if (aggregate == AggregateFn.COUNT || aggregate == AggregateFn.SUM) SqlType.INTEGER else arg.type
             return BAggregate(aggregate, arg, e.distinct, type)
         }
+        if (name in UNSUPPORTED_WINDOW_FUNCTIONS) fail("${name.uppercase()}() is not supported")
+        if (e.over != null && name !in setOf("avg", "total", "group_concat")) fail("${name.uppercase()}() is not a window function")
         return when (name) {
             "coalesce" -> {
                 arity(2..Int.MAX_VALUE)
@@ -670,6 +726,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
         /** In a result, and in all tables of a FROM together. SQLite has the same limit for a result. */
         const val MAX_COLUMNS = 2000
 
+        private val UNSUPPORTED_WINDOW_FUNCTIONS = setOf("first_value", "last_value", "nth_value", "ntile", "percent_rank", "cume_dist")
+
         /** See [depth]. */
         const val MAX_DEPTH = 100
 
@@ -682,6 +740,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             is BConst, is BColumn, is BParam, is BSlot, is BCapture -> emptyList()
             is BSubquery -> listOfNotNull(b.operand) + b.captures
             is BAggregate -> listOfNotNull(b.arg)
+            is BWindow -> b.args + b.partitionBy + b.orderBy.map { it.expr }
             is BIn -> listOf(b.operand) + b.items
             is BNot -> listOf(b.operand)
             is BNeg -> listOf(b.operand)
@@ -702,6 +761,7 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
             is BConst, is BColumn, is BParam, is BSlot, is BCapture -> b
             is BSubquery -> BSubquery(b.kind, b.operand?.let(f), b.negated, b.query, b.captures.map(f), b.type)
             is BAggregate -> BAggregate(b.fn, b.arg?.let(f), b.distinct, b.type)
+            is BWindow -> BWindow(b.fn, b.args.map(f), b.partitionBy.map(f), b.orderBy.map { SortKey(f(it.expr), it.descending) }, b.type)
             is BNot -> BNot(f(b.operand))
             is BNeg -> BNeg(f(b.operand))
             is BAnd -> BAnd(f(b.left), f(b.right))
@@ -728,6 +788,8 @@ class Binder(private val catalog: Catalog, parameterCount: Int, private val para
                 // Only one that was written once (and is named by an alias or a number).
                 is BSubquery -> b is BSubquery && a.query === b.query
                 is BAggregate -> b is BAggregate && a.fn == b.fn && a.distinct == b.distinct
+                is BWindow -> b is BWindow && a.fn == b.fn && a.args.size == b.args.size &&
+                    a.orderBy.map { it.descending } == b.orderBy.map { it.descending }
                 is BNot -> b is BNot
                 is BNeg -> b is BNeg
                 is BAnd -> b is BAnd

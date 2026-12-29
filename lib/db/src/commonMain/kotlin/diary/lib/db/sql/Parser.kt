@@ -272,6 +272,21 @@ class Parser private constructor(private val sql: String) {
         else -> null
     }
 
+    private fun orderBy(): List<OrderItem> {
+        if (!accept("order")) return emptyList()
+        expect("by")
+        return commaList {
+            val e = expr()
+            val desc = when {
+                accept("desc") -> true
+                accept("asc") -> false
+                else -> false
+            }
+            if (isWord("nulls")) fail("NULLS FIRST/LAST is not supported")
+            OrderItem(e, desc)
+        }
+    }
+
     private fun select(with: List<Cte> = with()): Select {
         val first = core()
         val terms = generateSequence {
@@ -281,19 +296,7 @@ class Parser private constructor(private val sql: String) {
                 SetTerm(op, core())
             }
         }.toList()
-        val order = if (accept("order")) {
-            expect("by")
-            commaList {
-                val e = expr()
-                val desc = when {
-                    accept("desc") -> true
-                    accept("asc") -> false
-                    else -> false
-                }
-                if (isWord("nulls")) fail("NULLS FIRST/LAST is not supported")
-                OrderItem(e, desc)
-            }
-        } else emptyList()
+        val order = orderBy()
         var limit: Expr? = null
         var offset: Expr? = null
         if (accept("limit")) {
@@ -812,11 +815,28 @@ class Parser private constructor(private val sql: String) {
         if (distinct && isSymbol("*")) fail("DISTINCT needs an expression, not *")
         if (accept("*")) {
             expect(")")
-            return FunctionCall(name, emptyList(), star = true, pos = t.pos)
+            return FunctionCall(name, emptyList(), star = true, pos = t.pos, over = over())
         }
         val args = if (isSymbol(")")) emptyList() else commaList { expr() }
         expect(")")
-        if (isWord("over") || isWord("filter")) fail("window functions are not supported")
-        return FunctionCall(name, args, pos = t.pos, distinct = distinct)
+        return FunctionCall(name, args, pos = t.pos, distinct = distinct, over = over())
+    }
+
+    /** What makes the call before it a window function, if it is there. OVER is not [RESERVED]: without a window it is an alias. */
+    private fun over(): Window? {
+        val next = tokens.getOrNull(p + 1) ?: return null
+        if (isWord("filter") && isSymbol("(", next)) fail("FILTER is not supported")
+        if (!isWord("over")) return null
+        if (!isSymbol("(", next)) {
+            val goesOn = next.kind == TokenKind.WORD && next.text.lowercase().let { it in RESERVED || it in SET_WORDS }
+            if (!goesOn && (next.kind == TokenKind.WORD || next.kind == TokenKind.QUOTED)) fail("OVER needs a window in parentheses; WINDOW with a name is not supported", next)
+            return null
+        }
+        p += 2
+        val partition = if (accept("partition")) { expect("by"); commaList { expr() } } else emptyList()
+        val order = orderBy()
+        if (isWord("rows") || isWord("range") || isWord("groups")) fail("${peek.text.uppercase()} in OVER is not supported")
+        expect(")")
+        return Window(partition, order)
     }
 }

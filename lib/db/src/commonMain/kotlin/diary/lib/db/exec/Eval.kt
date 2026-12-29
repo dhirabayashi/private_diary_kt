@@ -26,6 +26,7 @@ import diary.lib.db.plan.BOr
 import diary.lib.db.plan.BParam
 import diary.lib.db.plan.BSlot
 import diary.lib.db.plan.BSubquery
+import diary.lib.db.plan.BWindow
 import diary.lib.db.plan.BoundSelect
 import diary.lib.db.plan.CompareOp
 import diary.lib.db.plan.Fn
@@ -118,6 +119,7 @@ class Eval(
         is BCapture -> captures[e.index]
         is BSubquery -> subquery(e, row)
         is BAggregate -> throw IllegalStateException("an aggregate outside a group")
+        is BWindow -> throw IllegalStateException("a window function outside its place")
         is BNot -> when (val v = eval(e.operand, row)) {
             SqlValue.Null -> SqlValue.Null
             else -> SqlValue.of(!(v as SqlValue.Bool).value)
