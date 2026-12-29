@@ -1,5 +1,6 @@
 package diary.server
 
+import diary.lib.security.PasswordHash
 import diary.framework.web.IpRange
 import diary.lib.db.Database
 import diary.lib.fuzz.Fuzz
@@ -180,7 +181,7 @@ class AppFuzzTest {
     @Test
     fun proxyModeWithLogin() {
         val sessions = SessionStore(clock = clock)
-        val auth = AuthService(openDataStore(Database.inMemory(), clock), clock, iterations = 1000).also { it.setPassword("correct horse battery".toCharArray()) }
+        val auth = AuthService(openDataStore(Database.inMemory(), clock), clock, cost = PasswordHash.Cost(32, 1, 1)).also { it.setPassword("correct horse battery".toCharArray()) }
         val app = App(Security(auth, sessions, listOf("diary.example"), https = true, trustedProxies = listOf(IpRange.parse("10.0.0.1")!!)))
         Fuzz.run(Fuzz.Target("app-proxy", seeds, tokens, maxLength = 32 * 1024, timeoutMillis = 10_000, rejects = { false }) { input ->
             // A fresh session for each input: one that logged out or was evicted does not stop the next.

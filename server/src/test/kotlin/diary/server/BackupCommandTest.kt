@@ -263,4 +263,87 @@ class BackupCommandTest {
         }
         assertTrue(backups.listDirectoryEntries().isEmpty())
     }
+
+    // --- with a passphrase ---
+
+    private val words = "とても長い合言葉です よ"
+
+    private fun lines(s: String) = "$s\n".encodeToByteArray().inputStream()
+    private fun encrypted(p: Place, passphrase: String = words) =
+        run { o, e -> BackupCommand(o, e, lines(passphrase), logN = 1).run(listOf("--encrypt", backups.toString()) + p.args, emptyMap()) }
+    private fun restore(p: Place, file: Path, passphrase: String) = run { o, e -> RestoreCommand(o, e, lines(passphrase)).run(listOf(file.toString()) + p.args, emptyMap()) }
+
+    @Test
+    fun anEncryptedBackupComesBackWithItsPassphraseOnly() {
+        val (from, names) = diary("from")
+        val b = encrypted(from)
+        assertEquals(0, b.code, b.err)
+        assertTrue("合言葉を忘れると" in b.out && "そのまま読める" !in b.out, b.out)
+        val file = made()
+        assertTrue(Regex("diary_backup_\\d{8}_\\d{6}\\.zip\\.age").matches(file.name), file.name)
+        assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file)))
+        // Neither a ZIP nor the stored image can be seen in it.
+        val bytes = file.readBytes()
+        assertFalse(String(bytes, Charsets.ISO_8859_1).let { "PK\u0003\u0004" in it || "diary.db" in it || names[0] in it })
+
+        val to = Place("to")
+        for (wrong in listOf("違う合言葉です違う", "")) {
+            val r = restore(to, file, wrong)
+            assertEquals(1, r.code)
+            assertTrue("合言葉が違う" in r.err, r.err)
+            assertTrue(to.dir.listDirectoryEntries().isEmpty())
+        }
+        val r = restore(to, file, words)
+        assertEquals(0, r.code, r.err)
+        assertEquals(from.rows(), to.rows())
+        for (n in names) assertContentEquals(from.images.resolve(n).readBytes(), to.images.resolve(n).readBytes())
+    }
+
+    @Test
+    fun theTerminalAsksTwiceForANewPassphrase() {
+        val (from, _) = diary("from")
+        fun answers(vararg a: String): Pair<MutableList<String>, (String) -> CharArray?> {
+            val asked = ArrayList<String>()
+            return asked to { p -> a.getOrNull(asked.size)?.toCharArray().also { asked += p } }
+        }
+        val none = java.io.InputStream.nullInputStream()
+        val (_, differ) = answers(words, "$words ")
+        val r = run { o, e -> BackupCommand(o, e, none, differ, logN = 1).run(listOf(backups.toString(), "--encrypt") + from.args, emptyMap()) }
+        assertEquals(1, r.code)
+        assertTrue("一致しません" in r.err, r.err)
+        for (weak in listOf("short", "")) {
+            val w = encrypted(from, weak)
+            assertEquals(1, w.code)
+            assertTrue("合言葉は12文字以上" in w.err, w.err)
+        }
+        assertTrue(backups.listDirectoryEntries().isEmpty())
+        val (asked, same) = answers(words, words)
+        assertEquals(0, run { o, e -> BackupCommand(o, e, none, same, logN = 1).run(listOf(backups.toString(), "--encrypt") + from.args, emptyMap()) }.code)
+        assertEquals(2, asked.size)
+        val (once, one) = answers(words)
+        assertEquals(0, run { o, e -> RestoreCommand(o, e, none, one).run(listOf(made().toString()) + Place("to").args, emptyMap()) }.code)
+        assertEquals(1, once.size)
+    }
+
+    @Test
+    fun damageInAnEncryptedBackupIsRefusedAndLeavesNothing() {
+        val (from, _) = diary("from")
+        backups.resolve(".diary_backup_20240101_000000.zip.age.tmp").writeBytes(byteArrayOf(1))
+        assertEquals(0, encrypted(from).code)
+        val good = made().readBytes() // and so the unfinished one is gone
+        val bad = root.resolve("bad.age")
+        val to = Place("to")
+        for (at in 200 until good.size step good.size / 20) {
+            bad.writeBytes(good.copyOf().also { it[at] = (it[at] + 1).toByte() })
+            val r = restore(to, bad, words)
+            assertEquals(1, r.code, "byte $at")
+            assertTrue("壊れている" in r.err, r.err)
+            assertTrue(to.dir.listDirectoryEntries().isEmpty(), "byte $at: ${to.dir.listDirectoryEntries()}")
+        }
+        bad.writeBytes(good.copyOf(good.size - 1))
+        assertTrue("壊れている" in restore(to, bad, words).err)
+        bad.writeBytes("age-encryption.org/v1\n-> X25519 abc\n\n--- ${"A".repeat(43)}\n".encodeToByteArray() + ByteArray(40))
+        assertTrue("開けない暗号化" in restore(to, bad, words).err)
+        assertTrue(to.dir.listDirectoryEntries().isEmpty())
+    }
 }

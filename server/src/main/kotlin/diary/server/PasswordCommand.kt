@@ -20,14 +20,15 @@ import kotlin.time.Clock
  * session made with the old password.
  */
 class PasswordCommand(
-    private val input: InputStream,
+    input: InputStream,
     private val out: OutputStream,
     private val err: OutputStream,
     /** Reads a password without echo, or null when there is no terminal. */
-    private val prompt: ((String) -> CharArray?)?,
+    prompt: ((String) -> CharArray?)?,
 ) {
     private fun say(s: String) { out.write((s + "\n").encodeToByteArray()); out.flush() }
     private fun error(s: String) { err.write(("エラー: $s\n").encodeToByteArray()); err.flush() }
+    private val secrets = SecretInput(input, prompt, ::error)
 
     fun run(args: List<String>, env: Map<String, String>, clock: Clock = Clock.System): Int {
         val reader = ConfigReader(ConfigSource(env, args))
@@ -38,7 +39,7 @@ class PasswordCommand(
             error(e.message ?: "invalid arguments")
             return 2
         }
-        val password = read() ?: return 1
+        val password = secrets.new("新しいパスワード: ") ?: return 1
         try {
             PasswordPolicy.problem(password)?.let { error(it); return 1 }
             DataDir.prepare(dbPath)
@@ -58,35 +59,6 @@ class PasswordCommand(
             return 0
         } finally {
             password.fill('\u0000')
-        }
-    }
-
-    private fun read(): CharArray? {
-        if (prompt != null) {
-            val first = prompt.invoke("新しいパスワード: ") ?: return null
-            val second = prompt.invoke("もう一度入力してください: ") ?: return null
-            val same = first.contentEquals(second)
-            second.fill('\u0000')
-            if (!same) {
-                first.fill('\u0000')
-                error("入力が一致しません")
-                return null
-            }
-            return first
-        }
-        val bytes = ArrayList<Byte>()
-        while (true) {
-            val b = input.read()
-            if (b < 0 || b == '\n'.code) break
-            if (bytes.size > 16 * 1024) { error("入力が長すぎます"); return null }
-            bytes += b.toByte()
-        }
-        if (bytes.lastOrNull() == '\r'.code.toByte()) bytes.removeAt(bytes.lastIndex)
-        return try {
-            bytes.toByteArray().decodeToString(throwOnInvalidSequence = true).toCharArray()
-        } catch (_: CharacterCodingException) {
-            error("入力が UTF-8 ではありません")
-            null
         }
     }
 }

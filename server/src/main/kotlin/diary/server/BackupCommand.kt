@@ -19,16 +19,23 @@ import diary.lib.json.JsonParser
 import diary.lib.json.JsonString
 import diary.lib.json.JsonSyntaxException
 import diary.lib.json.JsonWriter
+import diary.lib.security.Age
+import diary.lib.security.AgeException
+import diary.lib.security.AgeReader
+import diary.lib.security.AgeWriter
 import diary.lib.time.DateTime
 import diary.lib.zip.Crc32
 import diary.lib.zip.FileAccess
+import diary.lib.zip.RandomAccess
 import diary.lib.zip.ZipEntry
 import diary.lib.zip.ZipException
 import diary.lib.zip.ZipLimits
 import diary.lib.zip.ZipReader
 import diary.lib.zip.ZipWriter
+import diary.server.auth.PasswordPolicy
 import diary.server.images.ImageStore
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -42,11 +49,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 
 /*
- * `diary backup <folder>` and `diary restore <file>` (PLAN.md 2.4): the whole diary in one ZIP file.
+ * `diary backup [--encrypt] <folder>` and `diary restore <file>` (PLAN.md 2.4): the whole diary in one ZIP file.
  *
  *   manifest.json     what this is, when it was made, how many entries and images it has
  *   diary.db          the DB as one file (nothing is left in a WAL)
  *   images/<name>     the image files under their stored names
+ *
+ * With `--encrypt` the ZIP is inside a file of the age format, which opens with a passphrase ([Age]).
  *
  * Unlike the export, it keeps everything (times, versions, IDs, the login), and restores it exactly.
  * Both commands open the DB themselves, so the server must be stopped, as for `diary passwd`.
@@ -59,6 +68,7 @@ private val READABLE_VERSIONS = 1L..FORMAT_VERSION
 private const val MANIFEST = "manifest.json"
 private const val DB = "diary.db"
 private const val IMAGES = "images/"
+private const val ENCRYPT = "--encrypt"
 
 /** The start of the name of the folder a restore works in, beside the DB. */
 private const val WORK = ".diary-restore-"
@@ -67,7 +77,21 @@ private const val WORK = ".diary-restore-"
 private class BackupException(message: String) : Exception(message)
 
 /** What the two commands share: their arguments, messages, and how failures end. */
-abstract class BackupCommands internal constructor(private val out: OutputStream, private val err: OutputStream) {
+abstract class BackupCommands internal constructor(private val out: OutputStream, private val err: OutputStream, input: InputStream, prompt: ((String) -> CharArray?)?) {
+    private val secrets = SecretInput(input, prompt, ::error)
+
+    /** Runs [block] with a passphrase as bytes and wipes them; [ask] says how to get it. */
+    protected fun <T> withPassphrase(ask: (SecretInput) -> CharArray?, check: (CharArray) -> String?, block: (ByteArray) -> T): T {
+        val chars = ask(secrets) ?: throw BackupException("合言葉を読み取れませんでした")
+        val bytes = try {
+            check(chars)?.let { throw BackupException(it) }
+            String(chars).encodeToByteArray()
+        } finally {
+            chars.fill('\u0000')
+        }
+        try { return block(bytes) } finally { bytes.fill(0) }
+    }
+
     protected fun say(s: String) { out.write((s + "\n").encodeToByteArray()); out.flush() }
     protected fun warn(s: String) { err.write(("注意: $s\n").encodeToByteArray()); err.flush() }
     private fun error(s: String) { err.write(("エラー: $s\n").encodeToByteArray()); err.flush() }
@@ -150,23 +174,47 @@ private fun imageNames(db: Database): List<String> = db.withConnection { c ->
 private fun count(db: Database): Long = db.withConnection { c -> (c.queryList("SELECT COUNT(*) FROM entries")[0][0] as SqlValue.Int).value }
 
 /** A backup may be larger than an upload is allowed to be. */
-private fun reader(file: FileAccess) = ZipReader(file, ZipLimits(maxEntries = 10_000_000, maxTotalUncompressed = Long.MAX_VALUE))
+private fun reader(file: RandomAccess) = ZipReader(file, ZipLimits(maxEntries = 10_000_000, maxTotalUncompressed = Long.MAX_VALUE))
 
-/** `diary backup <folder>`: writes `diary_backup_<date>_<time>.zip` there, and reads it back to check it. */
-class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, err) {
+/** An encrypted backup as the ZIP file in it. */
+private class DecryptedAccess(file: FileAccess, passphrase: ByteArray) : RandomAccess {
+    private val age = AgeReader(file.size, passphrase) { at, b -> file.readFully(at, b) }
+    override val size: Long get() = age.size
+    override fun readFully(position: Long, buf: ByteArray, off: Int, len: Int) {
+        if (position < 0 || position > size - len) throw ZipException("read past the end of the archive")
+        try {
+            age.read(position, buf, off, len)
+        } catch (e: AgeException) {
+            throw ZipException(e.message!!)
+        }
+    }
+}
+
+/**
+ * `diary backup <folder>`: writes `diary_backup_<date>_<time>.zip` there, and reads it back to check it.
+ * With `--encrypt` it is `….zip.age` and needs a passphrase. The contents are encrypted on the way to
+ * the file, and decrypted in memory for the check: nothing readable is ever on the disk.
+ */
+class BackupCommand(
+    out: OutputStream, err: OutputStream, input: InputStream = InputStream.nullInputStream(), prompt: ((String) -> CharArray?)? = null,
+    /** The cost of the passphrase's key (lower only in tests). */
+    private val logN: Int = Age.LOG_N,
+) : BackupCommands(out, err, input, prompt) {
     fun run(args: List<String>, env: Map<String, String>, clock: Clock = Clock.System): Int =
-        start(args, env, "diary backup <保存先のフォルダ>") { target, dbPath, images ->
+        start(args - ENCRYPT, env, "diary backup [$ENCRYPT] <保存先のフォルダ>") { target, dbPath, images ->
             val folder = Path.of(target).toAbsolutePath().normalize()
             if (!Files.isDirectory(folder)) throw BackupException("保存先のフォルダがありません: $folder")
             // Opening a DB that does not exist would make an empty one.
             if (!Files.exists(dbPath)) throw BackupException("日記がまだありません: $dbPath")
-            Database.open(dbPath).use { db -> write(db, images, folder, clock) }
+            fun write(passphrase: ByteArray?) = Database.open(dbPath).use { db -> write(db, images, folder, clock, passphrase) }
+            if (ENCRYPT !in args) write(null)
+            else withPassphrase({ it.new("バックアップの合言葉: ") }, { PasswordPolicy.problem(it, "合言葉") }, ::write)
         }
 
-    private fun write(db: Database, images: ImageStore, folder: Path, clock: Clock) {
+    private fun write(db: Database, images: ImageStore, folder: Path, clock: Clock, passphrase: ByteArray?) {
         val now = DateTime.ofInstant(clock.now(), DateTime.JST)
         fun two(n: Int) = n.toString().padStart(2, '0')
-        val file = folder.resolve("diary_backup_${now.date.toCompactString()}_${two(now.hour)}${two(now.minute)}${two(now.second)}.zip")
+        val file = folder.resolve("diary_backup_${now.date.toCompactString()}_${two(now.hour)}${two(now.minute)}${two(now.second)}.zip${if (passphrase == null) "" else ".age"}")
         if (Files.exists(file)) throw BackupException("同じ名前のファイルがすでにあります: $file")
 
         val bytes = db.snapshotBytes()
@@ -184,7 +232,8 @@ class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, 
         val written = HashMap<String, Long>() // name → CRC
         cleaning({ Files.deleteIfExists(tmp) }) {
             FileChannel.open(tmp, setOf(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE), *OwnerOnly.fileIn(folder)).use { ch ->
-                val zip = ZipWriter({ b, o, l -> ch.writeAll(b, o, l) },
+                val age = passphrase?.let { AgeWriter(it, { b, o, l -> ch.writeAll(b, o, l) }, logN) }
+                val zip = ZipWriter({ b, o, l -> if (age != null) age.write(b, o, l) else ch.writeAll(b, o, l) },
                     ZipWriter.dosTime(now.date.year, now.date.month, now.date.day, now.hour, now.minute, now.second))
                 fun add(name: String, data: ByteArray, compress: Boolean) {
                     val crc = Crc32.of(data)
@@ -195,9 +244,10 @@ class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, 
                 add(DB, bytes, compress = true)
                 for (n in present) add(IMAGES + n, Files.readAllBytes(images.pathOf(n)!!), compress = false) // one image at a time
                 zip.finish()
+                age?.finish()
                 Durability.syncFile(ch)
             }
-            check(tmp, written)
+            check(tmp, written, passphrase)
             Files.move(tmp, file)
             try {
                 Durability.syncDirectory(folder)
@@ -208,17 +258,20 @@ class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, 
         say("バックアップを作りました: $file")
         say("日記 $entries 件、画像 ${present.size} 枚。読み直して、壊れていないことを確かめました")
         if (missing.isNotEmpty()) warn("画像 ${missing.size} 枚は、ファイルがないので入っていません: ${missing.joinToString("、")}")
-        say("日記の本文がそのまま読めるファイルです。人に見られない場所に置いてください")
+        if (passphrase == null) say("日記の本文がそのまま読めるファイルです。人に見られない場所に置いてください")
+        else say("合言葉で暗号化しました。合言葉を忘れると、だれにも（diary にも）戻せません")
     }
 
     /** Reads the finished file back: every entry is there, with the bytes that were meant. */
-    private fun check(file: Path, written: Map<String, Long>) {
+    private fun check(file: Path, written: Map<String, Long>, passphrase: ByteArray?) {
         try {
             FileAccess(file).use { f ->
-                val zip = reader(f)
+                val zip = reader(if (passphrase == null) f else DecryptedAccess(f, passphrase))
                 if (zip.entries.associate { it.name to it.crc } != written) throw ZipException("the contents differ")
                 for (e in zip.entries) zip.read(e, { _, _, _ -> })
             }
+        } catch (e: AgeException) {
+            throw BackupException("書いたバックアップを読み直すと壊れていました。保存先のディスクを確かめてください（${e.message}）")
         } catch (e: ZipException) {
             throw BackupException("書いたバックアップを読み直すと壊れていました。保存先のディスクを確かめてください（${e.message}）")
         }
@@ -226,7 +279,7 @@ class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, 
 
     private companion object {
         /** What a killed backup leaves in the folder. */
-        val UNFINISHED = Regex("\\.diary_backup_\\d{8}_\\d{6}\\.zip\\.tmp")
+        val UNFINISHED = Regex("\\.diary_backup_\\d{8}_\\d{6}\\.zip(\\.age)?\\.tmp")
     }
 }
 
@@ -234,7 +287,9 @@ class BackupCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, 
  * `diary restore <file>`: puts a backup back where there is no diary yet. Everything is checked before
  * anything is put in place; the DB comes last, so an interrupted restore can simply be run again.
  */
-class RestoreCommand(out: OutputStream, err: OutputStream) : BackupCommands(out, err) {
+class RestoreCommand(
+    out: OutputStream, err: OutputStream, input: InputStream = InputStream.nullInputStream(), prompt: ((String) -> CharArray?)? = null,
+) : BackupCommands(out, err, input, prompt) {
     fun run(args: List<String>, env: Map<String, String>, clock: Clock = Clock.System): Int =
         start(args, env, "diary restore <バックアップのファイル>") { target, dbPath, images ->
             val file = Path.of(target).toAbsolutePath().normalize()
@@ -251,7 +306,17 @@ class RestoreCommand(out: OutputStream, err: OutputStream) : BackupCommands(out,
             DataDir.prepare(dbPath.toString())
             if (!Files.isDirectory(dbPath.parent)) throw BackupException("DB を置くフォルダがありません: ${dbPath.parent}")
             try {
-                FileAccess(file).use { f -> restore(reader(f), dbPath, images, clock) }
+                FileAccess(file).use { f ->
+                    val start = ByteArray(minOf(f.size, Age.MAGIC.size.toLong()).toInt()).also { f.readFully(0, it) }
+                    if (!AgeReader.recognizes(start)) restore(reader(f), dbPath, images, clock)
+                    else withPassphrase({ it.existing("バックアップの合言葉: ") }, { null }) { restore(reader(DecryptedAccess(f, it)), dbPath, images, clock) }
+                }
+            } catch (_: AgeException.WrongPassphrase) {
+                throw BackupException("合言葉が違うので、戻しませんでした")
+            } catch (e: AgeException.Unsupported) {
+                throw BackupException("diary では開けない暗号化のファイルです（${e.message}）")
+            } catch (e: AgeException.Damaged) {
+                throw BackupException("バックアップのファイルが壊れているか、バックアップではありません（${e.message}）")
             } catch (e: ZipException) {
                 throw BackupException("バックアップのファイルが壊れているか、バックアップではありません（${e.message}）")
             } finally {

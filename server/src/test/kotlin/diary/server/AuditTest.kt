@@ -1,5 +1,6 @@
 package diary.server
 
+import diary.lib.security.PasswordHash
 import diary.framework.web.TestClient
 import diary.lib.db.Database
 import diary.lib.json.JsonBoolean
@@ -64,7 +65,7 @@ class AuditTest {
 
     @Test
     fun loginsLogoutsAndRejectedRequestsAreRecorded() {
-        val auth = AuthService(store, clock, iterations = 1000).also { it.setPassword(PASSWORD.toCharArray()) }
+        val auth = AuthService(store, clock, cost = PasswordHash.Cost(32, 1, 1)).also { it.setPassword(PASSWORD.toCharArray()) }
         val security = Security(auth, SessionStore(clock = clock), listOf("localhost"), https = false)
         val c = TestClient(testWebApp(store, clock, security = security, log = Logger("t", sink)), remoteAddress = "192.0.2.9")
         fun login(password: String, vararg headers: Pair<String, String>) =

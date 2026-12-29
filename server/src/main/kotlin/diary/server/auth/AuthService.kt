@@ -28,15 +28,15 @@ object PasswordPolicy {
     /** Words a password may not contain, in any case: the names of this app, easy to guess for it. */
     val CONTEXT_WORDS = listOf("diary", "nikki", "日記", "にっき", "ニッキ")
 
-    /** The problem with [password] in words for the operator, or null when it is acceptable. */
-    fun problem(password: CharArray): String? {
+    /** The problem with [password], called [what], in words for the operator, or null when it is acceptable. */
+    fun problem(password: CharArray, what: String = "パスワード"): String? {
         val text = String(password)
         val length = text.codePointCount(0, text.length)
-        if (length < MIN_LENGTH) return "パスワードは${MIN_LENGTH}文字以上にしてください"
-        if (length > MAX_LENGTH) return "パスワードは${MAX_LENGTH}文字以内にしてください"
-        if (password.any { it.code < 0x20 || it.code == 0x7F }) return "パスワードに制御文字は使えません"
+        if (length < MIN_LENGTH) return "${what}は${MIN_LENGTH}文字以上にしてください"
+        if (length > MAX_LENGTH) return "${what}は${MAX_LENGTH}文字以内にしてください"
+        if (password.any { it.code < 0x20 || it.code == 0x7F }) return "${what}に制御文字は使えません"
         val lower = text.lowercase()
-        CONTEXT_WORDS.firstOrNull { it in lower }?.let { return "パスワードに「$it」を含めないでください（このアプリの名前で、推測されやすい語です）" }
+        CONTEXT_WORDS.firstOrNull { it in lower }?.let { return "${what}に「$it」を含めないでください（このアプリの名前で、推測されやすい語です）" }
         if (isCommon(lower)) return "よく使われるパスワード（漏えいしたパスワードの一覧にあるもの）は使えません"
         return null
     }
@@ -65,27 +65,26 @@ object PasswordPolicy {
 /**
  * The one user's password (PLAN.md S1). Login attempts are limited per client address and in total:
  * after [perClientFailures] (or, from everyone together, [globalFailures]) wrong passwords within
- * [window], further attempts wait [lockout]. At most [maxHashing] password checks run at once, since
- * each costs about a third of a second of CPU on purpose.
+ * [window], further attempts wait [lockout]. Password checks run one at a time, since each takes a lot
+ * of memory (see [PasswordHash.DEFAULT]) and time on purpose.
  */
 class AuthService(
     private val store: DataStore,
     private val clock: Clock = Clock.System,
-    private val iterations: Int = PasswordHash.ITERATIONS,
+    private val cost: PasswordHash.Cost = PasswordHash.DEFAULT,
     perClientFailures: Int = 5,
     globalFailures: Int = 50,
     window: Duration = 15.minutes,
     lockout: Duration = 15.minutes,
-    maxHashing: Int = 2,
 ) {
     private val perClient = FailureLimiter(perClientFailures, window, lockout, clock = clock)
     private val global = FailureLimiter(globalFailures, window, lockout, clock = clock)
-    private val hashing = Semaphore(maxHashing)
+    private val hashing = Semaphore(1)
 
     sealed interface Result {
         data object Ok : Result
         data object Wrong : Result
-        /** Locked out after too many failures, or ([busy]) too many password checks running already. */
+        /** Locked out after too many failures, or ([busy]) others are waiting for their password check. */
         class TooMany(val retryAfter: Duration, val busy: Boolean = false) : Result
     }
 
@@ -97,7 +96,7 @@ class AuthService(
     fun hasPassword(): Boolean = storedHash() != null
 
     fun setPassword(password: CharArray) {
-        val hash = PasswordHash.hash(password, iterations)
+        val hash = PasswordHash.hash(password, cost)
         val now = DateTime.ofInstant(clock.now(), DateTime.JST).formatRfc3339()
         store.transaction {
             val n = update(Credentials, Credentials.id eq 1L) { it[Credentials.passwordHash] = hash; it[Credentials.updatedAt] = now }
@@ -105,9 +104,9 @@ class AuthService(
         }
     }
 
-    /** The same password with today's iteration count: not a change, so [passwordSetAt] stays. */
+    /** The same password hashed the way it is done today: not a change, so [passwordSetAt] stays. */
     private fun rehash(password: CharArray) {
-        val hash = PasswordHash.hash(password, iterations)
+        val hash = PasswordHash.hash(password, cost)
         store.transaction { update(Credentials, Credentials.id eq 1L) { it[Credentials.passwordHash] = hash } }
     }
 
@@ -158,7 +157,7 @@ class AuthService(
      * A login: the password, and the TOTP code when one is set. A wrong password and a wrong code give
      * the same [Result.Wrong] and count the same against the limits. The code is checked only after the
      * right password (so a wrong password never uses up a code), which makes that answer some tens of
-     * microseconds slower: lost in the password hash (about 0.3 s, varying by milliseconds), and the
+     * microseconds slower: lost in the password hash (some tenths of a second, varying by milliseconds), and the
      * limits allow far too few attempts to measure it.
      */
     fun login(password: CharArray, client: String, code: String? = null): Result = check(password, client) {
@@ -188,7 +187,10 @@ class AuthService(
             return Result.Wrong
         }
         perClient.success(client)
-        storedHash()?.let { if (PasswordHash.needsRehash(it, iterations)) rehash(password) }
+        // One at a time here too; if others are waiting, the next login does it.
+        if (storedHash()?.let { PasswordHash.needsRehash(it, cost) } == true && hashing.tryAcquire()) {
+            try { rehash(password) } finally { hashing.release() }
+        }
         return Result.Ok
     }
 

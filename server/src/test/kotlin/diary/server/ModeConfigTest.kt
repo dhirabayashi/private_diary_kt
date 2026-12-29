@@ -90,7 +90,7 @@ class ModeConfigTest {
             Database.open(db).use { d ->
                 val auth = AuthService(openDataStore(d, kotlin.time.Clock.System))
                 val hash = auth.storedHash()!!
-                assertTrue(hash.startsWith("pbkdf2-sha256$${PasswordHash.ITERATIONS}$"))
+                assertTrue(hash.startsWith("\$argon2id\$v=19\$m=${PasswordHash.DEFAULT.memoryKiB},"))
                 assertTrue(PasswordHash.verify("a long enough password".toCharArray(), hash))
                 val (code, text) = run("yet another password\n")
                 assertEquals(1, code)

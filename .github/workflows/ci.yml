@@ -102,6 +102,15 @@ jobs:
           cmp before.txt after.txt
           cmp "$HOME/.private_diary_kt/images/$f" "restored/images/$f"
           if "$bin" restore backups/diary_backup_*.zip; then echo "a restore overwrote the diary"; exit 1; fi
+          # encrypted (PLAN.md 2.4, S3): the same diary again, and only with the passphrase
+          mkdir encrypted decrypted
+          echo 'smoke test passphrase' | "$bin" backup --encrypt encrypted
+          head -c 21 encrypted/diary_backup_*.zip.age | grep -q '^age-encryption.org/v1'
+          if echo 'another passphrase' | "$bin" restore encrypted/diary_backup_*.zip.age --db decrypted/diary.db --image-dir decrypted/images; then echo "a wrong passphrase opened the backup"; exit 1; fi
+          echo 'smoke test passphrase' | "$bin" restore encrypted/diary_backup_*.zip.age --db decrypted/diary.db --image-dir decrypted/images
+          echo "$q" | "$bin" sql --db decrypted/diary.db > after.txt
+          cmp before.txt after.txt
+          cmp "$HOME/.private_diary_kt/images/$f" "decrypted/images/$f"
           # files of storage v1 (PLAN.md 2.3): a DB with commits in its WAL is moved to v2, an old backup restored
           mkdir v1 v1-restored
           cp ../lib/db/src/jvmTest/resources/v1/diary.db* v1/

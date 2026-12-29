@@ -1,5 +1,8 @@
 package diary.server.auth
 
+import diary.server.entries.Credentials
+import diary.framework.data.eq
+import diary.lib.security.PasswordHash
 import diary.framework.web.IpRange
 import diary.lib.security.SessionStore
 import diary.framework.web.TestClient
@@ -31,7 +34,7 @@ class AuthApiTest {
     @AfterTest
     fun noSnapshotLeft() = assertEquals(0, store.database.openSnapshots(), "snapshots left acquired")
     private val log = MemoryLogSink()
-    private val auth = AuthService(store, clock, iterations = 1000).also { it.setPassword(PASSWORD.toCharArray()) }
+    private val auth = AuthService(store, clock, cost = PasswordHash.Cost(32, 1, 1)).also { it.setPassword(PASSWORD.toCharArray()) }
 
     private fun client(https: Boolean = false, proxies: List<String>? = null, remote: String = "test"): TestClient {
         val security = Security(auth, SessionStore(clock = clock), listOf("localhost", "diary.example"), https, proxies?.map { IpRange.parse(it)!! })
@@ -185,15 +188,23 @@ class AuthApiTest {
     }
 
     @Test
-    fun aStrongerWorkFactorIsAppliedAtTheNextLogin() {
-        val weak = AuthService(store, clock, iterations = 500)
-        weak.setPassword(PASSWORD.toCharArray())
+    fun aHashOfAnotherCostOrOfAnEarlierVersionIsReplacedAtTheNextLogin() {
+        AuthService(store, clock, cost = PasswordHash.Cost(16, 1, 1)).setPassword(PASSWORD.toCharArray())
         val setAt = auth.passwordSetAt()
         clock.now += 1.minutes
-        assertTrue(auth.storedHash()!!.startsWith("pbkdf2-sha256$500$"))
-        assertEquals(AuthService.Result.Ok, auth.login(PASSWORD.toCharArray(), "x"))
-        assertTrue(auth.storedHash()!!.startsWith("pbkdf2-sha256$1000$"))
-        assertEquals(setAt, auth.passwordSetAt(), "a new work factor is not a new password")
+        // As written by the versions before Argon2id.
+        val b64 = java.util.Base64.getEncoder().withoutPadding()
+        val salt = ByteArray(16) { it.toByte() }
+        val pbkdf2 = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(javax.crypto.spec.PBEKeySpec(PASSWORD.toCharArray(), salt, 1000, 256)).encoded
+        for (old in listOf(auth.storedHash()!!, "pbkdf2-sha256\$1000\$${b64.encodeToString(salt)}\$${b64.encodeToString(pbkdf2)}")) {
+            store.transaction { update(Credentials, Credentials.id eq 1L) { it[Credentials.passwordHash] = old } }
+            assertEquals(AuthService.Result.Wrong, auth.login("not the password".toCharArray(), "x"))
+            assertEquals(old, auth.storedHash())
+            assertEquals(AuthService.Result.Ok, auth.login(PASSWORD.toCharArray(), "x"))
+            assertTrue(auth.storedHash()!!.startsWith("\$argon2id\$v=19\$m=32,t=1,p=1\$"), auth.storedHash())
+            assertEquals(AuthService.Result.Ok, auth.login(PASSWORD.toCharArray(), "x"))
+            assertEquals(setAt, auth.passwordSetAt(), "a new way to hash is not a new password")
+        }
     }
 
     private fun TestClient.postJson(path: String, json: String, vararg headers: Pair<String, String>) =

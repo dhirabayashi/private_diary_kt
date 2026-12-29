@@ -1,5 +1,6 @@
 package diary.server
 
+import diary.lib.security.PasswordHash
 import diary.lib.db.Database
 import diary.lib.db.open
 import diary.server.auth.AuthService
@@ -59,7 +60,7 @@ class PortInUseTest {
         assertEquals(0, made, output)
         Files.setPosixFilePermissions(key, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
         Database.open("$db").use {
-            val auth = AuthService(openDataStore(it, Clock.System), Clock.System, iterations = 1000)
+            val auth = AuthService(openDataStore(it, Clock.System), Clock.System, cost = PasswordHash.Cost(32, 1, 1))
             auth.setPassword("a long enough password".toCharArray())
             auth.setTotp(ByteArray(20) { b -> b.toByte() })
         }
