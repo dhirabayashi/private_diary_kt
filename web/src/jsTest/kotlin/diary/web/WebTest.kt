@@ -963,6 +963,169 @@ class WebTest {
         assertEquals(1, t.text.split("2024-01-05").size - 1)
         assertEquals(2, t.text.split("images/x.png：画像を読み込めません").size - 1)
     }
+
+    // --- coroutines (PLAN.md 2.5, M9-9) ---
+
+    @Test
+    fun aSaveAskedForByACallerOfTheLastRoundIsNotSentBesideTheWaitingOne() {
+        server.add("2024-03-10", "元")
+        val t = TestApp("/")
+        t.http.auto = null
+        var body = "一"
+        lateinit var auto: AutoSave
+        t.render {
+            auto = AutoSave(EntriesApi(t.http), diary.framework.ui.QueryClient(now = { 0 }), { "2024-03-10" }, { body },
+                existingDate = "2024-03-10", initialBody = "元", initialVersion = 1)
+        }
+        val done = ArrayList<String>()
+        auto.save().onDone { body = "三"; auto.save().onDone { done += "again" } }
+        body = "二"
+        auto.save().onDone { done += "waiting" }
+        assertEquals(1, t.http.open.size)
+        t.http.open.single().answer(server)
+        assertEquals(1, t.http.open.size, "one request at a time")
+        t.http.open.single().answer(server)
+        assertEquals(0, t.http.open.size)
+        assertEquals("三", server.entries.getValue("2024-03-10").body)
+        assertEquals(setOf("again", "waiting"), done.toSet())
+    }
+
+    @Test
+    fun uploadsGoOnAfterLeavingThePage() {
+        server.add("2024-03-10", "x")
+        val t = app("/2024-03-10", manual = true)
+        t.http.last().answer(server)
+        t.first("label.dropzone").dispatch(TestEvent("drop", files = listOf(file("a.png"), file("b.png"))))
+        t.click(t.byText("一覧", "a"))
+        while (t.http.open.isNotEmpty()) t.http.open.first().answer(server)
+        assertEquals(listOf("a.png", "b.png"), server.entries.getValue("2024-03-10").images.map { it.originalName })
+        assertEquals(0, t.http.cancelled)
+        assertEquals(listOf<String?>("a.png"), t.find("img.thumb").map { it.attributes["alt"] }, "the list shows them")
+    }
+
+    @Test
+    fun aFailedUploadStopsTheRestAndShowsThoseBefore() {
+        server.add("2024-03-10", "x")
+        val t = app("/2024-03-10")
+        t.first("label.dropzone").dispatch(TestEvent("drop", files = listOf(file("a.png"), file("bad.gif"), file("c.png"))))
+        assertEquals(listOf("対応していない画像形式です"), t.toasts())
+        assertEquals(1, t.find(".image-item").size)
+        assertFalse(t.text.contains("アップロード中"))
+    }
+
+    @Test
+    fun aDeleteThatEndsAfterLeavingDoesNotMoveThePage() {
+        server.add("2024-03-10", "x")
+        val t = app("/2024-03-10", manual = true)
+        t.http.last().answer(server)
+        t.click(t.byText("削除", "button"))
+        val delete = t.http.last()
+        assertEquals("DELETE", delete.request.method)
+        t.click(t.byText("新規投稿", "a"))
+        delete.answer(server)
+        assertEquals("/new", t.navigation.location)
+        assertEquals(listOf("日記を削除しました"), t.toasts())
+    }
+
+    @Test
+    fun aTextImportThatEndsAfterLeavingDoesNotMoveThePage() {
+        val t = app("/import", manual = true)
+        t.find("label.dropzone")[1].dispatch(TestEvent("drop", files = listOf(file("20240310.txt", "text/plain"))))
+        t.click(t.byText("インポートする", "button"))
+        val import = t.http.last()
+        assertEquals("/api/import", import.request.url)
+        t.click(t.byText("新規投稿", "a"))
+        import.answer(server)
+        assertEquals("/new", t.navigation.location)
+        assertEquals(listOf("20240310.txt をインポートしました"), t.toasts())
+    }
+
+    @Test
+    fun leavingDuringASubmitReportsNothing() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        t.type(t.first("#body"), "変更")
+        t.submit(t.first("form.entry-form"))
+        t.dialogs.answers += true
+        t.click(t.byText("一覧", "a"))
+        assertEquals("/", t.navigation.location)
+        assertEquals(1, t.http.cancelled)
+        assertEquals(emptyList(), t.toasts())
+    }
+
+    @Test
+    fun aPasswordChangeIsFollowedToItsEndAfterLeaving() {
+        server.authRequired = true
+        server.loggedIn = true
+        server.add("2024-03-10", "x")
+        val t = app("/settings")
+        t.type(t.first("#current-password"), "correct password")
+        t.type(t.first("#new-password"), "another password")
+        t.type(t.first("#new-password-again"), "another password")
+        val auto = t.http.auto
+        t.http.auto = { if (it.url == "/api/auth/password") null else server.handle(it) }
+        t.submit(t.first("form.password-form"))
+        val change = t.http.open.single()
+        t.http.auto = auto
+        t.click(t.byText("一覧", "a"))
+        change.answer(server)
+        t.click(t.first("a.card"))
+        t.click(t.byText("削除", "button"))
+        assertEquals("tok2", server.tokensSent.last(), "the new token is used")
+    }
+
+    // --- found by a review (2026-12-30) ---
+
+    @Test
+    fun textGivenUpWhenLeavingIsNotSavedAfterwards() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        t.type(t.first("#body"), "一")
+        t.submit(t.first("form.entry-form"))
+        t.type(t.first("#body"), "捨てる文")
+        t.timers.advance(30_000) // joins the round after the submit
+        t.dialogs.answers += true
+        t.http.open.single().answer(server)
+        assertEquals(listOf(LEAVE_WARNING), t.dialogs.asked)
+        assertEquals("/2024-03-10", t.navigation.location)
+        assertEquals(1, t.http.requests.count { it.request.method == "PUT" })
+        assertEquals("一", server.entries.getValue("2024-03-10").body)
+    }
+
+    @Test
+    fun aDeletedEntryIsLeftWhereverItIsShown() {
+        for (link in listOf("編集", "一覧")) {
+            server.add("2024-03-10", "x")
+            val t = app("/2024-03-10", manual = true)
+            t.http.last().answer(server)
+            t.click(t.byText("削除", "button"))
+            val delete = t.http.last()
+            t.click(t.byText(link, "a"))
+            if (link == "一覧") {
+                t.http.open.first { it.request.url.startsWith("/api/entries?") }.answer(server)
+                t.click(t.first("a.card"))
+                assertEquals("/2024-03-10", t.navigation.location)
+            }
+            delete.answer(server)
+            assertEquals("/", t.navigation.location, link)
+        }
+    }
+
+    @Test
+    fun aSaveThatFailsWithAJsErrorIsShownAndTriedAgain() {
+        server.add("2024-03-10", "元")
+        val t = app("/2024-03-10/edit", manual = true)
+        t.http.last().answer(server)
+        t.type(t.first("#body"), "変更")
+        t.timers.advance(30_000)
+        t.http.open.single().task.fail(Throwable("js error"))
+        assertTrue(t.text.contains("自動保存に失敗しました"))
+        t.timers.advance(30_000)
+        t.http.open.single().answer(server)
+        assertEquals("変更", server.entries.getValue("2024-03-10").body)
+    }
 }
 
 private fun String.format2(d: Int) = replace("%02d", d.toString().padStart(2, '0'))

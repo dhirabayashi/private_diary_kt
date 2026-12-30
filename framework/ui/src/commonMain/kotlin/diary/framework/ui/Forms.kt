@@ -34,8 +34,9 @@ fun bind(field: Field<String>): Mod = Mod { ui, n ->
     on("input") { e -> field.set(e.targetValue ?: "") }.apply(ui, n)
 }
 
-/** A form's fields and its submit handling. */
+/** A form's fields and its submit handling. Create it inside the form's component: a submit ends with it. */
 class FormState(private vararg val fields: Field<*>) {
+    private val scope = scope()
     private val running = signal(false)
     val submitting: ReadSignal<Boolean> get() = running
 
@@ -43,13 +44,18 @@ class FormState(private vararg val fields: Field<*>) {
      * Validates every field (all messages show at once) and, if all are valid and no submit is
      * running, runs [action] while [submitting] is true.
      */
-    fun submit(action: () -> Task<*>) {
+    fun submit(action: suspend () -> Unit) {
         if (running.peek()) return
         val ok = fields.map { it.check() }.all { it }
         if (!ok) return
-        running.set(true)
-        val t = try { action() } catch (e: Throwable) { running.set(false); throw e }
-        t.onDone { running.set(false) }
+        scope.launch {
+            try {
+                running.set(true)
+                action()
+            } finally {
+                running.set(false)
+            }
+        }
     }
 }
 

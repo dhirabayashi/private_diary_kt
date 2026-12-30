@@ -2,9 +2,9 @@ package diary.web
 
 import diary.framework.ui.Field
 import diary.framework.ui.FormState
-import diary.framework.ui.Task
 import diary.framework.ui.Ui
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.bind
 import diary.framework.ui.button
 import diary.framework.ui.classIf
@@ -20,6 +20,7 @@ import diary.framework.ui.platform
 import diary.framework.ui.prop
 import diary.framework.ui.queryClient
 import diary.framework.ui.router
+import diary.framework.ui.scope
 import diary.framework.ui.show
 import diary.framework.ui.span
 import diary.framework.ui.text
@@ -75,20 +76,29 @@ fun Ui.entryForm(api: EntriesApi, o: EntryFormOptions): AutoSave {
     )
     val toast = toaster()
     val dialogs = platform().dialogs
+    val scope = scope()
 
     // PLAN.md 2.5 (router): unsaved text is not lost by leaving the page or closing the tab unasked.
     router().guardLeave { if (auto.hasUnsavedChanges() || auto.status.peek() == AutoSave.Status.SAVING) LEAVE_WARNING else null }
 
     fun submit() = form.submit {
-        auto.save()
-            .onSuccess { o.onSaved(auto.createdDate ?: date.value.peek()) }
-            .onFailure { e -> toast.show((e as? ApiError)?.message ?: o.failureMessage, error = true) }
+        try {
+            auto.save().await()
+        } catch (e: Exception) {
+            toast.show((e as? ApiError)?.message ?: o.failureMessage, error = true)
+            return@submit
+        }
+        o.onSaved(auto.createdDate ?: date.value.peek())
     }
 
-    fun reload() {
-        auto.reloadFromServer()
-            .onSuccess { latest -> body.set(latest) }
-            .onFailure { toast.show("最新の内容を読み込めませんでした", error = true) }
+    fun reload() = scope.launch {
+        val latest = try {
+            auto.reloadFromServer()
+        } catch (_: Exception) {
+            toast.show("最新の内容を読み込めませんでした", error = true)
+            return@launch
+        }
+        body.set(latest)
     }
 
     fun force() {

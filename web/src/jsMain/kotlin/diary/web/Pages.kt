@@ -6,7 +6,9 @@ import diary.framework.ui.QueryClient
 import diary.framework.ui.Route
 import diary.framework.ui.Router
 import diary.framework.ui.Ui
+import diary.framework.ui.appScope
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.cls
 import diary.framework.ui.div
 import diary.framework.ui.each
@@ -27,6 +29,7 @@ import diary.framework.ui.provide
 import diary.framework.ui.queryClient
 import diary.framework.ui.router
 import diary.framework.ui.routes
+import diary.framework.ui.scope
 import diary.framework.ui.show
 import diary.framework.ui.signal
 import diary.framework.ui.switch
@@ -49,9 +52,9 @@ fun Ui.diaryApp(http: diary.framework.ui.HttpClient) {
     val toaster = Toaster()
     provide(TOASTER, toaster)
     val failed = signal(false)
-    authApi.session().onDone { r ->
-        r.onSuccess { state.update(it) }
-        r.onFailure { failed.set(true) }
+    appScope().launch {
+        val status = try { authApi.session().await() } catch (_: Exception) { failed.set(true); return@launch }
+        state.update(status)
     }
     show({ failed() }) { div(cls("app")) { el("main", cls("main")) { notice("サーバーに接続できませんでした。再読み込みしてください。", error = true) } } }
     show({ state.status() != null && !state.entered() }) { loginPage(authApi, state) }
@@ -180,6 +183,8 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
     val queries = queryClient()
     val toast = toaster()
     val dialogs = platform().dialogs
+    val here = scope()
+    val app = appScope()
     page(null) {
         switch({ when { q.data() != null -> 2; q.error() != null -> 1; else -> 0 } }) { state ->
             when (state) {
@@ -200,14 +205,20 @@ fun Ui.detailPage(api: EntriesApi, date: String) {
                                 link("/${e.date}/edit", cls("btn", "btn-secondary", "btn-sm")) { text("編集") }
                                 btn("削除", Variant.DANGER, small = true) {
                                     if (dialogs.confirm("この日記を削除しますか？")) {
-                                        api.delete(e.date)
-                                            .onSuccess {
-                                                queries.remove(listOf("entry", e.date))
-                                                queries.invalidate(listOf("entries"))
-                                                toast.show("日記を削除しました")
-                                                r.navigate("/")
+                                        app.launch {
+                                            try {
+                                                api.delete(e.date).await()
+                                            } catch (_: Exception) {
+                                                toast.show("削除に失敗しました", error = true)
+                                                return@launch
                                             }
-                                            .onFailure { toast.show("削除に失敗しました", error = true) }
+                                            queries.remove(listOf("entry", e.date))
+                                            queries.invalidate(listOf("entries"))
+                                            toast.show("日記を削除しました")
+                                            // Elsewhere the user stays, except on a page of the entry that is gone.
+                                            val gone = r.location.peek().path in listOf("/${e.date}", "/${e.date}/edit")
+                                            if (here.active || gone) r.navigate("/")
+                                        }
                                     }
                                 }
                             }
@@ -231,6 +242,7 @@ private fun Ui.images(api: EntriesApi, date: String, entry: () -> EntryDto?) {
     val queries = queryClient()
     val toast = toaster()
     val dialogs = platform().dialogs
+    val app = appScope()
     show({ (entry()?.images ?: emptyList()).isNotEmpty() }) {
         div(cls("images")) {
             h2(cls("section-title")) { text("添付画像") }
@@ -242,9 +254,16 @@ private fun Ui.images(api: EntriesApi, date: String, entry: () -> EntryDto?) {
                             "button", attr("type", "button"), cls("image-remove"), attr("aria-label") { "画像を削除: " + img().originalName },
                             on("click") {
                                 if (dialogs.confirm("この画像を削除しますか？")) {
-                                    api.deleteImage(img().id)
-                                        .onSuccess { queries.invalidate(listOf("entry", date)); queries.invalidate(listOf("entries")) }
-                                        .onFailure { e -> toast.show((e as? ApiError)?.message ?: "画像の削除に失敗しました", error = true) }
+                                    app.launch {
+                                        try {
+                                            api.deleteImage(img().id).await()
+                                        } catch (e: Exception) {
+                                            toast.show((e as? ApiError)?.message ?: "画像の削除に失敗しました", error = true)
+                                            return@launch
+                                        }
+                                        queries.invalidate(listOf("entry", date))
+                                        queries.invalidate(listOf("entries"))
+                                    }
                                 }
                             },
                         ) { text("×") }

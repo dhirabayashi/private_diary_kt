@@ -1,9 +1,10 @@
 package diary.web
 
 import diary.framework.ui.FileRef
-import diary.framework.ui.Task
 import diary.framework.ui.Ui
+import diary.framework.ui.appScope
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.classIf
 import diary.framework.ui.cls
 import diary.framework.ui.div
@@ -31,6 +32,7 @@ fun Ui.imageUploader(api: EntriesApi, date: String) {
     val queries = queryClient()
     val toast = toaster()
     val host = platform().host
+    val app = appScope()
 
     fun valid(files: List<FileRef>): List<FileRef> = files.filter { f ->
         when {
@@ -46,13 +48,17 @@ fun Ui.imageUploader(api: EntriesApi, date: String) {
         val ok = valid(files)
         if (ok.isEmpty()) return
         uploading.set(true)
-        var chain: Task<Unit> = Task.succeeded(Unit)
-        for (f in ok) chain = chain.then { api.uploadImage(date, f).map { } }
-        chain.onDone { r ->
-            uploading.set(false)
-            queries.invalidate(listOf("entry", date))
-            queries.invalidate(listOf("entries"))
-            r.onFailure { e -> toast.show((e as? ApiError)?.message ?: "画像のアップロードに失敗しました", error = true) }
+        app.launch {
+            try {
+                for (f in ok) api.uploadImage(date, f).await()
+            } catch (e: Exception) {
+                toast.show((e as? ApiError)?.message ?: "画像のアップロードに失敗しました", error = true)
+            } finally {
+                // Also after a failure: the images before it were added.
+                uploading.set(false)
+                queries.invalidate(listOf("entry", date))
+                queries.invalidate(listOf("entries"))
+            }
         }
     }
 

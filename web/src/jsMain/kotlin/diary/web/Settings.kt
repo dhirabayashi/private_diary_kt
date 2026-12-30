@@ -2,7 +2,9 @@ package diary.web
 
 import diary.framework.ui.Signal
 import diary.framework.ui.Ui
+import diary.framework.ui.appScope
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.cls
 import diary.framework.ui.div
 import diary.framework.ui.each
@@ -14,6 +16,7 @@ import diary.framework.ui.label
 import diary.framework.ui.on
 import diary.framework.ui.p
 import diary.framework.ui.prop
+import diary.framework.ui.scope
 import diary.framework.ui.show
 import diary.framework.ui.signal
 import diary.framework.ui.span
@@ -37,6 +40,8 @@ private fun message(e: Throwable) = (e as? ApiError)?.message ?: "サーバー�
 fun Ui.settingsPage(api: AuthApi) {
     val state = auth()
     val toast = toaster()
+    val here = scope()
+    val app = appScope()
     page("設定") {
         // Reached by its URL where no login is needed: there is nothing to set (the server has no such API).
         if (state.status.peek()?.authRequired != true) {
@@ -58,14 +63,19 @@ fun Ui.settingsPage(api: AuthApi) {
                     if (new.peek() != again.peek()) { error.set("新しいパスワードが一致しません"); return@form }
                     busy.set(true)
                     error.set(null)
-                    api.changePassword(current.peek(), new.peek()).onDone { r ->
-                        busy.set(false)
-                        r.onSuccess { status ->
-                            current.set(""); new.set(""); again.set("")
-                            state.update(status)
-                            toast.show("パスワードを変更しました")
+                    // Followed to its end even after leaving: the answer has the new CSRF token.
+                    app.launch {
+                        val status = try {
+                            api.changePassword(current.peek(), new.peek()).await()
+                        } catch (e: Exception) {
+                            error.set(message(e))
+                            return@launch
+                        } finally {
+                            busy.set(false)
                         }
-                        r.onFailure { e -> error.set(message(e)) }
+                        current.set(""); new.set(""); again.set("")
+                        state.update(status)
+                        toast.show("パスワードを変更しました")
                     }
                 }, cls("stack", "password-form")) {
                     passwordField("current-password", "今のパスワード", "current-password", current)
@@ -82,10 +92,12 @@ fun Ui.settingsPage(api: AuthApi) {
             val password = signal("")
             val ending = signal(false)
             val endError = signal<String?>(null)
-            fun load() {
-                api.sessions().onDone { r ->
-                    r.onSuccess { sessions.set(it); loadError.set(false) }
-                    r.onFailure { loadError.set(true) }
+            fun load() = here.launch {
+                try {
+                    sessions.set(api.sessions().await())
+                    loadError.set(false)
+                } catch (_: Exception) {
+                    loadError.set(true)
                 }
             }
             fun end(handle: String?) {
@@ -93,10 +105,18 @@ fun Ui.settingsPage(api: AuthApi) {
                 if (password.peek().isEmpty()) { endError.set("パスワードを入力してください"); return }
                 ending.set(true)
                 endError.set(null)
-                api.endSessions(password.peek(), handle).onDone { r ->
-                    ending.set(false)
-                    r.onSuccess { n -> password.set(""); toast.show("${n}件のログインを終了しました"); load() }
-                    r.onFailure { e -> endError.set(message(e)) }
+                app.launch {
+                    val n = try {
+                        api.endSessions(password.peek(), handle).await()
+                    } catch (e: Exception) {
+                        endError.set(message(e))
+                        return@launch
+                    } finally {
+                        ending.set(false)
+                    }
+                    password.set("")
+                    toast.show("${n}件のログインを終了しました")
+                    load()
                 }
             }
             load()

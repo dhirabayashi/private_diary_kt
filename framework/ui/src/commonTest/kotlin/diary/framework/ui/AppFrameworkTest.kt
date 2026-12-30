@@ -155,11 +155,12 @@ class AppFrameworkTest {
     fun formsValidateBindAndSubmitOnce() {
         val t = TestApp()
         val body = Field("") { if (it.isBlank()) "本文を入力してください" else null }
-        val state = FormState(body)
+        lateinit var state: FormState
         var submits = 0
         var pending: Task<Unit>? = null
         t.render {
-            form({ state.submit { submits++; Task<Unit>().also { pending = it } } }) {
+            state = FormState(body)
+            form({ state.submit { submits++; Task<Unit>().also { pending = it }.await() } }) {
                 textarea(bind(body))
                 p(cls("err")) { text { body.error() ?: "" } }
                 button(prop("disabled") { state.submitting() }) { text("送信") }

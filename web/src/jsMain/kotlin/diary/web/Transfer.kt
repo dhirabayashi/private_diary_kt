@@ -3,7 +3,9 @@ package diary.web
 import diary.framework.ui.FileRef
 import diary.framework.ui.Location
 import diary.framework.ui.Ui
+import diary.framework.ui.appScope
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.classIf
 import diary.framework.ui.cls
 import diary.framework.ui.div
@@ -19,6 +21,7 @@ import diary.framework.ui.prop
 import diary.framework.ui.queryClient
 import diary.framework.ui.ref
 import diary.framework.ui.router
+import diary.framework.ui.scope
 import diary.framework.ui.show
 import diary.framework.ui.signal
 import diary.framework.ui.span
@@ -59,6 +62,8 @@ fun Ui.importPage(api: EntriesApi) {
     val r = router()
     val toast = toaster()
     val queries = queryClient()
+    val here = scope()
+    val app = appScope()
 
     // --- ZIP ---
     val zipFile = signal<FileRef?>(null)
@@ -77,15 +82,19 @@ fun Ui.importPage(api: EntriesApi) {
         val f = zipFile.peek() ?: return
         if (zipBusy.peek()) return
         zipBusy.set(true)
-        api.importZip(f).onDone { res ->
-            zipBusy.set(false)
-            res.onSuccess { result ->
-                zipResult.set(result)
-                queries.invalidate(listOf("entries"))
-                queries.invalidate(listOf("entry"))
-                if (result.imported > 0) toast.show("${result.imported}件インポートしました") else toast.show("インポートできる日記がありませんでした", error = true)
+        app.launch {
+            val result = try {
+                api.importZip(f).await()
+            } catch (e: Exception) {
+                toast.show((e as? ApiError)?.message ?: "インポートに失敗しました", error = true)
+                return@launch
+            } finally {
+                zipBusy.set(false)
             }
-            res.onFailure { e -> toast.show((e as? ApiError)?.message ?: "インポートに失敗しました", error = true) }
+            zipResult.set(result)
+            queries.invalidate(listOf("entries"))
+            queries.invalidate(listOf("entry"))
+            if (result.imported > 0) toast.show("${result.imported}件インポートしました") else toast.show("インポートできる日記がありませんでした", error = true)
         }
     }
 
@@ -105,16 +114,20 @@ fun Ui.importPage(api: EntriesApi) {
     fun importText(f: FileRef, overwrite: Boolean) {
         if (busy.peek()) return
         busy.set(true)
-        api.importText(f, overwrite).onDone { res ->
-            busy.set(false)
-            res.onSuccess { entry ->
-                if (entry == null) { pending.set(f); return@onSuccess }
-                queries.invalidate(listOf("entries"))
-                queries.invalidate(listOf("entry", entry.date))
-                toast.show("${f.name} をインポートしました")
-                r.navigate("/" + entry.date)
+        app.launch {
+            val entry = try {
+                api.importText(f, overwrite).await()
+            } catch (e: Exception) {
+                toast.show((e as? ApiError)?.message ?: "インポートに失敗しました", error = true)
+                return@launch
+            } finally {
+                busy.set(false)
             }
-            res.onFailure { e -> toast.show((e as? ApiError)?.message ?: "インポートに失敗しました", error = true) }
+            if (entry == null) { pending.set(f); return@launch }
+            queries.invalidate(listOf("entries"))
+            queries.invalidate(listOf("entry", entry.date))
+            toast.show("${f.name} をインポートしました")
+            if (here.active) r.navigate("/" + entry.date)
         }
     }
 

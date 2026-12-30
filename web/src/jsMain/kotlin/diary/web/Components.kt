@@ -2,7 +2,9 @@ package diary.web
 
 import diary.framework.ui.ContextKey
 import diary.framework.ui.Ui
+import diary.framework.ui.appScope
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.button
 import diary.framework.ui.classIf
 import diary.framework.ui.cls
@@ -76,9 +78,15 @@ fun Ui.header() {
             show({ state.status()?.authRequired == true }) {
                 link("/settings", cls("nav-link")) { text("設定") }
                 val api = inject(AUTH_API)
+                val app = appScope()
                 button(cls("btn", "btn-ghost", "btn-sm", "logout"), on("click") {
                     // Unsaved changes ask first, as leaving the page would.
-                    if (r.mayLeave()) api.logout().onDone { state.loggedOut(); state.refresh(api) }
+                    if (r.mayLeave()) app.launch {
+                        // Whatever the answer: the login page is where to go from here.
+                        try { api.logout().await() } catch (_: Exception) { }
+                        state.loggedOut()
+                        state.refresh(api)
+                    }
                 }) { text("ログアウト") }
             }
             form({ val q = query.peek().trim(); if (q.isNotEmpty()) r.navigate(diary.framework.ui.Location.build("/search", listOf("q" to q))) }, cls("header-search")) {

@@ -11,6 +11,18 @@ package diary.framework.ui
  * Single-threaded, like the browser: everything runs on the caller's thread.
  */
 
+/**
+ * Runs [f] on every item even when some throw, then throws the first exception: one faulty cleanup
+ * or callback must not keep the others from running.
+ */
+internal fun <T> runAll(items: List<T>, f: (T) -> Unit) {
+    var first: Throwable? = null
+    for (i in items) {
+        try { f(i) } catch (e: Throwable) { if (first == null) first = e else first.addSuppressed(e) }
+    }
+    first?.let { throw it }
+}
+
 /** Something computations can depend on. */
 internal interface Source {
     val observers: MutableSet<Computation>
@@ -50,16 +62,22 @@ open class Owner internal constructor(internal val parent: Owner?) {
 
     /** Disposes what this owner owns but keeps the owner usable (before a computation re-runs). */
     internal fun clean() {
-        children?.let { cs -> children = null; for (c in cs.asReversed()) c.dispose() }
-        cleanups?.let { cs -> cleanups = null; for (c in cs.asReversed()) c() }
+        try {
+            children?.let { cs -> children = null; runAll(cs.asReversed()) { it.dispose() } }
+        } finally {
+            cleanups?.let { cs -> cleanups = null; runAll(cs.asReversed()) { it() } }
+        }
     }
 
     open fun dispose() {
         if (disposed) return
         disposed = true
-        clean()
-        parent?.children?.remove(this)
-        onDispose()
+        try {
+            clean()
+        } finally {
+            parent?.children?.remove(this)
+            onDispose()
+        }
     }
 
     internal open fun onDispose() = Unit

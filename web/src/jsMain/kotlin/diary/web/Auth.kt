@@ -6,7 +6,9 @@ import diary.framework.ui.HttpRequest
 import diary.framework.ui.HttpResult
 import diary.framework.ui.Task
 import diary.framework.ui.Ui
+import diary.framework.ui.appScope
 import diary.framework.ui.attr
+import diary.framework.ui.await
 import diary.framework.ui.cls
 import diary.framework.ui.div
 import diary.framework.ui.el
@@ -60,8 +62,9 @@ class AuthState {
  * Asks the server again what a login needs, before a login form is used: TOTP may have been set up
  * (`diary totp`, with the server restarted) since the page was loaded. A failure keeps what is known.
  */
-fun AuthState.refresh(api: AuthApi) {
-    api.session().onDone { r -> r.onSuccess { update(it) } }
+suspend fun AuthState.refresh(api: AuthApi) {
+    val status = try { api.session().await() } catch (_: Exception) { return }
+    update(status)
 }
 
 val AUTH = ContextKey<AuthState>("auth")
@@ -149,18 +152,26 @@ private fun Ui.loginForm(api: AuthApi, state: AuthState) {
     val code = signal("")
     val error = signal<String?>(null)
     val busy = signal(false)
+    val app = appScope()
     // Read when used: the state may be asked again while the form is shown (AuthState.refresh).
     val needsCode = { state.status.peek()?.totpRequired == true }
     form({
         if (busy.peek() || password.peek().isEmpty() || (needsCode() && code.peek().isEmpty())) return@form
         busy.set(true)
         error.set(null)
-        api.login(password.peek(), if (needsCode()) code.peek().trim() else null).onDone { r ->
-            busy.set(false)
-            // A code works once: a new one is needed for the next try either way.
-            code.set("")
-            r.onSuccess { password.set(""); state.update(it) }
-            r.onFailure { e -> error.set((e as? ApiError)?.message ?: "サーバーに接続できませんでした") }
+        app.launch {
+            val status = try {
+                api.login(password.peek(), if (needsCode()) code.peek().trim() else null).await()
+            } catch (e: Exception) {
+                error.set((e as? ApiError)?.message ?: "サーバーに接続できませんでした")
+                return@launch
+            } finally {
+                busy.set(false)
+                // A code works once: a new one is needed for the next try either way.
+                code.set("")
+            }
+            password.set("")
+            state.update(status)
         }
     }, cls("login-form")) {
         label(attr("for", "password"), cls("label")) { text("パスワード") }
@@ -192,7 +203,7 @@ fun Ui.loginDialog(api: AuthApi, state: AuthState) {
         div(cls("dialog"), attr("role", "dialog"), attr("aria-modal", "true"), attr("aria-labelledby", "login-title")) {
             el("h2", attr("id", "login-title"), cls("dialog-title")) { text("もう一度ログインしてください") }
             p(cls("dialog-text")) { text("一定時間操作がなかったため、ログインが切れました。書きかけの内容は残っています。") }
-            state.refresh(api)
+            appScope().launch { state.refresh(api) }
             loginForm(api, state)
         }
     }

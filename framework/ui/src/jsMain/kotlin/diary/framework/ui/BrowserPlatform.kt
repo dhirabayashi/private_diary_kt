@@ -50,10 +50,11 @@ private object FetchHttp : HttpClient {
             onFulfilled = { res: Response ->
                 res.text().then(
                     onFulfilled = { text -> task.succeed(HttpResult(res.status.toInt(), text, res.headers.get("Content-Type"))) },
-                    onRejected = { e -> task.fail(e) },
+                    onRejected = { e -> task.fail(NetworkException(e)) },
                 )
             },
-            onRejected = { e -> task.fail(e) },
+            // A TypeError of the browser, which is not a Kotlin Exception.
+            onRejected = { e -> task.fail(NetworkException(e)) },
         )
         return task
     }

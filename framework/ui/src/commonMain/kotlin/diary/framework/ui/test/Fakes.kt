@@ -7,6 +7,7 @@ import diary.framework.ui.HttpRequest
 import diary.framework.ui.HttpResult
 import diary.framework.ui.MemoryHost
 import diary.framework.ui.Navigation
+import diary.framework.ui.NetworkException
 import diary.framework.ui.Owner
 import diary.framework.ui.PLATFORM
 import diary.framework.ui.Platform
@@ -54,7 +55,7 @@ class FakeTimers : Timers {
 class FakeHttp : HttpClient {
     class Pending(val request: HttpRequest, val task: Task<HttpResult>) {
         fun respond(status: Int, body: String) = task.succeed(HttpResult(status, body, "application/json"))
-        fun failNetwork() = task.fail(Exception("network error"))
+        fun failNetwork() = task.fail(NetworkException())
     }
 
     val requests = ArrayList<Pending>()

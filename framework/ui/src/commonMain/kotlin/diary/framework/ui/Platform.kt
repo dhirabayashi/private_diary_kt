@@ -16,10 +16,14 @@ interface Timers {
     fun interval(ms: Int, f: () -> Unit): Cancel
 }
 
-class CancelledException : Exception("cancelled")
+/** Not an [Exception], so that `catch (e: Exception)` does not report leaving the screen as a failure. */
+class CancelledException : Throwable("cancelled")
+
+/** There was no response at all. */
+class NetworkException(cause: Throwable? = null) : Exception("network error", cause)
 
 /**
- * A result that arrives later, single-threaded (PLAN.md 5.9: no coroutine runtime yet). Callbacks
+ * A result that arrives later, single-threaded; coroutines wait for it with [await]. Callbacks
  * run once, in the order they were added; adding one to a finished task runs it at once.
  * [cancel] finishes the task with [CancelledException] and calls the canceller (e.g. aborts a fetch).
  */
@@ -36,7 +40,7 @@ class Task<T> {
         val cs = callbacks!!
         callbacks = null
         canceller = null
-        for (c in cs) c(r)
+        runAll(cs) { it(r) }
     }
 
     fun succeed(v: T) = complete(Result.success(v))
@@ -48,37 +52,16 @@ class Task<T> {
         return this
     }
 
-    fun onSuccess(f: (T) -> Unit): Task<T> = onDone { r -> r.onSuccess(f) }
-    fun onFailure(f: (Throwable) -> Unit): Task<T> = onDone { r -> r.onFailure(f) }
-
     fun cancel() {
         if (result != null) return
         val c = canceller
-        complete(Result.failure(CancelledException()))
-        c?.invoke()
+        try { complete(Result.failure(CancelledException())) } finally { c?.invoke() }
     }
 
     fun <R> map(f: (T) -> R): Task<R> {
         val out = Task<R>()
         out.canceller = { cancel() }
         onDone { r -> out.complete(r.mapCatching(f)) }
-        return out
-    }
-
-    /** Runs [f] on success and continues with the task it returns. */
-    fun <R> then(f: (T) -> Task<R>): Task<R> {
-        val out = Task<R>()
-        out.canceller = { cancel() }
-        onDone { r ->
-            r.fold(
-                onSuccess = { v ->
-                    val next = try { f(v) } catch (e: Throwable) { failed(e) }
-                    out.canceller = { next.cancel() }
-                    next.onDone { out.complete(it) }
-                },
-                onFailure = { out.fail(it) },
-            )
-        }
         return out
     }
 
@@ -110,7 +93,7 @@ sealed class FormField(val name: String) {
 
 class HttpResult(val status: Int, val body: String, val contentType: String? = null)
 
-/** Sends requests; the task fails only when there is no response at all (network error, cancel). */
+/** Sends requests; the task fails only when there is no response at all ([NetworkException], or cancelled). */
 fun interface HttpClient {
     fun send(request: HttpRequest): Task<HttpResult>
 }
