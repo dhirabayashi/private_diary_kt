@@ -114,4 +114,45 @@ class ReactiveTest {
         val e = assertFailsWith<IllegalStateException> { createRoot { effect { a.set(a() + 1) } } }
         assertTrue(e.message!!.contains("update loop"), e.message)
     }
+
+    @Test
+    fun aFailingEffectDoesNotStopTheOthers() {
+        val s = signal(0)
+        val seen = ArrayList<Int>()
+        createRoot {
+            effect { if (s() == 1) error("boom") }
+            effect { seen += s() }
+        }
+        assertEquals("boom", assertFailsWith<IllegalStateException> { s.set(1) }.message)
+        s.set(2)
+        assertEquals(listOf(0, 1, 2), seen)
+    }
+
+    @Test
+    fun anEffectWorksAgainAfterAMemoItReadsFailed() {
+        val s = signal(0)
+        val seen = ArrayList<Int>()
+        createRoot {
+            val inner = memo { if (s() == 1) error("boom") else s() }
+            val outer = memo { inner() * 10 }
+            effect { seen += outer() }
+        }
+        assertFailsWith<IllegalStateException> { s.set(1) }
+        s.set(2)
+        assertEquals(listOf(0, 20), seen)
+    }
+
+    @Test
+    fun anEffectStaysSubscribedToAMemoThatFailsWhileRead() {
+        val s = signal(0)
+        val seen = ArrayList<Int>()
+        createRoot {
+            val m = memo { if (s() == 1) error("boom") else s() }
+            effect { s(); seen += m() }
+            effect { s.peek(); seen += m() + 100 }
+        }
+        assertFailsWith<IllegalStateException> { s.set(1) }
+        s.set(2)
+        assertEquals(listOf(0, 100, 2, 102), seen)
+    }
 }

@@ -118,9 +118,15 @@ abstract class Computation internal constructor(parent: Owner?) : Owner(parent) 
 
     internal fun updateIfNecessary() {
         if (state == State.CHECK) {
-            for (s in sources.toList()) {
-                s.refresh()
-                if (state == State.DIRTY) break
+            try {
+                for (s in sources.toList()) {
+                    s.refresh()
+                    if (state == State.DIRTY) break
+                }
+            } catch (t: Throwable) {
+                // As after a failure in run(): the next change must reach this computation again.
+                state = State.CLEAN
+                throw t
             }
         }
         if (state == State.DIRTY) run() else state = State.CLEAN
@@ -150,21 +156,27 @@ internal object Reactive {
     fun flush() {
         if (batchDepth > 0 || runDepth > 0 || flushing) return
         flushing = true
+        // An effect that throws does not keep the others from running; the first exception is thrown at the end.
+        var first: Throwable? = null
         try {
             var rounds = 0
             while (pending.isNotEmpty()) {
-                if (++rounds > 100_000) error("effects keep changing the signals they depend on (an update loop)")
+                if (++rounds > 100_000) {
+                    pending.clear()
+                    error("effects keep changing the signals they depend on (an update loop)")
+                }
                 val e = pending.first()
                 pending.remove(e)
-                if (!e.disposed) e.updateIfNecessary()
+                try {
+                    if (!e.disposed) e.updateIfNecessary()
+                } catch (t: Throwable) {
+                    if (first == null) first = t else first.addSuppressed(t)
+                }
             }
-        } catch (t: Throwable) {
-            // Do not leave the failing effects queued: they would fire again on the next unrelated write.
-            pending.clear()
-            throw t
         } finally {
             flushing = false
         }
+        first?.let { throw it }
     }
 }
 
