@@ -22,6 +22,7 @@ import diary.framework.ui.queryClient
 import diary.framework.ui.router
 import diary.framework.ui.scope
 import diary.framework.ui.show
+import diary.framework.ui.signal
 import diary.framework.ui.span
 import diary.framework.ui.text
 import diary.framework.ui.textarea
@@ -91,12 +92,17 @@ fun Ui.entryForm(api: EntriesApi, o: EntryFormOptions): AutoSave {
         o.onSaved(auto.createdDate ?: date.value.peek())
     }
 
+    // While the server's text is on its way, saving over it would leave the form with the other text.
+    val reloading = signal(false)
     fun reload() = scope.launch {
+        reloading.set(true)
         val latest = try {
             auto.reloadFromServer()
         } catch (_: Exception) {
             toast.show("最新の内容を読み込めませんでした", error = true)
             return@launch
+        } finally {
+            reloading.set(false)
         }
         body.set(latest)
     }
@@ -138,8 +144,8 @@ fun Ui.entryForm(api: EntriesApi, o: EntryFormOptions): AutoSave {
             div(cls("conflict"), attr("role", "alert")) {
                 p { text("他のタブ/端末での変更を検知しました。このまま保存すると上書きされる可能性があります。") }
                 div(cls("conflict-actions")) {
-                    button(cls("btn", "btn-secondary", "btn-sm", "reload"), on("click") { reload() }) { text("最新の内容を読み込み直す") }
-                    button(cls("btn", "btn-ghost", "btn-sm", "force"), on("click") { force() }) { text("このまま自分の内容で保存する") }
+                    button(cls("btn", "btn-secondary", "btn-sm", "reload"), prop("disabled") { reloading() }, on("click") { reload() }) { text("最新の内容を読み込み直す") }
+                    button(cls("btn", "btn-ghost", "btn-sm", "force"), prop("disabled") { reloading() }, on("click") { force() }) { text("このまま自分の内容で保存する") }
                 }
             }
         }

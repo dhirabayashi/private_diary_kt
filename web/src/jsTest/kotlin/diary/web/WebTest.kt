@@ -1126,6 +1126,23 @@ class WebTest {
         t.http.open.single().answer(server)
         assertEquals("変更", server.entries.getValue("2024-03-10").body)
     }
+
+    @Test
+    fun theConflictButtonsWaitForTheReload() {
+        val t = conflicted()
+        t.http.auto = null
+        t.click(t.first("button.reload"))
+        val get = t.http.open.single()
+        assertEquals(true, t.first("button.force").properties["disabled"])
+        assertEquals(true, t.first("button.reload").properties["disabled"])
+        get.failNetwork()
+        assertEquals(false, t.first("button.force").properties["disabled"], "usable again after a failure")
+        t.dialogs.answers += true
+        t.click(t.first("button.reload"))
+        t.http.open.single().answer(server)
+        assertEquals("別のタブ", t.first("#body").properties["value"])
+        assertFalse(t.text.contains("他のタブ/端末"))
+    }
 }
 
 private fun String.format2(d: Int) = replace("%02d", d.toString().padStart(2, '0'))
