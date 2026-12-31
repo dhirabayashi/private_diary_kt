@@ -7,13 +7,15 @@ class MultipartException(message: String) : Exception(message)
 
 /**
  * `type/subtype; name=value; …` as Go's `mime.ParseMediaType` reads it (PLAN.md 1.5): the type in
- * lower case, parameter names in lower case, values as tokens or quoted strings (with backslash
- * escapes), and RFC 2231 extended values (`name*=UTF-8''%E2%82%AC`) decoded and preferred.
+ * lower case, parameter names in lower case, values as tokens or quoted strings (a backslash escapes
+ * only the characters a token cannot have; before any other it is itself, as browsers send it), and RFC 2231 extended values (`name*=UTF-8''%E2%82%AC`) decoded and preferred.
  */
 object MediaType {
     class Parsed(val type: String, val params: Map<String, String>)
 
-    private fun isToken(c: Char) = c.code in 0x21..0x7E && c !in "()<>@,;:\\\"/[]?="
+    private const val SPECIALS = "()<>@,;:\\\"/[]?="
+
+    private fun isToken(c: Char) = c.code in 0x21..0x7E && c !in SPECIALS
 
     fun parse(value: String): Parsed {
         var i = 0
@@ -49,7 +51,7 @@ object MediaType {
                         if (i >= s.length) throw MultipartException("unterminated quoted string")
                         val c = s[i++]
                         if (c == '"') break
-                        if (c == '\\' && i < s.length) append(s[i++]) else append(c)
+                        if (c == '\\' && i < s.length && s[i] in SPECIALS) append(s[i++]) else append(c)
                     }
                 }
             } else {

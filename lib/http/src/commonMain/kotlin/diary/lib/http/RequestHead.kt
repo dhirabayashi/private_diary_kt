@@ -34,9 +34,8 @@ data class HttpLimits(
     val maxHeaderCount: Int = 100,
 )
 
-/** A request the server must answer with [status] and then close the connection. */
 /**
- * A request the server cannot accept. [detail] is for logs; [public] is appended to the response body
+ * A request the server cannot accept: it answers with [status] and closes the connection. [detail] is for logs; [public] is appended to the response body
  * after the status (`400 Bad Request: <public>`), as Go's net/http does for the same cases (PLAN.md 1.5).
  */
 class HttpProtocolError(val status: Int, val detail: String, val public: String? = null) : Exception("$status: $detail")

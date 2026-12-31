@@ -18,11 +18,12 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import kotlin.time.Clock
 
-/** A finished export: the ZIP in a temporary file (the caller sends and then deletes it) and its name. */
+/** A finished export: the ZIP in a temporary file (the caller sends and then deletes it), its name, and what is in it. */
 class ExportFile(val path: Path, val size: Long, val filename: String, val entries: Int = 0, val images: Int = 0)
 
 /**
@@ -43,13 +44,17 @@ class ExportService(
         return date.replace("-", "") + ".txt" to body.encodeToByteArray()
     }
 
-    /** `GET /api/export?from&to`: every entry in the range (newest first) with its images. */
+    /**
+     * `GET /api/export?from&to`: every entry in the range (newest first) with its images. An image whose
+     * file is gone does not stop the export: it is listed in [MISSING_IMAGES]. Any other failure to read
+     * one does, so that an incomplete archive does not pass for a whole one.
+     */
     fun zip(from: String, to: String): ExportFile {
         val where = allOf(listOfNotNull(
             from.takeIf { it.isNotEmpty() }?.let { Entries.date greaterEq it },
             to.takeIf { it.isNotEmpty() }?.let { Entries.date lessEq it },
         ))
-        // One snapshot for the rows; the image files are immutable once written.
+        // One snapshot for the rows; the image files never change, but one can be deleted meanwhile.
         val (rows, images) = store.read {
             val rows = list(Entries.select(Entries.id, Entries.date, Entries.body).where(where).orderBy(Entries.date.desc())) { Row(it[Entries.id], it[Entries.date], it[Entries.body]) }
             val images = rows.associate { r ->
@@ -71,22 +76,39 @@ class ExportService(
                 val w = ZipWriter({ b, o, l -> val bb = ByteBuffer.wrap(b, o, l); while (bb.hasRemaining()) ch.write(bb) },
                     ZipWriter.dosTime(now.date.year, now.date.month, now.date.day, now.hour, now.minute, now.second))
                 val names = HashSet<String>()
+                val missing = ArrayList<String>()
+                var added = 0
                 for (r in rows) {
                     val compact = r.date.replace("-", "")
                     w.add(unique("$compact.txt", names), r.body.encodeToByteArray(), compress = true)
                     for ((file, original) in images[r.id].orEmpty()) {
                         val p = files.pathOf(file) ?: throw IOException("bad stored image name $file")
-                        val data = Files.readAllBytes(p) // at most one image (20MB) at a time
+                        val data = try {
+                            Files.readAllBytes(p) // at most one image (20MB) at a time
+                        } catch (_: NoSuchFileException) {
+                            missing += "images/$compact/${ImportService.cleanName(original)}（$file）"
+                            continue
+                        }
                         w.add(unique("images/$compact/$original", names), data, compress = false)
+                        added++
                     }
                 }
+                if (missing.isNotEmpty()) {
+                    val text = "次の画像は、ファイルが見つからないため入っていません（かっこの中は保存名）。\n\n" + missing.joinToString("") { it + "\n" }
+                    w.add(MISSING_IMAGES, text.encodeToByteArray(), compress = true)
+                }
                 w.finish()
+                return ExportFile(path, Files.size(path), name, rows.size, added)
             }
-            return ExportFile(path, Files.size(path), name, rows.size, images.values.sumOf { it.size })
         } catch (e: Throwable) {
             Files.deleteIfExists(path)
             throw e
         }
+    }
+
+    companion object {
+        /** Lists the images left out of an export. The import ignores it: it is not named as a date. */
+        const val MISSING_IMAGES = "missing_images.txt"
     }
 
     /** [name], or with ` (2)`, ` (3)`… before the extension when it is already in the archive (PLAN.md 1.5). */

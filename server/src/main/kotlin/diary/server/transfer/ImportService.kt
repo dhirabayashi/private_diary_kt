@@ -20,6 +20,7 @@ import diary.server.entries.Messages
 import diary.server.images.ImageStore
 import diary.shared.EntryDate
 import diary.shared.EntryDto
+import diary.shared.GoText
 import kotlin.time.Clock
 
 /** The result of a ZIP import: the original's fields, then the image fields this version adds (PLAN.md 2.6). */
@@ -64,16 +65,28 @@ class ImportService(
             return t.substringAfterLast('/')
         }
 
-        /** An image name from the archive, as `original_name`: no control characters, at most 255 code points. */
+        private const val MAX_NAME = 255
+
+        /**
+         * An image name from the archive, as `original_name`: no control characters, at most 255 code
+         * points. A longer one is cut before its extension, which says what format the image is.
+         */
         fun cleanName(name: String): String {
+            val s = withoutControls(name)
+            if (GoText.runeCount(s) <= MAX_NAME) return s
+            val ext = s.substring(s.lastIndexOf('.').coerceAtLeast(0))
+            val room = MAX_NAME - GoText.runeCount(ext)
+            return if (room > 0) GoText.takeRunes(s, room) + ext else GoText.takeRunes(s, MAX_NAME)
+        }
+
+        private fun withoutControls(name: String): String {
             val sb = StringBuilder()
-            var count = 0
             var i = 0
-            while (i < name.length && count < 255) {
+            while (i < name.length) {
                 val c = name[i]
                 val cp = if (c.isHighSurrogate() && i + 1 < name.length) 0x10000 + ((c.code - 0xD800) shl 10) + (name[i + 1].code - 0xDC00) else c.code
                 val n = if (cp >= 0x10000) 2 else 1
-                if (!(cp < 0x20 || cp in 0x7F..0x9F)) { sb.append(name, i, i + n); count++ }
+                if (!(cp < 0x20 || cp in 0x7F..0x9F)) { sb.append(name, i, i + n) }
                 i += n
             }
             return sb.toString()
@@ -154,7 +167,9 @@ class ImportService(
                 continue
             }
             val rest = if (segs[0] == "images") segs.drop(1) else segs.drop(2)
-            val unsafe = e.name.startsWith("/") || '\\' in e.name || ':' in e.name || segs.any { it == ".." || it == "." }
+            // The image's own name may have ':' and '\' (an export writes it as it is): it is only kept as
+            // original_name, never used as a path.
+            val unsafe = segs[0].isEmpty() || segs.dropLast(1).any { '\\' in it || ':' in it } || segs.any { it == ".." || it == "." }
             val date = rest.getOrNull(0)?.let { dateOfFilename("$it.txt") }
             val name = rest.getOrNull(1)?.let { cleanName(it) }
             if (unsafe || rest.size != 2 || date == null || name.isNullOrEmpty()) {

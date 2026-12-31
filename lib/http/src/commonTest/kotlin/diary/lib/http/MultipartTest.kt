@@ -47,6 +47,10 @@ class MultipartTest {
         assertEquals("a\"b", m.params["name"])
         assertEquals("写真.png", m.params["filename"], "the RFC 2231 value wins")
         assertEquals("x.png", MediaType.parse("form-data; filename*=ISO-8859-1''x; filename=x.png").params["filename"], "other charsets are ignored")
+        // As Go: a backslash escapes only what a token cannot have, so a browser's file name keeps its own.
+        for ((sent, name) in listOf("raw\\back.png" to "raw\\back.png", "two\\\\back.png" to "two\\back.png", "q\\\"q.png" to "q\"q.png", "a\\:b.png" to "a:b.png")) {
+            assertEquals(name, MediaType.parse("form-data; filename=\"$sent\"").params["filename"], sent)
+        }
         for (bad in listOf("", "; a=b", "form-data; name", "form-data; name=\"x", "form-data; a=1; a=2", "form-data name=a")) {
             assertFailsWith<MultipartException>(bad) { MediaType.parse(bad) }
         }

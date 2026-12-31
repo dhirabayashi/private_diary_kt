@@ -33,8 +33,8 @@ class Session internal constructor(
 }
 
 /**
- * Sessions in memory (PLAN.md S1): random 256-bit IDs, idle and absolute timeouts. A restart (or a
- * password change, which needs one) ends every session.
+ * Sessions in memory (PLAN.md S1): random 256-bit IDs, idle and absolute timeouts. A restart ends
+ * every session.
  */
 class SessionStore(private val limits: SessionLimits = SessionLimits(), private val clock: Clock = Clock.System) {
     private val sessions = ConcurrentHashMap<String, Session>()

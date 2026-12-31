@@ -2,6 +2,8 @@ package diary.server.transfer
 
 import diary.framework.web.TestClient
 import diary.lib.db.Database
+import diary.lib.json.JsonParser
+import diary.lib.json.JsonString
 import diary.lib.zip.ByteArrayAccess
 import diary.lib.zip.ZipReader
 import diary.server.images.ImageStore
@@ -205,6 +207,64 @@ class TransferApiTest {
         assertEquals(mapOf("20240103.txt" to 8, "20240102.txt" to 0, "20240101.txt" to 0, "images/20240101/z.png" to 0, "images/20240101/写真.png" to 0), methods)
         assertEquals(a.map { it.first }, b.map { it.first })
         for ((x, y) in a.zip(b)) assertContentEquals(x.second, y.second, x.first)
+    }
+
+    private fun upload(date: String, name: String, data: ByteArray) {
+        val r = post("/api/entries/$date/images", multipart(Triple("image", name, data)))
+        assertEquals(201, r.status, r.text)
+    }
+
+    private fun names(c: TestClient, date: String) =
+        Regex("\"original_name\":(\"(?:[^\"\\\\]|\\\\.)*\")").findAll(c.get("/api/entries/$date").text)
+            .map { (JsonParser.parse(it.groupValues[1]) as JsonString).value }.toList()
+
+    @Test
+    fun anExportComesBackWhateverTheImagesAreCalled() {
+        importText("20240101.txt", "一")
+        val long = "長".repeat(300)
+        for ((i, n) in listOf("10:30.png", "raw\\back.png", "two\\\\back.png", "bell\u0007.png", "$long.png").withIndex()) upload("2024-01-01", n, png(i))
+        assertEquals(listOf("10:30.png", "raw\\back.png", "two\\back.png", "bell\u0007.png", "$long.png"), names(client, "2024-01-01"))
+        val other = TestClient(testWebApp(openDataStore(Database.inMemory(), clock), clock, ImageStore(createTempDirectory("fresh-images"))))
+        val r = other.request("POST", "/api/import/zip", multipart(Triple("file", "export.zip", client.get("/api/export").body)), listOf("Content-Type" to "multipart/form-data; boundary=$boundary"))
+        assertTrue(r.text.contains("\"images_imported\":5,\"images_skipped\":[]"), r.text)
+        // The exceptions of PLAN.md 2.6: no control characters, at most 255 code points with the extension.
+        assertEquals(listOf("10:30.png", "raw\\back.png", "two\\back.png", "bell.png", "長".repeat(251) + ".png"), names(other, "2024-01-01"))
+    }
+
+    @Test
+    fun onlyTheImagesOwnNameMayHaveColonsAndBackslashes() {
+        val r = importZip(zip(
+            "20240101.txt" to "一".toByteArray(), "C:/images/20240101/a.png" to png(1), "x\\y/images/20240101/b.png" to png(2),
+            "/images/20240101/c.png" to png(3), "images/20240101/../d.png" to png(4), "images/20240101/..\\..\\e.png" to png(5),
+        ))
+        assertTrue(r.text.contains("\"images_imported\":1"), r.text)
+        assertEquals(4, Regex("invalid_path").findAll(r.text).count(), r.text)
+        assertEquals(listOf("..\\..\\e.png"), names(client, "2024-01-01"))
+        assertEquals(1, imageDir.listDirectoryEntries().size, "stored under a name of its own")
+    }
+
+    @Test
+    fun anExportGoesOnWithoutImagesWhoseFilesAreGone() {
+        importText("20240101.txt", "一")
+        upload("2024-01-01", "gone.png", png(1))
+        val gone = imageDir.listDirectoryEntries().single()
+        upload("2024-01-01", "there.png", png(2))
+        assertEquals(listOf("20240101.txt", "images/20240101/gone.png", "images/20240101/there.png"), unzip(client.get("/api/export").body).map { it.first })
+        Files.delete(gone)
+        val r = client.get("/api/export")
+        assertEquals(200, r.status, r.text)
+        val entries = unzip(r.body)
+        assertEquals(listOf("20240101.txt", "images/20240101/there.png", "missing_images.txt"), entries.map { it.first })
+        assertTrue(entries.last().second.decodeToString().endsWith("\n\nimages/20240101/gone.png（${gone.fileName}）\n"), entries.last().second.decodeToString())
+        val f = ExportService(store, files, temp, clock).zip("", "")
+        Files.delete(f.path)
+        assertEquals(1, f.images, "only what is in the archive counts")
+        val other = TestClient(testWebApp(openDataStore(Database.inMemory(), clock), clock, ImageStore(createTempDirectory("fresh-images"))))
+        val back = other.request("POST", "/api/import/zip", multipart(Triple("file", "export.zip", r.body)), listOf("Content-Type" to "multipart/form-data; boundary=$boundary"))
+        assertTrue(back.text.contains("\"imported\":1,\"skipped\":[],\"images_imported\":1,\"images_skipped\":[]"), "the list is not taken for an entry: ${back.text}")
+        // Not gone but unreadable: an archive that hides that would pass for a whole one.
+        Files.createDirectory(gone)
+        assertEquals(500, client.get("/api/export").status)
     }
 
     @Test
