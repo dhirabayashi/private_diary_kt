@@ -14,15 +14,17 @@ import diary.lib.json.decode
 import diary.shared.ApiCodecs
 import diary.shared.EntryDto
 import diary.shared.EntryPage
+import diary.shared.StatsDto
 
 /** An error response of the API: its code and message as the server sent them (PLAN.md 1.5). */
 class ApiError(val code: String, override val message: String, val status: Int, val currentVersion: Long? = null) : Exception(message)
 
-/** The entry API (`/api/entries`), with the shared DTOs and codecs. */
+/** The entry API (`/api/entries`, and `/api/stats` over all entries), with the shared DTOs and codecs. */
 class EntriesApi(private val http: HttpClient) {
     private val entry = ApiCodecs.data(ApiCodecs.ENTRY)
     private val page = ApiCodecs.data(ApiCodecs.PAGE)
     private val entries = ApiCodecs.data(ApiCodecs.ENTRIES)
+    private val stats = ApiCodecs.data(ApiCodecs.STATS)
 
     fun list(page: Int, pageSize: Int, q: String = "", from: String = "", to: String = ""): Task<EntryPage> {
         val query = listOf("page" to page.toString(), "page_size" to pageSize.toString(), "q" to q, "from" to from, "to" to to)
@@ -33,6 +35,8 @@ class EntriesApi(private val http: HttpClient) {
 
     /** The same day in the years before [date], newest first (PLAN.md 2.7). */
     fun past(date: String): Task<List<EntryDto>> = send(HttpRequest("GET", "/api/entries/" + encode(date) + "/past"), entries)
+
+    fun stats(): Task<StatsDto> = send(HttpRequest("GET", "/api/stats"), stats)
 
     fun create(date: String, body: String): Task<EntryDto> =
         send(HttpRequest("POST", "/api/entries", json { name("date").value(date).name("body").value(body) }), entry)

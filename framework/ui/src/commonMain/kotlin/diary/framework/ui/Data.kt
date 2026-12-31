@@ -37,7 +37,10 @@ class QueryClient(private val now: () -> Long, private val freshMillis: Long = 3
         fun load() {
             if (inFlight != null) return // if it was marked stale meanwhile, it loads again when done
             stale = false
-            fetching.set(true)
+            batch {
+                if (data.peek() == null) error.set(null) // trying again: loading, not failed
+                fetching.set(true)
+            }
             val t = fetch()
             inFlight = t
             t.onDone { r ->
@@ -51,6 +54,8 @@ class QueryClient(private val now: () -> Long, private val freshMillis: Long = 3
                 fetchedAt = now()
                 // Invalidated during the fetch: the answer may be from before the change.
                 if (stale && subscribers > 0) load()
+                // A failure is not fresh: whoever needs this next tries again. Nobody retries by itself.
+                else if (r.isFailure) stale = true
             }
         }
 

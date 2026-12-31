@@ -18,6 +18,9 @@ fun formatDateTime(time: String): String {
 /** How many years [earlier] is before [date], both `yyyy-MM-dd` on the same day of the year: `3年前`. */
 fun yearsBefore(earlier: String, date: String): String = "${date.substring(0, 4).toInt() - earlier.substring(0, 4).toInt()}年前"
 
+/** `1234567` → `1,234,567` (for counts, so never negative). */
+fun formatCount(n: Long): String = n.toString().reversed().chunked(3).joinToString(",").reversed()
+
 /** Today in Japan (`yyyy-MM-dd`), from epoch milliseconds. */
 fun todayJst(epochMillis: Long): String =
     CivilDate.ofEpochDay(Math.floorDiv(epochMillis / 1000 + 9 * 3600, 86_400L)).toIsoString()

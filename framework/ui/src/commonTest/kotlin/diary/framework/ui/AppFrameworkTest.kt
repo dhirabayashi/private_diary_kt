@@ -225,4 +225,38 @@ class AppFrameworkTest {
         assertEquals("after it", t.text)
         assertEquals(2, t.http.requests.size, "once is enough")
     }
+
+    @Test
+    fun aFailedFetchIsTriedAgainWhenNextNeeded() {
+        val t = TestApp()
+        val client = QueryClient(now = { t.timers.now })
+        val shown = signal(true)
+        t.render {
+            show({ shown() }) {
+                val q = client.query({ listOf("e") }) { t.http.send(HttpRequest("GET", "/e")).map { check(it.status == 200); it.body } }
+                p { text { "${q.data()}/${q.error() != null}/${q.loading()}" } }
+            }
+        }
+        fun reopen() { shown.set(false); shown.set(true) }
+        t.http.last().respond(500, "")
+        assertEquals("null/true/false", t.text)
+        assertEquals(1, t.http.requests.size, "no retry by itself")
+        reopen()
+        assertEquals(2, t.http.requests.size, "at once, not after the fresh time")
+        assertEquals("null/false/true", t.text, "loading, not failed")
+        t.http.last().respond(200, "old")
+        reopen()
+        assertEquals(2, t.http.requests.size, "a success is fresh")
+
+        client.invalidate(listOf("e"))
+        client.invalidate(listOf("e"))
+        t.http.last().respond(500, "")
+        assertEquals(4, t.http.requests.size, "invalidated meanwhile: once more")
+        t.http.last().respond(500, "")
+        assertEquals(4, t.http.requests.size, "and no endless retry")
+        assertEquals("old/true/false", t.text, "the old data stays")
+        reopen()
+        t.http.last().respond(200, "new")
+        assertEquals("new/false/false", t.text)
+    }
 }

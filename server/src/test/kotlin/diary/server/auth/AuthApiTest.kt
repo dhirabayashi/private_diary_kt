@@ -52,7 +52,7 @@ class AuthApiTest {
     fun theApiAndImagesNeedALoginButThePagesDoNot() {
         val c = client()
         assertEquals("""{"data":{"auth_required":true,"authenticated":false}}""" + "\n", c.get("/api/auth/session").text)
-        for (path in listOf("/api/entries", "/api/entries/2024-03-15", "/api/export", "/data/images/x.png")) {
+        for (path in listOf("/api/entries", "/api/entries/2024-03-15", "/api/stats", "/api/export", "/data/images/x.png")) {
             val r = c.get(path)
             assertEquals(401, r.status, path)
             assertEquals("""{"error":{"code":"UNAUTHORIZED","message":"ログインしてください"}}""" + "\n", r.text)

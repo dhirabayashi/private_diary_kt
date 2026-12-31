@@ -71,6 +71,7 @@ fun Ui.header() {
             el("nav", cls("nav")) {
                 link("/", cls("nav-link")) { text("一覧") }
                 link("/new", cls("nav-link")) { text("新規投稿") }
+                link("/stats", cls("nav-link")) { text("振り返り") }
                 link("/import", cls("nav-link")) { text("インポート") }
                 link("/export", cls("nav-link")) { text("エクスポート") }
             }

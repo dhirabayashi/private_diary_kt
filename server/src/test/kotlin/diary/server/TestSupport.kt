@@ -7,6 +7,7 @@ import diary.lib.log.MemoryLogSink
 import diary.server.entries.EntryService
 import diary.server.images.ImageService
 import diary.server.images.ImageStore
+import diary.server.stats.StatsService
 import diary.server.transfer.ExportService
 import diary.server.transfer.ImportService
 import diary.server.transfer.TempFiles
@@ -26,5 +27,5 @@ fun testWebApp(
     log: Logger = Logger("t", MemoryLogSink()),
     gate: diary.server.transfer.TransferGate = diary.server.transfer.TransferGate(),
 ): WebApp {
-    return buildWebApp(log, EntryService(store, files, clock), images, files, Transfer(imports, ExportService(store, files, temp, clock), temp, zipMaxBytes, gate), security)
+    return buildWebApp(log, EntryService(store, files, clock), StatsService(store, clock), images, files, Transfer(imports, ExportService(store, files, temp, clock), temp, zipMaxBytes, gate), security)
 }

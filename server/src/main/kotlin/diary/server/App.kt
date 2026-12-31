@@ -44,6 +44,8 @@ import diary.server.entries.entryRoutes
 import diary.server.images.ImageService
 import diary.server.images.ImageStore
 import diary.server.images.imageRoutes
+import diary.server.stats.StatsService
+import diary.server.stats.statsRoutes
 import diary.server.transfer.ExportService
 import diary.server.transfer.ImportService
 import diary.server.transfer.TempFiles
@@ -105,7 +107,7 @@ private fun needsLogin(call: Call): Boolean {
 /** The parts of the API besides entries and images (import and export, M5). */
 class Transfer(val imports: ImportService, val exports: ExportService, val temp: TempFiles, val zipMaxBytes: Long, val gate: TransferGate = TransferGate())
 
-fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files: ImageStore, transfer: Transfer, security: Security, audit: Audit = Audit(log)): WebApp = webApp(log) {
+fun buildWebApp(log: Logger, entries: EntryService, stats: StatsService, images: ImageService, files: ImageStore, transfer: Transfer, security: Security, audit: Audit = Audit(log)): WebApp = webApp(log) {
     errors = ServerErrors()
     // chi answers HEAD on a GET route with 405 (PLAN.md 1.5).
     autoHead = false
@@ -147,6 +149,7 @@ fun buildWebApp(log: Logger, entries: EntryService, images: ImageService, files:
     routing {
         authRoutes(security.auth, audit, security.sessions)
         entryRoutes(entries, audit)
+        statsRoutes(stats)
         imageRoutes(images, files, audit) { entries.exists(it) }
         transferRoutes(transfer.imports, transfer.exports, transfer.temp, transfer.zipMaxBytes, audit, transfer.gate)
     }
@@ -177,6 +180,7 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
     single { ImageStore(java.nio.file.Path.of(get<AppConfig>().imageDir)) }
     single { ImageService(get(), get(), clock) }
     single { EntryService(get(), get(), clock) }
+    single { StatsService(get(), clock) }
     single { TempFiles.besideDatabase(get<AppConfig>().dbPath) }
     single {
         val c = get<AppConfig>()
@@ -201,7 +205,7 @@ fun appModule(config: AppConfig, log: Logger, clock: Clock = Clock.System) = mod
             hstsSubdomains = c.hstsSubdomains,
         )
     }
-    single<WebApp> { buildWebApp(get(), get(), get(), get(), get(), get(), get()) }
+    single<WebApp> { buildWebApp(get(), get(), get(), get(), get(), get(), get(), get()) }
 }
 
 fun appContainer(config: AppConfig, log: Logger, clock: Clock = Clock.System): Container =

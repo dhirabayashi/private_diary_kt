@@ -27,6 +27,8 @@ class FakeServer {
     private var nextId = 1L
     private var nextImage = 1L
     var pastFails = false
+    var stats = diary.shared.StatsDto(0, 0, null, diary.shared.Streaks(0, 0, null, null), emptyList(), List(7) { 0L })
+    var statsFail = false
     var zipResult = """{"data":{"imported":2,"skipped":[{"date":"2024-01-05","reason":"already_exists"}],"images_imported":1,"images_skipped":[{"path":"images/20240109/x.png","reason":"no_entry"}]}}"""
 
     fun add(date: String, body: String, version: Long = 1): EntryDto {
@@ -113,6 +115,8 @@ class FakeServer {
                 val same = entries.values.filter { it.date < d && it.date.substring(4) == d.substring(4) }.sortedByDescending { it.date }
                 200 to ApiCodecs.data(ApiCodecs.ENTRIES).encodeToString(same)
             }
+            r.method == "GET" && path == "/api/stats" ->
+                if (statsFail) err(500, "INTERNAL_ERROR", "内部エラーが発生しました") else 200 to ApiCodecs.data(ApiCodecs.STATS).encodeToString(stats)
             r.method == "POST" && path == "/api/entries" -> {
                 val d = str("date")
                 if (d in entries) err(409, "DUPLICATE_DATE", "その日付にはすでに日記が存在します") else ok(201, add(d, str("body")))
@@ -274,6 +278,140 @@ class WebTest {
         t.click(t.byText("削除", "button"))
         assertEquals("/", t.navigation.location)
         assertTrue(t.find(".past").isEmpty(), "a deleted entry is gone")
+    }
+
+    // --- 振り返り (PLAN.md 2.8) ---
+
+    private fun someStats(total: Long = 1234) = diary.shared.StatsDto(
+        total, 2_000_001, "2022-02-05", diary.shared.Streaks(3, 40, "2023-12-01", "2024-01-09"),
+        listOf(
+            diary.shared.MonthStats("2022-02", 2, 1500), diary.shared.MonthStats("2024-01", 9, 900), diary.shared.MonthStats("2024-02", 29, 12_345),
+        ),
+        listOf(1, 2, 3, 4, 5, 6, 0),
+    )
+
+    private fun TestApp.monthRows() = find(".panel")[2].find(".bar-row")
+    private fun TestApp.selectedYear() = find(".year-selected").single().text
+
+    @Test
+    fun theStatsPageShowsTheFigures() {
+        server.stats = someStats()
+        val t = app("/")
+        t.click(t.byText("振り返り", "a"))
+        assertEquals("/stats", t.navigation.location)
+        assertEquals(listOf("1,234 件", "2,000,001 文字", "1,621 文字", "2022年02月05日", "3 日", "40 日"), t.find(".figure-value").map { it.text })
+        assertEquals("2023年12月01日 〜 2024年01月09日", t.first(".figure-note").text)
+        val week = t.find(".panel")[3].find(".bar-row")
+        assertEquals(listOf("月1 件", "火2 件", "水3 件", "木4 件", "金5 件", "土6 件", "日0 件"), week.map { it.text })
+        assertEquals(listOf("6"), week.map { it.find(".bar").single().attributes["max"] }.distinct())
+        assertTrue(t.find(".bar").all { it.attributes["aria-hidden"] == "true" })
+    }
+
+    @Test
+    fun theMonthsOfAYearLinkToTheirEntries() {
+        server.stats = someStats()
+        val t = app("/stats")
+        assertEquals(listOf("2024年", "2022年"), t.find(".years").single().find("button").map { it.text }, "only years with entries")
+        assertEquals("2024年", t.selectedYear())
+        assertEquals(12, t.monthRows().size)
+        assertEquals(listOf("1月9 件・900 文字", "2月29 件・12,345 文字", "3月0 件"), t.monthRows().take(3).map { it.text })
+        assertEquals(listOf("9/31", "29/31", "0/31"), t.monthRows().take(3).map { r -> r.find(".bar").single().attributes.let { "${it["value"]}/${it["max"]}" } })
+        assertEquals(2, t.find("a.bar-link").size, "an empty month leads nowhere")
+        assertEquals("/search?from=2024-02-01&to=2024-02-29", t.find("a.bar-link")[1].attributes["href"])
+
+        t.click(t.byText("2022年", "button"))
+        assertEquals("/stats?year=2022", t.navigation.location)
+        assertEquals("2022年", t.selectedYear())
+        assertEquals("true", t.find(".year-selected").single().attributes["aria-pressed"])
+        assertEquals("/search?from=2022-02-01&to=2022-02-28", t.find("a.bar-link").single().attributes["href"])
+        assertEquals(1, t.http.requests.count { it.request.url == "/api/stats" }, "another year needs no request")
+        assertEquals(listOf("/stats?year=2022"), t.navigation.history, "choosing a year is no step back")
+        t.click(t.find("a.bar-link").single())
+        assertEquals("/search?from=2022-02-01&to=2022-02-28", t.navigation.location)
+        t.navigation.back()
+        assertEquals("2022年", t.selectedYear(), "back from the search")
+    }
+
+    @Test
+    fun theYearComesFromTheUrlIfItHasEntries() {
+        server.stats = someStats()
+        assertEquals("2022年", app("/stats?year=2022").selectedYear())
+        for (y in listOf("2023", "x", "")) assertEquals("2024年", app("/stats?year=$y").selectedYear(), y)
+    }
+
+    @Test
+    fun theStatsPageWithoutEntriesOrWithAFailureSaysSo() {
+        val empty = app("/stats")
+        assertTrue(empty.text.contains("まだ日記がありません。"))
+        assertTrue(empty.find(".panel").isEmpty())
+        server.statsFail = true
+        assertEquals("読み込みに失敗しました。", app("/stats").find(".notice-error").single().text)
+    }
+
+    @Test
+    fun theStatsFollowChanges() {
+        server.add("2024-03-10", "本文")
+        server.stats = someStats()
+        val t = app("/stats")
+        t.click(t.byText("一覧", "a"))
+        t.click(t.first(".card"))
+        t.dialogs.answers += true
+        server.stats = someStats(total = 1233)
+        t.click(t.byText("削除", "button"))
+        t.click(t.byText("振り返り", "a"))
+        assertEquals("1,233 件", t.find(".figure-value").first().text)
+    }
+
+    @Test
+    fun aFailedRefreshKeepsTheStatsAndIsTriedAgain() {
+        server.stats = someStats()
+        val t = app("/stats")
+        t.click(t.byText("一覧", "a"))
+        t.timers.advance(31_000)
+        server.statsFail = true
+        t.click(t.byText("振り返り", "a"))
+        assertEquals("1,234 件", t.find(".figure-value").first().text)
+        assertTrue(t.find(".notice-error").isEmpty())
+        t.click(t.byText("一覧", "a"))
+        server.statsFail = false
+        server.stats = someStats(total = 1235)
+        t.click(t.byText("振り返り", "a"))
+        assertEquals("1,235 件", t.find(".figure-value").first().text)
+    }
+
+    @Test
+    fun anUnchangedRefreshLeavesThePageAsItIs() {
+        server.stats = someStats()
+        val t = app("/stats")
+        t.click(t.byText("一覧", "a"))
+        t.timers.advance(31_000)
+        t.http.auto = { if (it.url == "/api/stats") null else server.handle(it) }
+        t.click(t.byText("振り返り", "a"))
+        val button = t.byText("2022年", "button")
+        t.http.open.single().answer(server)
+        assertTrue(button === t.byText("2022年", "button"), "the focus would be lost")
+    }
+
+    @Test
+    fun theStatsShowThatTheyAreLoading() {
+        val t = app("/stats", manual = true)
+        assertEquals(1, t.find(".spinner").size)
+        t.http.open.single().answer(server)
+        assertTrue(t.find(".spinner").isEmpty())
+    }
+
+    @Test
+    fun theStatsAreFetchedAnewOnAnotherDay() {
+        server.stats = someStats()
+        val t = app("/stats")
+        t.timers.advance(12 * 3_600_000L - 10_000) // 23:59:50
+        t.click(t.byText("一覧", "a"))
+        t.click(t.byText("振り返り", "a"))
+        val before = t.http.requests.count { it.request.url == "/api/stats" }
+        t.timers.advance(15_000)
+        t.click(t.byText("一覧", "a"))
+        t.click(t.byText("振り返り", "a"))
+        assertEquals(before + 1, t.http.requests.count { it.request.url == "/api/stats" }, "still fresh, but the day has changed")
     }
 
     @Test

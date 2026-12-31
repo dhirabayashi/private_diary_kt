@@ -1,7 +1,8 @@
 package diary.lib.time
 
 /**
- * A calendar date in the proleptic Gregorian calendar, years 1..9999 (PLAN.md 2.2).
+ * A calendar date in the proleptic Gregorian calendar, years 0..9999 (PLAN.md 2.2): year 0 is a
+ * leap year, and an entry may be dated in it, as in the original (PLAN.md 1.5).
  * Arithmetic uses Howard Hinnant's days-from-civil algorithm (epoch day 0 = 1970-01-01).
  */
 class CivilDate private constructor(val year: Int, val month: Int, val day: Int) : Comparable<CivilDate> {
@@ -28,7 +29,7 @@ class CivilDate private constructor(val year: Int, val month: Int, val day: Int)
     override fun toString(): String = toIsoString()
 
     companion object {
-        const val MIN_YEAR = 1
+        const val MIN_YEAR = 0
         const val MAX_YEAR = 9999
 
         fun isLeapYear(y: Int): Boolean = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
@@ -39,7 +40,7 @@ class CivilDate private constructor(val year: Int, val month: Int, val day: Int)
             else -> 31
         }
 
-        /** Returns null for an invalid date (e.g. 2023-02-29) or a year outside 1..9999. */
+        /** Returns null for an invalid date (e.g. 2023-02-29) or a year outside 0..9999. */
         fun ofOrNull(year: Int, month: Int, day: Int): CivilDate? =
             if (year in MIN_YEAR..MAX_YEAR && month in 1..12 && day in 1..lengthOfMonth(year, month)) CivilDate(year, month, day)
             else null

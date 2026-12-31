@@ -9,9 +9,10 @@ class TimeTest {
     @Test
     fun epochDayRoundTrip() {
         assertEquals(0L, CivilDate.of(1970, 1, 1).epochDay)
+        assertEquals(-719528L, CivilDate.of(0, 1, 1).epochDay)
         assertEquals(-719162L, CivilDate.of(1, 1, 1).epochDay)
         assertEquals(2932896L, CivilDate.of(9999, 12, 31).epochDay)
-        var d = CivilDate.of(1, 1, 1)
+        var d = CivilDate.of(0, 1, 1)
         val last = CivilDate.of(9999, 12, 31)
         var expected = d.epochDay
         while (d < last) {
@@ -29,7 +30,8 @@ class TimeTest {
         assertEquals("1900-02-28", CivilDate.of(1900, 3, 1).plusDays(-1).toIsoString())
         assertNull(CivilDate.ofOrNull(2023, 2, 29))
         assertNull(CivilDate.ofOrNull(2024, 4, 31))
-        assertNull(CivilDate.ofOrNull(0, 1, 1))
+        assertNull(CivilDate.ofOrNull(-1, 12, 31))
+        assertEquals("0000-02-29", CivilDate.of(0, 3, 1).plusDays(-1).toIsoString())
         assertNull(CivilDate.ofOrNull(2024, 13, 1))
     }
 

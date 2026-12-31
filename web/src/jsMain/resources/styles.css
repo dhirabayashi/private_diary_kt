@@ -20,10 +20,11 @@ button, input, textarea { font: inherit; }
 .header-inner { max-width: 64rem; margin: 0 auto; padding: 0.75rem 1rem; display: flex; align-items: center; gap: 1rem; }
 .brand { font-size: 1.25rem; font-weight: 700; color: var(--stone-800); flex-shrink: 0; }
 .nav { display: flex; gap: 0.25rem; font-size: 0.875rem; }
-.nav-link { padding: 0.375rem 0.75rem; border-radius: var(--radius); color: var(--stone-600); }
+.nav-link { white-space: nowrap; padding: 0.375rem 0.75rem; border-radius: var(--radius); color: var(--stone-600); }
 .nav-link:hover { background: var(--stone-100); }
-.header-search { margin-left: auto; display: flex; gap: 0.5rem; }
-.header-search input { width: 12rem; padding: 0.375rem 0.75rem; font-size: 0.875rem; border: 1px solid var(--stone-300); border-radius: var(--radius); }
+.header-search { margin-left: auto; min-width: 0; display: flex; gap: 0.5rem; }
+.header-search .btn { white-space: nowrap; }
+.header-search input { width: 12rem; min-width: 0; padding: 0.375rem 0.75rem; font-size: 0.875rem; border: 1px solid var(--stone-300); border-radius: var(--radius); }
 .main { max-width: 64rem; margin: 0 auto; padding: 2rem 1rem; }
 .page-title { font-size: 1.5rem; font-weight: 700; color: var(--stone-800); margin: 0 0 1.5rem; }
 .page-head { display: flex; align-items: center; justify-content: space-between; }
@@ -33,8 +34,9 @@ button, input, textarea { font: inherit; }
 .muted { font-size: 0.875rem; font-weight: 500; color: var(--stone-500); }
 .row { display: flex; gap: 1rem; }
 .grow { flex: 1; }
+@media (max-width: 760px) { .nav { display: none; } } /* the links no longer fit beside the search */
+@media (max-width: 900px) { .header-inner:has(.logout) .nav { display: none; } } /* with a login there are two more */
 @media (max-width: 640px) {
-  .nav { display: none; }
   .header-search input { width: 8rem; }
   .row { flex-direction: column; gap: 0; }
 }
@@ -147,6 +149,24 @@ button, input, textarea { font: inherit; }
 .warning ul { margin: 0; padding-left: 1.25rem; }
 .tree { font-size: 0.75rem; background: var(--stone-100); color: var(--stone-600); border-radius: 4px; padding: 0.75rem; margin: 0; }
 a.btn { text-decoration: none; }
+
+/* statistics (PLAN.md 2.8) */
+.figures { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; margin: 0; }
+.figure-name { font-size: 0.75rem; color: var(--stone-500); }
+.figure-value { margin: 0; font-size: 1.25rem; font-weight: 600; color: var(--stone-800); }
+.figure-note { margin: 0; font-size: 0.75rem; color: var(--stone-500); }
+.years { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
+.btn.year-selected, .btn.year-selected:hover:not(:disabled) { background: var(--stone-800); color: #fff; border-color: var(--stone-800); }
+.bars { display: flex; flex-direction: column; }
+.bar-row { display: flex; align-items: center; gap: 0.75rem; padding: 0.25rem 0.5rem; border-radius: var(--radius); font-size: 0.875rem; color: var(--stone-700); }
+.bar-link:hover { background: var(--stone-50); }
+.bar-label { width: 2.5rem; flex-shrink: 0; text-align: right; }
+.bar { flex: 1; min-width: 0; height: 0.75rem; appearance: none; -webkit-appearance: none; border: none; border-radius: 4px; background: var(--stone-100); overflow: hidden; }
+.bar::-webkit-progress-bar { background: var(--stone-100); }
+.bar::-webkit-progress-value { background: var(--stone-500); }
+.bar::-moz-progress-bar { background: var(--stone-500); }
+.bar-figure { width: 11rem; flex-shrink: 0; margin: 0; font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) { .bar-figure { width: 8.5rem; font-size: 0.75rem; } }
 
 /* --- login (PLAN.md S1) --- */
 .login { max-width: 24rem; padding-top: 6rem; }

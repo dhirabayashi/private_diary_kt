@@ -48,6 +48,23 @@ class SessionInfo(val handle: String, val createdAt: String, val lastSeen: Strin
 
 class EntryPage(val entries: List<EntryDto>, val page: Long, val pageSize: Long, val total: Long)
 
+/** One month with entries: `yyyy-MM`, how many there are, and the code points of their texts. */
+data class MonthStats(val month: String, val entries: Long, val characters: Long)
+
+/** Runs of consecutive days with an entry; the dates of the longest are null when there is no entry. */
+data class Streaks(val current: Long, val longest: Long, val longestFrom: String?, val longestTo: String?)
+
+/** `GET /api/stats` (new in this version, PLAN.md 2.8). [months] ascending, [weekdays] from Monday.
+ * Compared by value, so an unchanged answer does not rebuild the page. */
+data class StatsDto(
+    val total: Long,
+    val characters: Long,
+    val firstDate: String?,
+    val streaks: Streaks,
+    val months: List<MonthStats>,
+    val weekdays: List<Long>,
+)
+
 object ApiCodecs {
     val IMAGE: JsonCodec<ImageDto> = JsonCodecs.obj {
         val id = field("id", JsonCodecs.LONG) { it.id }
@@ -120,6 +137,31 @@ object ApiCodecs {
     }
 
     val SESSIONS: JsonCodec<List<SessionInfo>> = JsonCodecs.list(SESSION_INFO)
+
+    private val MONTH_STATS: JsonCodec<MonthStats> = JsonCodecs.obj {
+        val month = field("month", JsonCodecs.STRING) { it.month }
+        val entries = field("entries", JsonCodecs.LONG) { it.entries }
+        val characters = field("characters", JsonCodecs.LONG) { it.characters }
+        constructor { MonthStats(month.required(), entries.required(), characters.required()) }
+    }
+
+    private val STREAKS: JsonCodec<Streaks> = JsonCodecs.obj {
+        val current = field("current", JsonCodecs.LONG) { it.current }
+        val longest = field("longest", JsonCodecs.LONG) { it.longest }
+        val from = field("longest_from", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.longestFrom }
+        val to = field("longest_to", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.longestTo }
+        constructor { Streaks(current.required(), longest.required(), from.orDefault(null), to.orDefault(null)) }
+    }
+
+    val STATS: JsonCodec<StatsDto> = JsonCodecs.obj {
+        val total = field("total", JsonCodecs.LONG) { it.total }
+        val characters = field("characters", JsonCodecs.LONG) { it.characters }
+        val first = field("first_date", JsonCodecs.nullable(JsonCodecs.STRING), omitWhen = { it == null }) { it.firstDate }
+        val streaks = field("streaks", STREAKS) { it.streaks }
+        val months = field("months", JsonCodecs.list(MONTH_STATS)) { it.months }
+        val weekdays = field("weekdays", JsonCodecs.list(JsonCodecs.LONG)) { it.weekdays }
+        constructor { StatsDto(total.required(), characters.required(), first.orDefault(null), streaks.required(), months.required(), weekdays.required()) }
+    }
 
     /** `{"data": …}`, the envelope of every successful response. */
     fun <T> data(inner: JsonCodec<T>): JsonCodec<T> = JsonCodecs.obj {
