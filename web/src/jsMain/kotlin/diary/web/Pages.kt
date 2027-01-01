@@ -151,6 +151,10 @@ fun Ui.searchPage(api: EntriesApi) {
         api.list(k[5] as Int, PAGE_SIZE, q = k[2] as String, from = k[3] as String, to = k[4] as String)
     }
     page("検索") {
+        // Opened from a month of "振り返り": the way back to that year. Paging keeps the parameter, a new search drops it.
+        switch({ loc().param("stats")?.takeIf { it.isNotEmpty() } }) { year ->
+            if (year != null) div(cls("mb")) { link(Location.build("/stats", listOf("year" to year)), cls("btn", "btn-ghost", "btn-sm")) { text("← 振り返りへ戻る") } }
+        }
         form({ r.navigate(Location.build("/search", listOf("q" to q.peek(), "from" to from.peek(), "to" to to.peek()))) }, cls("panel", "search-form")) {
             div(cls("field")) {
                 label(attr("for", "q"), cls("label")) { text("キーワード") }

@@ -70,7 +70,7 @@ private fun Ui.stats(s: StatsDto) {
     }
 }
 
-/** One year's months. The year is in the URL, so coming back from a month's entries shows it again. */
+/** One year's months. The year is in the URL, and a month's link hands it to the search page for its way back. */
 private fun Ui.months(months: List<MonthStats>) {
     val r = router()
     val years = months.map { it.month.substring(0, 4) }.distinct().reversed()
@@ -92,7 +92,7 @@ private fun Ui.months(months: List<MonthStats>) {
                     div(cls("bar-row")) { bar("${m}月", 0, 31, "0 件") }
                 } else {
                     val last = CivilDate.lengthOfMonth(y.toInt(), m)
-                    link(Location.build("/search", listOf("from" to "$month-01", "to" to "$month-$last")), cls("bar-row", "bar-link")) {
+                    link(Location.build("/search", listOf("from" to "$month-01", "to" to "$month-$last", "stats" to y)), cls("bar-row", "bar-link")) {
                         bar("${m}月", found.entries, 31, "${formatCount(found.entries)} 件・${formatCount(found.characters)} 文字")
                     }
                 }

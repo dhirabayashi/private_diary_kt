@@ -317,19 +317,68 @@ class WebTest {
         assertEquals(listOf("1月9 件・900 文字", "2月29 件・12,345 文字", "3月0 件"), t.monthRows().take(3).map { it.text })
         assertEquals(listOf("9/31", "29/31", "0/31"), t.monthRows().take(3).map { r -> r.find(".bar").single().attributes.let { "${it["value"]}/${it["max"]}" } })
         assertEquals(2, t.find("a.bar-link").size, "an empty month leads nowhere")
-        assertEquals("/search?from=2024-02-01&to=2024-02-29", t.find("a.bar-link")[1].attributes["href"])
+        assertEquals("/search?from=2024-02-01&to=2024-02-29&stats=2024", t.find("a.bar-link")[1].attributes["href"])
 
         t.click(t.byText("2022年", "button"))
         assertEquals("/stats?year=2022", t.navigation.location)
         assertEquals("2022年", t.selectedYear())
         assertEquals("true", t.find(".year-selected").single().attributes["aria-pressed"])
-        assertEquals("/search?from=2022-02-01&to=2022-02-28", t.find("a.bar-link").single().attributes["href"])
+        assertEquals("/search?from=2022-02-01&to=2022-02-28&stats=2022", t.find("a.bar-link").single().attributes["href"])
         assertEquals(1, t.http.requests.count { it.request.url == "/api/stats" }, "another year needs no request")
         assertEquals(listOf("/stats?year=2022"), t.navigation.history, "choosing a year is no step back")
         t.click(t.find("a.bar-link").single())
-        assertEquals("/search?from=2022-02-01&to=2022-02-28", t.navigation.location)
+        assertEquals("/search?from=2022-02-01&to=2022-02-28&stats=2022", t.navigation.location)
         t.navigation.back()
         assertEquals("2022年", t.selectedYear(), "back from the search")
+    }
+
+    private fun TestApp.wayBack() = find("a").filter { it.text == "← 振り返りへ戻る" }
+
+    @Test
+    fun aMonthsEntriesLeadBackToItsYear() {
+        server.stats = someStats()
+        for (d in 1..12) server.add("2022-02-${d.toString().padStart(2, '0')}", "二月 $d")
+        val t = app("/stats?year=2022")
+        t.click(t.find("a.bar-link").single())
+        assertTrue(t.text.contains("12 件見つかりました"))
+        t.click(t.byText("次へ", "button"))
+        assertEquals("/search?from=2022-02-01&to=2022-02-28&stats=2022&page=2", t.navigation.location)
+        assertEquals("/stats?year=2022", t.wayBack().single().attributes["href"], "still there on the next page")
+        t.click(t.find("a.card").first())
+        t.click(t.byText("← 戻る", "button"))
+        t.click(t.wayBack().single())
+        assertEquals("/stats?year=2022", t.navigation.location)
+        assertEquals("2022年", t.selectedYear())
+    }
+
+    @Test
+    fun onlyASearchFromTheStatsPageLeadsBackThere() {
+        for (path in listOf("/search", "/search?from=2022-02-01&to=2022-02-28", "/search?stats=")) assertTrue(app(path).wayBack().isEmpty(), path)
+        val month = "/search?from=2022-02-01&to=2022-02-28&stats=2022"
+        val t = app(month)
+        assertEquals(1, t.wayBack().size, "also when opened directly")
+        val before = t.http.requests.size
+        t.submit(t.first("form.search-form"))
+        assertEquals("/search?from=2022-02-01&to=2022-02-28", t.navigation.location)
+        assertTrue(t.wayBack().isEmpty(), "a search of its own")
+        assertEquals(before, t.http.requests.size, "the same entries: nothing to fetch")
+        val h = app(month)
+        h.type(h.first(".header-search").find("input").single(), "晴れ")
+        h.submit(h.first(".header-search"))
+        assertEquals("/search?q=%E6%99%B4%E3%82%8C", h.navigation.location)
+        assertTrue(h.wayBack().isEmpty(), "the header's search too")
+    }
+
+    @Test
+    fun theWayBackFollowsTheUrl() {
+        val t = app("/search?from=2022-02-01&to=2022-02-28&stats=2022")
+        // Jumping through the history from one month's search to another's: only the query changes.
+        t.navigation.push("/search?from=2024-02-01&to=2024-02-29&stats=2024")
+        t.navigation.push("/search")
+        t.navigation.back()
+        assertEquals("/stats?year=2024", t.wayBack().single().attributes["href"])
+        t.navigation.back()
+        assertEquals("/stats?year=2022", t.wayBack().single().attributes["href"])
     }
 
     @Test
